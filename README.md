@@ -78,8 +78,11 @@ flowchart LR
 
 ## Quick Start
 
-### Option A: Agent-First (Recommended — 1 Prompt)
-Install [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent and follow the copy-paste setup prompt in **[`docs/SETUP.md`](docs/SETUP.md)**.
+### Option A: Agent-First (Recommended)
+Install [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent, run the 1-prompt setup in **[`docs/SETUP.md`](docs/SETUP.md)**, then drive real work in plain language:
+- **Pick up a GitHub Issue**: *"Use GateForge for Issue #42: run `--dry-run` first to show the track and model slots, then `--execute` through independent `verify`."*
+- **Explore an idea first (Stage 0)**: *"Run `gateforge discuss` to blind-review adding an async export queue, then `promote` the finalized RFC into a task contract."*
+- **Step in anytime**: *"Pause this run so I can edit a few lines (`takeover`)"* → *"I'm done, `handback` to GateForge to continue."*
 
 ### Option B: Terminal CLI (macOS / Linux / Windows)
 ```bash
@@ -104,6 +107,11 @@ Every core invariant is verified offline via fault-injection in [`tests/test_acc
 - **v1.8 – v1.9 (Shipped)**: Zero-dep SQLite WAL core, dual-engine adapters, `shadow-eval`, `run --execute` / `verify` / `open-pr`, Stage 0 `discuss` / `promote`, and container-isolated counterexample sandbox.
 - **External Companion (Shipped)**: [**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) — read-only GitHub Issue triage + maintainer `gateforge:approved` delivery trigger.
 - **v2.0 (Next)**: Offline forensic HTML dashboard & empirical telemetry reviews.
+
+## Contributors & Acknowledgments
+
+- **[@qdb0704](https://github.com/qdb0704)** — Co-designer of the multi-model adversarial verification workflow and core design contributor.
+- **[@Anne2046168](https://github.com/Anne2046168)** — First community user, early tester, and real-world workflow feedback contributor.
 
 ## License
 [MIT](LICENSE)

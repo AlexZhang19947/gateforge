@@ -78,8 +78,11 @@ flowchart LR
 
 ## 快速上手
 
-### 方式 A：智能体一键代配（推荐）
-将 [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) 装入你的智能体，直接复制 **[`docs/SETUP.zh-CN.md`](docs/SETUP.zh-CN.md)** 顶部的填空模板发给它即可自动配好。
+### 方式 A：智能体驱动（推荐）
+将 [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) 装入你的智能体，先用 **[`docs/SETUP.zh-CN.md`](docs/SETUP.zh-CN.md)** 顶部的填空模板一键配好，之后直接用自然语言推进真实任务：
+- **接手真实 GitHub Issue**：*“用 GateForge 接 Issue #42：先 `--dry-run` 给我看轨道和模型分配，我确认后再 `--execute` 到独立 `verify` 通过。”*
+- **模糊想法先盲审（Stage 0）**：*“先用 `gateforge discuss` 跨模型盲审「给导出接口加异步队列」的方案，定稿后再 `promote` 成交付单。”*
+- **随时人工介入**：*“暂停当前 run 让我手改几行（`takeover`）”* → *“我改完了，`handback` 交还给 GateForge 继续跑。”*
 
 ### 方式 B：终端 CLI（macOS / Linux / Windows）
 ```bash
@@ -104,6 +107,11 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 - **v1.8 – v1.9（已完成）**：零依赖 SQLite WAL 底座、双引擎适配器、`shadow-eval`、`run --execute` / `verify` / `open-pr`、Stage 0 `discuss` / `promote` 与容器隔离反例沙箱。
 - **独立生态外挂（已发布）**：[**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) —— 全自动只读 GitHub Issue 侦察 + 维护者 `gateforge:approved` 标签授权触发交付。
 - **v2.0（下一阶段）**：单文件离线取证仪表盘与基于真实样本的能效复盘。
+
+## 共建与致谢
+
+- **[@qdb0704](https://github.com/qdb0704)** — 多模型对抗验证机制共创与核心设计贡献者。
+- **[@Anne2046168](https://github.com/Anne2046168)** — 首位社区用户、早期实战测试与真实使用反馈贡献者。
 
 ## 开源协议
 [MIT](LICENSE)

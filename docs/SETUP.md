@@ -27,7 +27,35 @@ Please install and configure GateForge for my project without adding any persona
 
 ---
 
-## 2. Copy-Paste `models.json` Recipes (Manual Reference)
+## 2. After Setup: Driving Real Issues & Tasks with Your Agent
+
+> **Tip**: Install [`skills/gateforge/SKILL.md`](../skills/gateforge/SKILL.md) into your agent (Orca, Claude Code, Codex, Antigravity, Cursor, etc.) so it automatically follows the GateForge control plane whenever you mention `gateforge`.
+
+Copy and fill in the `<placeholders>` below when starting real work:
+
+### A. Pick up a real GitHub Issue or concrete task
+```text
+Use GateForge for project `<my-project>` to implement Issue #<N> (<brief goal>):
+1. Run `gateforge run --project <my-project> --repo <repo-key> --goal "<goal>" --dry-run` first and show me the track, model slots, and lock plan.
+2. Wait for my confirmation before running with `--execute`.
+3. After implementation, run `gateforge verify` (independent evidence-only review) and `gateforge open-pr --execute`, then stop and report the PR URL + verdict to me (do not merge yet).
+```
+
+### B. Start from a rough idea or architecture trade-off (Stage 0)
+```text
+Before writing any code, run `gateforge discuss --project <my-project> --topic "<idea or RFC question>"` so multiple model families blind-review the design in isolation.
+Summarize the consensus, blockers, and blind spots for me. Once I approve, run `gateforge promote` to turn it into a task contract.
+```
+
+### C. Pause for manual edits, resume after crash, or close out
+- **Take over manually**: *"Run `gateforge takeover <run_id>` so I can edit the worktree directly."*
+- **Hand back to GateForge**: *"I finished my edits — run `gateforge handback <run_id>` and continue verification."*
+- **Recover after interruption**: *"Run `gateforge resume <run_id>` to reconcile WAL state and continue."*
+- **Close out after merge/staging**: *"Run `gateforge confirm-done <run_id>` after verifying the deployment receipt."*
+
+---
+
+## 3. Copy-Paste `models.json` Recipes (Manual Reference)
 
 Edit `~/.config/gateforge/models.json` anytime to swap models globally without touching any business repo.
 
@@ -82,14 +110,14 @@ See [`profiles.example/models.example.json`](../profiles.example/models.example.
 
 ---
 
-## 3. Minimum 4 Fields in `profiles/<project>.json`
+## 4. Minimum 4 Fields in `profiles/<project>.json`
 
 1. **`repos.<key>.local_path` & `default_base_branch`**: Local repo path and target branch (`main` or `develop`).
 2. **`release_topology.mode`**: `"trunk_based"` or `"two_stage_promotion"` (`production_gate` is always hard-locked to `"mandatory_human"`).
 3. **`verification.l1_commands`**: Fast local test/lint command executed by `PreHandoffHook`.
 4. **`allowed_providers`**: Provider whitelist from `models.json` permitted to inspect this repo.
 
-## 4. Quick Troubleshooting (macOS / Linux / Windows)
+## 5. Quick Troubleshooting (macOS / Linux / Windows)
 
 - **Python < 3.10**: Verify `python3 --version` (or `py -3 --version` on Windows) is `>= 3.10`.
 - **GitHub auth**: Run `gh auth login` (or set `GITHUB_TOKEN` / `GH_TOKEN`) before `gateforge open-pr --execute`.

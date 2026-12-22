@@ -27,7 +27,35 @@
 
 ---
 
-## 2. 常见订阅 `models.json` 抄作业模板（手动微调参考）
+## 2. 配置完成后：用真实任务 / Issue 让智能体按 GateForge 开工
+
+> **防跑偏提示**：建议把仓库自带的 [`skills/gateforge/SKILL.md`](../skills/gateforge/SKILL.md) 装进你的智能体（Orca / Claude Code / Codex / Antigravity / Cursor 等），以后只需说“用 GateForge 接 #42”，它就会自动遵守隔离、对抗审查与门禁流程。
+
+遇到真实任务时，替换 `<占位符>` 直接发给你的智能体：
+
+### A. 接手真实 GitHub Issue 或明确需求
+```text
+请用 GateForge 推进项目 `<你的项目名>` 的 Issue #<编号>（<一句话目标>）：
+1. 先执行 `gateforge run --project <你的项目名> --repo <仓库键名> --goal "<目标>" --dry-run`，把判定的轨道、模型槽位和锁检查结果发给我看。
+2. 等我确认后再加 `--execute` 在隔离 worktree 中正式执行。
+3. 编码完成后自动跑 `gateforge verify`（纯证据独立审查）和 `gateforge open-pr --execute`，把 PR 链接和审查裁决汇报给我（先不要合并）。
+```
+
+### B. 模糊想法 / 架构方案先跨家族盲审（Stage 0）
+```text
+先不要写代码，请用 `gateforge discuss --project <你的项目名> --topic "<想法或技术方案>"` 让多个不同家族模型彼此隔离盲审。
+把共识点、阻塞反对意见和盲区整理给我；我拍板后再用 `gateforge promote` 转成正式任务契约。
+```
+
+### C. 人工接管、崩溃续跑与 Done 关单
+- **随时接管手改**：*“执行 `gateforge takeover <run_id>`，暂停流水线让我手改几行。”*
+- **无损交还继续**：*“我改完了，执行 `gateforge handback <run_id>` 交还给 GateForge 继续验证。”*
+- **断网/重启恢复**：*“执行 `gateforge resume <run_id>` 对账 WAL 状态并续跑。”*
+- **终审关单**：*“核对合并与部署回显无误后，执行 `gateforge confirm-done <run_id>`。”*
+
+---
+
+## 3. 常见订阅 `models.json` 抄作业模板（手动微调参考）
 
 随时修改 `~/.config/gateforge/models.json` 即可全局热换模型，无需改动任何业务仓代码。
 
@@ -82,14 +110,14 @@
 
 ---
 
-## 3. `profiles/<project>.json` 最少必填 4 字段
+## 4. `profiles/<project>.json` 最少必填 4 字段
 
 1. **`repos.<key>.local_path` 与 `default_base_branch`**：本地仓库绝对路径与默认基准分支（`main` 或 `develop`）。
 2. **`release_topology.mode`**：`trunk_based` 或 `two_stage_promotion`（生产门禁 `production_gate` 代码硬锁为 `mandatory_human`）。
 3. **`verification.l1_commands`**：`PreHandoffHook` 在交接前自动跑的本地单测/静态检查命令。
 4. **`allowed_providers`**：允许接触该项目代码的模型供应商白名单。
 
-## 4. 全平台排障速查（macOS / Linux / Windows）
+## 5. 全平台排障速查（macOS / Linux / Windows）
 
 - **Python 版本低于 3.10**：确认 `python3 --version`（Windows 下用 `py -3 --version`）为 `>= 3.10`。
 - **GitHub 鉴权**：执行 `gateforge open-pr --execute` 前先运行 `gh auth login`（或设置 `GITHUB_TOKEN` / `GH_TOKEN`）。
