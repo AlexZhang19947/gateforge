@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import time
 from typing import Any, Callable
 
@@ -94,7 +95,7 @@ class QuotaManager:
 
     def get_pool(self, pool_name: str) -> dict[str, Any]:
         now = self._clock()
-        with self.store._connect() as conn:
+        with closing(self.store._connect()) as conn:
             row = conn.execute("SELECT * FROM quota_state WHERE pool_name = ?", (pool_name,)).fetchone()
         if row is None:
             return {"pool_name": pool_name, "status": "healthy", "reason": None, "hint_pct": None}

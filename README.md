@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Stop stuffing guardrails into <code>AGENTS.md</code>. Enforce software delivery with a deterministic SQLite state machine.</strong>
+  <strong>A crash-safe delivery autopilot for AI coding agents</strong> — orchestrate Codex, OpenCode, Antigravity, DSH &amp; Pi in isolated worktrees with hard verification gates instead of fragile prompt rules.
 </p>
 
 <p align="center">
@@ -18,17 +18,19 @@
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="skills/gateforge/SKILL.md">Agent Skill</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#failure-path-acceptance-matrix-a01-a29">A01–A29 Matrix</a> ·
+  <a href="#failure-path-acceptance-matrix-a01-a29">A01-A29 Matrix</a> ·
   <a href="#roadmap">Roadmap</a>
 </p>
 
 ---
 
-## Why GateForge?
+## Why Developers Switch to GateForge
 
-Prompt warnings alone fail under real engineering stress: crashed PR creations open duplicates, silent upstream model swaps break review independence, agents weaken test fixtures to force green CI, and orchestrator scratch files pollute business repositories.
+- **Combine every AI subscription you already pay for**: Route Codex, OpenCode, Antigravity (Gemini / Claude), DSH, and Pi from one external `models.json` — fast, high-quota models write routine code while frontier models audit independently, with fail-closed `verify_actual_model` blocking silent upstream downgrades.
+- **Crash-safe and merge-safe under real failures**: Network drop mid-PR or mid-merge? SQLite WAL reconciles remote truth on `resume` so you never open duplicate PRs or double-merge. Rebase invalidates stale approvals automatically, and production gates stay hard-locked to human approval.
+- **Zero dependencies, zero repo pollution**: Pure Python >=3.10 standard library installs in 10 seconds. All state, CAS logs, and isolated worktrees stay outside your repository — start risk-free with read-only `gateforge shadow-eval`.
 
-**GateForge** moves delivery guardrails out of fragile prompts into a **zero-dependency Python ≥3.10 control plane**:
+### Prompt-Only Rules vs. GateForge
 
 | Failure Mode | Prompt-Only Rules | GateForge Control Plane |
 | :--- | :--- | :--- |
@@ -122,7 +124,7 @@ GateForge ships with a concise, ready-to-use Agent Skill at [`skills/gateforge/S
 
 ---
 
-## Failure-Path Acceptance Matrix (A01–A29)
+## Failure-Path Acceptance Matrix (A01-A29)
 
 Every core invariant is verified offline via fault-injection tests in [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) — zero API keys or network calls required:
 

@@ -11,6 +11,7 @@ and remote branch cleanup.
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -130,7 +131,7 @@ class ExternalWAL:
     def list_pending_reconcile(self, run_id: str) -> list[dict[str, Any]]:
         """Return all non-terminal WAL ops that must be reconciled on resume (including RECONCILE)."""
         placeholders = ",".join("?" for _ in WAL_NON_TERMINAL_FOR_RESUME)
-        with self.store._connect() as conn:
+        with closing(self.store._connect()) as conn:
             rows = conn.execute(
                 f"SELECT * FROM wal_ops WHERE run_id = ? AND state IN ({placeholders}) ORDER BY op_id ASC",
                 [run_id, *sorted(WAL_NON_TERMINAL_FOR_RESUME)],
@@ -138,7 +139,7 @@ class ExternalWAL:
         return [self._row_to_dict(r) for r in rows]
 
     def list_ops(self, run_id: str) -> list[dict[str, Any]]:
-        with self.store._connect() as conn:
+        with closing(self.store._connect()) as conn:
             rows = conn.execute("SELECT * FROM wal_ops WHERE run_id = ? ORDER BY op_id ASC", (run_id,)).fetchall()
         return [self._row_to_dict(r) for r in rows]
 

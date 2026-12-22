@@ -8,6 +8,7 @@ Standalone local DB verification lock:
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import time
 from pathlib import Path
@@ -64,7 +65,7 @@ class DomainClaimRegistry:
             conn.execute("DELETE FROM domain_claims WHERE run_id = ?", (run_id,))
 
     def list_claims(self, repo_id: str, domain_id: str) -> list[str]:
-        with self.store._connect() as conn:
+        with closing(self.store._connect()) as conn:
             rows = conn.execute(
                 "SELECT run_id FROM domain_claims WHERE repo_id = ? AND domain_id = ? ORDER BY created_at ASC",
                 (repo_id, domain_id),

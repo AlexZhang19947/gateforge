@@ -23,7 +23,7 @@ def run_doctor(
     checks.append({"name": "python_version", "ok": py_ok, "detail": sys.version.split()[0]})
     ok = ok and py_ok
 
-    for tool in ("git", "gh", "codex", "opencode", "orca", "dsh"):
+    for tool in ("git", "gh", "codex", "opencode", "orca", "dsh", "pi", "claude"):
         found = shutil.which(tool)
         required = tool == "git"
         tool_ok = (found is not None) if required else True

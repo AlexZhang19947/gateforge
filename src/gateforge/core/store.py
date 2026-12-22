@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -142,7 +142,7 @@ class ControlPlaneStore:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             conn.executescript(SCHEMA_SQL)
 
     @contextmanager
@@ -189,7 +189,7 @@ class ControlPlaneStore:
         return self.get_run(run_id)
 
     def get_run(self, run_id: str) -> dict[str, Any]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise KeyError(f"Run not found: {run_id}")
@@ -199,7 +199,7 @@ class ControlPlaneStore:
         return data
 
     def list_runs(self, project_id: str | None = None) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             if project_id:
                 rows = conn.execute("SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
             else:
@@ -272,7 +272,7 @@ class ControlPlaneStore:
         return self.get_run(run_id)
 
     def assert_epoch(self, run_id: str, expected_epoch: int) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise KeyError(f"Run not found: {run_id}")
@@ -307,7 +307,7 @@ class ControlPlaneStore:
             self._append_event_tx(conn, run_id, expected_epoch, event_type, payload)
 
     def list_events(self, run_id: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM events WHERE run_id = ? ORDER BY event_id ASC", (run_id,)).fetchall()
         return [
             {
@@ -346,7 +346,7 @@ class ControlPlaneStore:
             return int(cur.lastrowid)
 
     def get_contracts(self, run_id: str, schema_version: str | None = None) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             if schema_version:
                 rows = conn.execute(
                     "SELECT * FROM contracts WHERE run_id = ? AND schema_version = ? ORDER BY contract_id ASC",
@@ -382,7 +382,7 @@ class ControlPlaneStore:
             return int(cur.lastrowid)
 
     def list_receipts(self, run_id: str, receipt_type: str | None = None) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             if receipt_type:
                 rows = conn.execute(
                     "SELECT * FROM receipts WHERE run_id = ? AND receipt_type = ? ORDER BY receipt_id ASC",

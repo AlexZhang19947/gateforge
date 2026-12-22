@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>别再往 <code>AGENTS.md</code> 里堆砌脆弱的 Prompt 警告——用确定性 SQLite 状态机、版本化契约与硬门禁锁死多模型交付质量。</strong>
+  <strong>面向 AI 编程智能体的防漂移交付流水线</strong> —— 在隔离 Worktree 中统一编排 Codex / OpenCode / Antigravity / DSH / Pi，用确定性硬门禁（而非脆弱的 Prompt）守住每一笔代码合入。
 </p>
 
 <p align="center">
@@ -18,17 +18,19 @@
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="skills/gateforge/SKILL.md">Agent Skill</a> ·
   <a href="#快速上手">快速上手</a> ·
-  <a href="#失败路径验收矩阵a01a29">A01–A29 验收矩阵</a> ·
+  <a href="#失败路径验收矩阵-a01-a29">A01-A29 验收矩阵</a> ·
   <a href="#演进路线">演进路线</a>
 </p>
 
 ---
 
-## 为什么做 GateForge？
+## 为什么选择 GateForge？
 
-在真实多模型研发协作里，纯靠 Prompt 约束一定会撞上工程暗礁：创建 PR 中途崩溃导致重复开 PR、上游静默换模型破坏审查独立性、Agent 顺手削弱测试 fixture 强行过绿、编排脚本和状态文件把业务仓库弄得一团糟。
+- **把你已有的多模型订阅拧成一股绳**：一份外置 `models.json` 统一调度 Codex、OpenCode、Antigravity（Gemini / Claude）、DSH 与 Pi —— 高性价比大额度模型写常规代码，前沿大模型独立审查，并用 fail-closed `verify_actual_model` 防止上游静默降级换模型。
+- **真出故障也不翻车**：建 PR 或合入中途断网/崩溃，恢复时经 SQLite WAL 自动回读远端对账，绝不重复开 PR 或双合入；Rebase 自动作废旧审批；生产发布与破坏性清理代码硬锁必须人工确认。
+- **零依赖、零侵入你的业务仓库**：纯 Python >=3.10 标准库 10 秒装好，所有状态、CAS 与隔离 Worktree 全在业务仓之外，先用纯只读 `gateforge shadow-eval` 零风险试跑。
 
-**GateForge** 将这些工程护栏全部下沉为**零第三方运行时依赖（纯 Python ≥3.10 标准库）**的确定性控制面：
+### 纯 Prompt 约束 vs. GateForge
 
 | 常见故障模式 | 纯 Prompt 约束 | GateForge 确定性控制面 |
 | :--- | :--- | :--- |
@@ -104,7 +106,7 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 
 ---
 
-## 失败路径验收矩阵（A01–A29）
+## 失败路径验收矩阵 A01-A29
 
 所有核心不变量均已在 [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) 中通过纯离线故障注入自动化验证（零 API 费用、零网络依赖）：
 
