@@ -10,7 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>A crash-safe delivery autopilot for AI coding agents</strong> — orchestrate Codex, OpenCode, Antigravity, DSH &amp; Pi in isolated worktrees with hard verification gates instead of fragile prompt rules.
+  <strong>A crash-safe delivery autopilot for AI coding agents</strong> — orchestrate Codex, OpenCode, Antigravity, DSH &amp; Pi in isolated worktrees with hard verification gates instead of fragile prompt rules.<br/>
+  Runs headless in any terminal or agent — and pairs natively with <a href="https://github.com/stablyai/orca"><strong>Orca</strong></a> as a visual multi-agent cockpit.
 </p>
 
 <p align="center">
@@ -66,13 +67,13 @@ flowchart TD
 
 ## Agent & Runtime Ecosystem
 
-GateForge uses a **dual-engine architecture**: headless CLIs are the default zero-UI automation engine, while desktop agent hosts like **Orca** act as a first-class optional adapter.
+GateForge separates the **control surface** (any terminal, Skill-enabled agent, or **[Orca](https://github.com/stablyai/orca)** as the recommended visual desktop cockpit) from the **execution engines** (headless CLIs by default, plus built-in `OrcaHostAdapter` for host-managed runtimes):
 
 | Agent / Runtime | Integration Status | How GateForge Uses It |
 | :--- | :--- | :--- |
 | **Codex CLI** | Built-in (`CodexCliAdapter`) | Ephemeral headless execution (`--ephemeral`, `-s read-only`, reasoning effort) |
 | **OpenCode CLI** | Built-in (`OpenCodeCliAdapter`) | Non-interactive JSONL execution (`--auto --format json`, multi-provider models) |
-| **Orca + Antigravity** | Built-in (`OrcaHostAdapter`) | Native `launch → send → wait → read` flow for Antigravity (Gemini / Claude) & visual takeover |
+| **[Orca](https://github.com/stablyai/orca) + Antigravity** | Built-in (`OrcaHostAdapter`) · Recommended Host | First-class desktop cockpit & native `launch → send → wait → read` flow for Antigravity (Gemini / Claude) and visual takeover |
 | **DSH (DeepSeek Harness)** | Detected in `doctor` · Configurable CLI/Host | Supported via Orca Host or headless CLI pool (`dsh --profile headless --json`) |
 | **Pi / Claude Code / Gemini CLI / Cursor** | Pluggable (`ExecutorAdapter` / Orca Host) | Plug into `models.json` via Orca Host or custom CLI adapter implementing `ExecutorAdapter` |
 
@@ -84,7 +85,9 @@ Core requires **Python ≥ 3.10** and **zero third-party runtime packages**. Cho
 
 ### Option A: Agent-First (Recommended — 1 Prompt Setup)
 
-Works with **Antigravity, Orca, Claude Code, Codex, OpenCode, DSH, and Pi**.
+Works with **Antigravity, [Orca](https://github.com/stablyai/orca), Claude Code, Codex, OpenCode, DSH, and Pi**.
+
+> **Best experienced in [Orca](https://github.com/stablyai/orca)**: Drop [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into `~/.agents/skills/gateforge/SKILL.md` to drive GateForge in natural language from one tab while inspecting isolated worktrees, diffs, terminals, and visual `takeover` side by side — with the built-in `OrcaHostAdapter` working out of the box. Any other Skill-capable agent works seamlessly too.
 
 1. Install the bundled Agent Skill [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent's skills directory (for example `~/.agents/skills/gateforge/SKILL.md`).
 2. Paste this prompt into your agent chat:

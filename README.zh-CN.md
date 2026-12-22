@@ -10,7 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>面向 AI 编程智能体的防漂移交付流水线</strong> —— 在隔离 Worktree 中统一编排 Codex / OpenCode / Antigravity / DSH / Pi，用确定性硬门禁（而非脆弱的 Prompt）守住每一笔代码合入。
+  <strong>面向 AI 编程智能体的防漂移交付流水线</strong> —— 在隔离 Worktree 中统一编排 Codex / OpenCode / Antigravity / DSH / Pi，用确定性硬门禁（而非脆弱的 Prompt）守住每一笔代码合入。<br/>
+  任意终端与智能体均可无界面直跑；搭配 <a href="https://github.com/stablyai/orca"><strong>Orca</strong></a> 更可获得开箱即用的可视化多智能体操控台体验。
 </p>
 
 <p align="center">
@@ -66,13 +67,13 @@ flowchart TD
 
 ## 智能体与运行时生态支持
 
-GateForge 采用**双引擎架构**：无界面 CLI 作为默认自动化后端（零 UI 污染、开源通用），**Orca** 等桌面智能体宿主作为一等可选增强适配器。
+GateForge 将**交互入口（Control Surface）**（任意终端、支持 Skill 的智能体，或首推可视化多智能体桌面工作台 **[Orca](https://github.com/stablyai/orca)**）与**底层执行引擎（Execution Engines）**（默认无界面 CLI，并内置一等 `OrcaHostAdapter`）解耦：
 
 | 智能体 / 运行时 | 支持状态 | 接入方式 |
 | :--- | :--- | :--- |
 | **Codex CLI** | 内置开箱即用（`CodexCliAdapter`） | 无界面强隔离执行（`--ephemeral`、`-s read-only`、reasoning effort） |
 | **OpenCode CLI** | 内置开箱即用（`OpenCodeCliAdapter`） | 非交互 JSONL 事件流（`--auto --format json`，支持多模型供应商） |
-| **Orca + Antigravity** | 内置开箱即用（`OrcaHostAdapter`） | 原生 `launch → send → wait → read` 驱动 Antigravity（Gemini / Claude）及可视接管 |
+| **[Orca](https://github.com/stablyai/orca) + Antigravity** | 内置开箱即用（`OrcaHostAdapter`）· 推荐宿主 | 一等桌面操控台，原生 `launch → send → wait → read` 驱动 Antigravity（Gemini / Claude）与可视化接管 |
 | **DSH (DeepSeek Harness)** | `doctor` 自动探测 · 可配置接入 | 通过 Orca Host 或无界面 CLI 池（`dsh --profile headless --json`）接入 |
 | **Pi / Claude Code / Gemini CLI / Cursor** | 协议开放可插拔 | 通过 Orca Host 或在 `models.json` 挂接实现 `ExecutorAdapter` 的自定义 CLI 适配器 |
 
@@ -84,7 +85,9 @@ Core 仅需 **Python ≥ 3.10**，**零第三方运行时依赖**。支持两种
 
 ### 方式 A：智能体一句话接入（推荐）
 
-适用于 **Antigravity、Orca、Claude Code、Codex、OpenCode、DSH、Pi** 等任意支持 Skill 的智能体：
+适用于 **Antigravity、[Orca](https://github.com/stablyai/orca)、Claude Code、Codex、OpenCode、DSH、Pi** 等任意支持 Skill 的智能体：
+
+> **推荐最佳体验 — [Orca](https://github.com/stablyai/orca)**：将 [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) 放入 `~/.agents/skills/gateforge/SKILL.md` 后，即可在一个对话窗口中用自然语言驱动 GateForge，同时在旁边并行查看隔离 Worktree、Diff、终端与可视化 `takeover` 接管，且内置 `OrcaHostAdapter` 开箱即用。其他任意支持 Skill 的智能体同样无缝适用。
 
 1. 将仓内技能 [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) 放入智能体的 Skills 目录（例如 `~/.agents/skills/gateforge/SKILL.md`）；
 2. 直接把下面这句话发给你的智能体：
