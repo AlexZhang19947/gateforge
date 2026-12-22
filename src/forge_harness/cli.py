@@ -12,6 +12,7 @@ from forge_harness import __version__
 from forge_harness.core.fsm import RunStateMachine, determine_initial_track
 from forge_harness.core.store import ControlPlaneStore
 from forge_harness.ops.doctor import run_doctor
+from forge_harness.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
 from forge_harness.routing.config import (
     default_config_root,
     default_state_root,
@@ -105,6 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sup.add_argument("run_id")
     p_sup.add_argument("--by", required=True, dest="replaced_by")
 
+    p_shadow = sub.add_parser("shadow-eval", help="Run read-only shadow evaluation on a repository git diff")
+    p_shadow.add_argument("--project", required=True)
+    p_shadow.add_argument("--repo", required=True)
+    p_shadow.add_argument("--base", default=None)
+    p_shadow.add_argument("--head", default="HEAD")
+    p_shadow.add_argument("--track", default="standard", choices=["fast", "standard", "heavy"])
+    p_shadow.add_argument("--write-report", action="store_true")
+
     p_quota = sub.add_parser("quota", help="Manage pool quota cooldowns and hints")
     q_sub = p_quota.add_subparsers(dest="quota_cmd", required=True)
     q_reset = q_sub.add_parser("reset")
@@ -170,6 +179,39 @@ def main(argv: list[str] | None = None) -> int:
         run = store.get_run(args.run_id)
         updated = RunStateMachine(store).supersede(args.run_id, run["owner_epoch"], replaced_by=args.replaced_by)
         print(json.dumps(updated, indent=2))
+        return 0
+
+    if args.command == "shadow-eval":
+        profile = load_project_profile(args.project, config_root=config_root)
+        repos = profile.get("repos", {})
+        if args.repo not in repos:
+            print(
+                json.dumps(
+                    {"ok": False, "error": f"Unknown repo key {args.repo!r}; available: {sorted(repos.keys())}"}
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        repo_cfg = repos[args.repo]
+        repo_path = Path(repo_cfg["local_path"])
+        base_ref = args.base or repo_cfg.get("default_base_branch", "main")
+        protected_paths: list[str] = list(profile.get("protected_test_paths") or [])
+        verification = repo_cfg.get("verification") or {}
+        for item in verification.get("protected_test_paths") or []:
+            if item not in protected_paths:
+                protected_paths.append(item)
+        report = evaluate_git_diff_shadow(
+            repo_path=repo_path,
+            base_ref=base_ref,
+            head_ref=args.head,
+            high_risk_paths=profile.get("high_risk_paths", []),
+            protected_test_paths=protected_paths,
+            initial_track=args.track,
+        )
+        if args.write_report:
+            out_path = write_shadow_report(report, args.state_root or default_state_root())
+            report = {**report, "report_path": str(out_path)}
+        print(json.dumps(report, indent=2, sort_keys=True))
         return 0
 
     if args.command == "quota":
