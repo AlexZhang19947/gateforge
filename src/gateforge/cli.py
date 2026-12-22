@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from gateforge import __version__
-from gateforge.adapters.integrations.github import GitHubClient
+from gateforge.adapters.integrations.github import GitHubClient, resolve_github_token
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.discuss import (
@@ -19,6 +19,7 @@ from gateforge.ops.discuss import (
     write_rfc_artifact,
 )
 from gateforge.ops.doctor import run_doctor
+from gateforge.ops.issue_sync import check_issue_claim_status
 from gateforge.ops.orchestrator import resume_run_pipeline, run_delivery_pipeline
 from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
 from gateforge.ops.verify_and_pr import open_pr_with_wal, run_independent_verify
@@ -43,9 +44,11 @@ def compute_dry_run_plan(
     tier: str = "M",
     risk: str = "normal",
     repo_key: str | None = None,
+    gh_issue: int | None = None,
     expected_paths: list[str] | None = None,
     config_root: Path | None = None,
     repo_root: Path | None = None,
+    github_client: Any = None,
 ) -> dict[str, Any]:
     """Pure plan computation: performs zero file writes, zero external calls, zero model invocations."""
     models_cfg = load_models_config(config_root=config_root)
@@ -68,7 +71,7 @@ def compute_dry_run_plan(
     staging_applicable = len(profile.get("environments", [])) > 0
     resolved_base_branch = str(repo_cfg.get("default_base_branch") or "main")
     release_topology = profile.get("release_topology", {})
-    return {
+    plan: dict[str, Any] = {
         "dry_run": True,
         "side_effects": "none",
         "project_id": project_id,
@@ -83,6 +86,16 @@ def compute_dry_run_plan(
         "release_topology": release_topology,
         "routing_snapshot": routing,
     }
+    if gh_issue is not None:
+        plan["gh_issue"] = gh_issue
+        gh_enabled = bool((profile.get("integrations") or {}).get("github", {}).get("enabled", False))
+        if gh_enabled:
+            plan["issue_claim_check"] = check_issue_claim_status(
+                repo_id=repo_cfg["repo_id"],
+                issue_number=gh_issue,
+                client=github_client,
+            )
+    return plan
 
 
 def _store(state_root: Path | None) -> ControlPlaneStore:
@@ -173,13 +186,19 @@ def _resolve_open_pr_base_branch(
     return str(topo.get("integration_branch") or topo.get("production_branch") or "main")
 
 
-def _build_pr_dispatch_fn(*, run_id: str, title: str | None = None, body: str | None = None):
+def _build_pr_dispatch_fn(
+    *,
+    run_id: str,
+    title: str | None = None,
+    body: str | None = None,
+    gh_issue: int | None = None,
+):
     """Build a stdlib-only GitHub PR dispatcher; credentials are read lazily at dispatch time."""
 
     def dispatch(request: dict[str, Any]) -> dict[str, Any]:
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        token = resolve_github_token()
         if not token:
-            raise RuntimeError("open-pr --execute requires GITHUB_TOKEN or GH_TOKEN")
+            raise RuntimeError("open-pr --execute requires GITHUB_TOKEN, GH_TOKEN, or `gh auth login`")
         repo_id = str(request.get("repo_id") or "")
         if not repo_id.startswith("github:"):
             raise ValueError(f"Unsupported repo_id {repo_id!r}; expected github:<owner>/<repo>")
@@ -196,7 +215,10 @@ def _build_pr_dispatch_fn(*, run_id: str, title: str | None = None, body: str | 
         if existing is not None:
             return existing
         pr_title = title or f"GateForge: {branch or run_id}"
-        pr_body = body or f"Created by GateForge run `{run_id}`."
+        default_body = f"Created by GateForge run `{run_id}`."
+        if gh_issue is not None:
+            default_body = f"Refs #{gh_issue}\n\n{default_body}"
+        pr_body = body or default_body
         return client.create_pull_request(
             owner,
             repo,
@@ -267,6 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--tier", default="M", choices=["S", "M", "L"])
     p_run.add_argument("--risk", default="normal", choices=["normal", "high"])
     p_run.add_argument("--repo", default=None)
+    p_run.add_argument("--gh-issue", type=int, default=None, help="Linked GitHub issue number for pre-check and WAL claim/linkback")
     p_run.add_argument(
         "--task-kind",
         default="feature",
@@ -403,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
                 tier=args.tier,
                 risk=args.risk,
                 repo_key=args.repo,
+                gh_issue=args.gh_issue,
                 config_root=config_root,
             )
             print(json.dumps(plan, indent=2))
@@ -416,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
                 tier=args.tier,
                 risk=args.risk,
                 task_kind=args.task_kind,
+                gh_issue=args.gh_issue,
                 config_root=config_root,
                 state_root=state_root,
             )
@@ -632,7 +657,18 @@ def main(argv: list[str] | None = None) -> int:
             profile = _load_profile_best_effort(run.get("project_id"), config_root)
             if profile is None:
                 profile = _fallback_profile(str(run.get("project_id") or ""))
-            dispatch = _build_pr_dispatch_fn(run_id=args.run_id, title=args.title, body=args.body)
+            claim_receipts = store.list_receipts(args.run_id, "issue_claim")
+            linked_issue: int | None = None
+            if claim_receipts:
+                last_payload = claim_receipts[-1].get("payload") or {}
+                if isinstance(last_payload, dict) and last_payload.get("issue_number"):
+                    linked_issue = int(last_payload["issue_number"])
+            dispatch = _build_pr_dispatch_fn(
+                run_id=args.run_id,
+                title=args.title,
+                body=args.body,
+                gh_issue=linked_issue,
+            )
             result = open_pr_with_wal(
                 run_id=args.run_id,
                 state_root=state_root,

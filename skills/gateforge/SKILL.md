@@ -16,9 +16,9 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
 - **Shadow diff evaluation (read-only, non-blocking)**:
   `gateforge shadow-eval --project <project> --repo <repo> [--base <ref>] [--head HEAD] [--write-report]`
 - **Zero-side-effect plan preview**:
-  `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] --dry-run`
-- **Start live isolated-worktree delivery run** (only when explicitly authorized):
-  `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
+  `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] --dry-run`
+- **Start live isolated-worktree delivery run** (only when explicitly authorized; `--gh-issue <N>` auto-claims Assignee + posts idempotent linkback via WAL):
+  `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
 - **Independent verification & WAL PR creation**:
   `gateforge verify <run_id> [--dry-run]`
   `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)

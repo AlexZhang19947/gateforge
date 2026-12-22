@@ -3,11 +3,44 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import urllib.error
 import urllib.request
 from typing import Any
 
 LINKBACK_MARKER = "<!-- issue-sync-linkback -->"
+
+
+def parse_github_repo_id(repo_id: str) -> tuple[str, str] | None:
+    """Parse 'github:owner/repo' into (owner, repo), or return None."""
+    if not isinstance(repo_id, str) or not repo_id.startswith("github:"):
+        return None
+    slug = repo_id[len("github:") :]
+    owner, sep, repo = slug.partition("/")
+    if not sep or not owner.strip() or not repo.strip():
+        return None
+    return owner.strip(), repo.strip()
+
+
+def resolve_github_token() -> str | None:
+    """Resolve GitHub token from env vars or logged-in `gh auth token` CLI."""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token and token.strip():
+        return token.strip()
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 class GitHubAPIError(RuntimeError):
@@ -33,7 +66,7 @@ class GitHubClient:
                 "Authorization": f"Bearer {self._token}",
                 "X-GitHub-Api-Version": "2022-11-28",
                 "Content-Type": "application/json",
-                "User-Agent": "gategateforge/1.8",
+                "User-Agent": "gateforge/1.9",
             },
         )
         try:
@@ -80,6 +113,36 @@ class GitHubClient:
             "PUT",
             f"/repos/{owner}/{repo}/pulls/{pr_number}/merge",
             {"merge_method": "squash", "sha": expected_head_sha},
+        )
+
+    def get_authenticated_login(self) -> str:
+        data = self._request("GET", "/user")
+        if not isinstance(data, dict) or not data.get("login"):
+            raise GitHubAPIError("Unable to resolve authenticated GitHub login from /user")
+        return str(data["login"])
+
+    def get_issue(self, owner: str, repo: str, issue_number: int) -> dict[str, Any]:
+        data = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}")
+        if not isinstance(data, dict):
+            raise GitHubAPIError(f"Unexpected issue payload for {owner}/{repo}#{issue_number}")
+        return data
+
+    def add_assignees(
+        self, owner: str, repo: str, issue_number: int, assignees: list[str]
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/issues/{issue_number}/assignees",
+            {"assignees": list(assignees)},
+        )
+
+    def add_labels(
+        self, owner: str, repo: str, issue_number: int, labels: list[str]
+    ) -> Any:
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/issues/{issue_number}/labels",
+            {"labels": list(labels)},
         )
 
     def upsert_idempotent_issue_linkback(self, owner: str, repo: str, issue_number: int, run_id: str, body: str) -> dict[str, Any]:

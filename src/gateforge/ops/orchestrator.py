@@ -16,6 +16,7 @@ from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.wal import ExternalWAL
+from gateforge.ops.issue_sync import claim_github_issue
 from gateforge.routing.config import (
     default_config_root,
     default_state_root,
@@ -179,8 +180,9 @@ def _summary(
     head_sha: str | None = None,
     merge_tree_sha: str | None = None,
     changed_files: list[str] | None = None,
+    issue_claim: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    out = {
         "ok": bool(handoff_accepted),
         "run_id": run["run_id"],
         "phase": run["phase"],
@@ -199,6 +201,9 @@ def _summary(
         "changed_files": list(changed_files or []),
         "failure_reason": failure_reason,
     }
+    if issue_claim is not None:
+        out["issue_claim"] = issue_claim
+    return out
 
 
 def run_delivery_pipeline(
@@ -209,11 +214,13 @@ def run_delivery_pipeline(
     tier: str = "M",
     risk: str = "normal",
     task_kind: str = "feature",
+    gh_issue: int | None = None,
     config_root: Path | None = None,
     state_root: Path | None = None,
     run_id: str | None = None,
     expected_paths: list[str] | None = None,
     adapter_override: Any = None,
+    github_client_override: Any = None,
     local_check_commands: list[str] | None = None,
     causal_repro: dict[str, Any] | None = None,
     waiver_reason: str | None = None,
@@ -285,9 +292,27 @@ def run_delivery_pipeline(
         phase="IMPLEMENT",
         status="RUNNING",
         event_type="IMPLEMENT_STARTED",
-        event_payload={"branch_name": branch_name, "worktree_path": str(worktree_path)},
+        event_payload={
+            "branch_name": branch_name,
+            "worktree_path": str(worktree_path),
+            **({"gh_issue": gh_issue} if gh_issue is not None else {}),
+        },
     )
     epoch = int(run["owner_epoch"])
+
+    issue_claim_receipt: dict[str, Any] | None = None
+    if gh_issue is not None:
+        issue_claim_receipt = claim_github_issue(
+            store=store,
+            run_id=resolved_run_id,
+            owner_epoch=epoch,
+            repo_id=repo_cfg["repo_id"],
+            issue_number=gh_issue,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            profile=profile,
+            client=github_client_override,
+        )
 
     slots = routing.get("frozen_slots", {})
     coder_slot = slots.get("slot:coder")
@@ -532,6 +557,7 @@ def run_delivery_pipeline(
         head_sha=head_sha,
         merge_tree_sha=merge_tree_sha,
         changed_files=changed_files,
+        issue_claim=issue_claim_receipt,
     )
 
 
