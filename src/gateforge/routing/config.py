@@ -117,9 +117,10 @@ def detect_local_models_config(
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> tuple[dict[str, Any], list[str]]:
     """Auto-detect installed agent CLIs/hosts and synthesize a ready-to-run models.v1 config."""
-    candidates: list[tuple[str, str, dict[str, Any], str, str]] = [
+    candidates: list[tuple[str, tuple[str, ...], str, dict[str, Any], str, str]] = [
         (
             "codex",
+            ("codex",),
             "codex",
             {"engine": "cli", "provider": "openai", "family": "openai", "command": ["codex", "exec"], "allowed_data_tiers": ["public", "private"]},
             "gpt-6.3-astra",
@@ -127,6 +128,7 @@ def detect_local_models_config(
         ),
         (
             "opencode",
+            ("opencode",),
             "opencode",
             {"engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--auto", "--format", "json"], "allowed_data_tiers": ["public", "private"]},
             "opencode-go/deepseek-v4.1-flash",
@@ -134,13 +136,23 @@ def detect_local_models_config(
         ),
         (
             "orca",
+            ("orca",),
             "orca_host",
             {"engine": "host", "provider": "host_runtime", "family": "google", "command": ["orca", "agent", "launch", "--agent", "antigravity"], "allowed_data_tiers": ["public", "private"]},
             "gemini-4-neon",
             "medium",
         ),
         (
+            "antigravity",
+            ("agy", "antigravity"),
+            "antigravity",
+            {"engine": "cli", "provider": "google", "family": "google", "command": ["agy"], "allowed_data_tiers": ["public", "private"]},
+            "gemini-4-neon",
+            "medium",
+        ),
+        (
             "claude",
+            ("claude",),
             "claude_cli",
             {"engine": "cli", "provider": "anthropic", "family": "anthropic", "command": ["claude", "-p"], "allowed_data_tiers": ["public", "private"]},
             "claude-sonnet-5-5",
@@ -148,6 +160,7 @@ def detect_local_models_config(
         ),
         (
             "dsh",
+            ("dsh",),
             "dsh_cli",
             {"engine": "cli", "provider": "deepseek", "family": "deepseek", "command": ["dsh", "--profile", "headless", "--json"], "allowed_data_tiers": ["public", "private"]},
             "deepseek-v4-flash",
@@ -155,6 +168,7 @@ def detect_local_models_config(
         ),
         (
             "pi",
+            ("pi",),
             "pi_cli",
             {"engine": "cli", "provider": "pi", "family": "pi", "command": ["pi"], "allowed_data_tiers": ["public", "private"]},
             "default",
@@ -165,10 +179,14 @@ def detect_local_models_config(
     detected_tools: list[str] = []
     pools: dict[str, dict[str, Any]] = {}
     defaults: dict[str, tuple[str, str]] = {}
-    for bin_name, pool_name, pool_cfg, default_model, default_effort in candidates:
-        if which_fn(bin_name):
-            detected_tools.append(bin_name)
-            pools[pool_name] = pool_cfg
+    for tool_name, bin_names, pool_name, pool_cfg, default_model, default_effort in candidates:
+        matched_bin = next((b for b in bin_names if which_fn(b)), None)
+        if matched_bin:
+            detected_tools.append(tool_name)
+            cfg_copy = copy.deepcopy(pool_cfg)
+            if cfg_copy.get("command") and tool_name == "antigravity":
+                cfg_copy["command"] = [matched_bin]
+            pools[pool_name] = cfg_copy
             defaults[pool_name] = (default_model, default_effort)
 
     if not pools:
@@ -177,7 +195,7 @@ def detect_local_models_config(
     first_pool = next(iter(pools.keys()))
     coder_pool = "opencode" if "opencode" in pools else ("codex" if "codex" in pools else first_pool)
     auditor_pool = "codex" if "codex" in pools else ("claude_cli" if "claude_cli" in pools else first_pool)
-    coord_pool = "orca_host" if "orca_host" in pools else auditor_pool
+    coord_pool = "orca_host" if "orca_host" in pools else ("antigravity" if "antigravity" in pools else auditor_pool)
 
     slots = {
         "slot:coordinator": {"pool": coord_pool, "model": defaults[coord_pool][0], "effort": defaults[coord_pool][1]},
@@ -187,7 +205,7 @@ def detect_local_models_config(
     return {"schema_version": "models.v1", "pools": pools, "slots": slots}, detected_tools
 
 
-KNOWN_DETECTABLE_TOOLS: tuple[str, ...] = ("codex", "opencode", "orca", "claude", "dsh", "pi")
+KNOWN_DETECTABLE_TOOLS: tuple[str, ...] = ("codex", "opencode", "orca", "antigravity", "claude", "dsh", "pi")
 
 _SLOT_ROLE_REASONS: dict[str, str] = {
     "slot:coordinator": "Orchestrates planning, task decomposition, and routing; moderate effort balances speed and quota.",

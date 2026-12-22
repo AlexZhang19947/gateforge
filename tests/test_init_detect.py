@@ -25,6 +25,17 @@ class TestSmartInit(unittest.TestCase):
         self.assertEqual(cfg["slots"]["slot:coder"]["pool"], "claude_cli")
         self.assertEqual(cfg["slots"]["slot:auditor"]["pool"], "claude_cli")
 
+    def test_detect_standalone_antigravity_via_agy_cli(self) -> None:
+        fallback = {"schema_version": "models.v1", "pools": {}, "slots": {}}
+        cfg, detected = detect_local_models_config(
+            fallback_template=fallback,
+            which_fn=lambda name: "/usr/local/bin/agy" if name == "agy" else None,
+        )
+        self.assertEqual(detected, ["antigravity"])
+        self.assertIn("antigravity", cfg["pools"])
+        self.assertEqual(cfg["pools"]["antigravity"]["command"], ["agy"])
+        self.assertEqual(cfg["slots"]["slot:coordinator"]["pool"], "antigravity")
+
     def test_detect_zero_tools_falls_back_cleanly(self) -> None:
         fallback = {"schema_version": "models.v1", "pools": {"p": {"provider": "openai"}}, "slots": {}}
         cfg, detected = detect_local_models_config(
