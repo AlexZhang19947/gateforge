@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_harness.core.fsm import match_high_risk_paths
-from forge_harness.core.redactor import contains_secret, redact_obj
+from forge_harness.core.redactor import redact_obj, scan_secret_findings
 from forge_harness.verification.tamper_guard import detect_test_tampering
 from forge_harness.verification.triage import classify_ci_failure
 
@@ -153,8 +153,33 @@ def evaluate_git_diff_shadow(
     high_risk_hits = match_high_risk_paths(changed_files, high_risk_paths or [])
     would_upgrade_to_heavy = bool(high_risk_hits) and initial_track != "heavy"
 
-    # 2. Secret scan over the diff text.
-    secret_scan_ok = not contains_secret(diff_text)
+    # 2. Secret scan over added lines only, attributed to the current diff file.
+    findings: list[dict[str, str]] = []
+    seen_findings: set[tuple[str, str]] = set()
+    cur_file: str | None = None
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("diff --git "):
+            cur_file = None
+            continue
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target.startswith("b/"):
+                cur_file = target[2:]
+            elif target == "/dev/null":
+                cur_file = None
+            else:
+                cur_file = target.strip('"')
+            continue
+        if raw_line.startswith("--- "):
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            added_line = raw_line[1:]
+            for finding in scan_secret_findings(added_line, source_path=cur_file):
+                key = (finding["path"], finding["rule"])
+                if key not in seen_findings:
+                    seen_findings.add(key)
+                    findings.append(finding)
+    secret_scan_ok = not findings
 
     # 3. Test-tampering guard over changed test source at base vs head.
     base_test_ids: list[str] = []
@@ -199,6 +224,7 @@ def evaluate_git_diff_shadow(
         "high_risk_hits": high_risk_hits,
         "would_upgrade_to_heavy": would_upgrade_to_heavy,
         "secret_scan_ok": secret_scan_ok,
+        "secret_findings": findings,
         "tamper_warnings": tamper_warnings,
         "ci_triage": ci_triage,
     }

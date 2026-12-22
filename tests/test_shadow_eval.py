@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from forge_harness.cli import main
+from forge_harness.core.redactor import scan_secret_findings
 from forge_harness.ops.shadow_eval import (
     evaluate_git_diff_shadow,
     extract_test_ids_from_source,
@@ -253,6 +254,64 @@ class TestShadowEval(unittest.TestCase):
             self.assertTrue(report_path.exists())
             self.assertEqual(report_path.parent, state_root / "shadow_reports")
             self.assertEqual(_git(repo, "status", "--porcelain"), "")
+
+    def test_placeholders_and_variable_references_do_not_trigger_secret_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _, _ = _build_repo(root)
+            placeholder_line = "api_" + 'key="test-dummy-key"'
+            reference_line = "api_" + "key=settings.api_key"
+            (repo / "tests" / "test_config.py").write_text(
+                placeholder_line + "\n" + reference_line + "\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "add benign test config")
+
+            report = evaluate_git_diff_shadow(
+                repo_path=repo,
+                base_ref="develop",
+                head_ref="HEAD",
+                protected_test_paths=["tests/"],
+            )
+            self.assertEqual(report["secret_findings"], [])
+            self.assertTrue(report["secret_scan_ok"])
+            self.assertEqual(report["secret_scan_ok"], len(report["secret_findings"]) == 0)
+
+    def test_high_confidence_token_in_test_file_is_reported_without_raw_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _, _ = _build_repo(root)
+            token = "ghp_" + "A" * 24
+            (repo / "tests" / "test_secret_leak.py").write_text(
+                f'TOKEN = "{token}"\n',
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "add leaked token to test")
+
+            report = evaluate_git_diff_shadow(
+                repo_path=repo,
+                base_ref="develop",
+                head_ref="HEAD",
+                protected_test_paths=["tests/"],
+            )
+            self.assertFalse(report["secret_scan_ok"])
+            self.assertEqual(report["secret_scan_ok"], len(report["secret_findings"]) == 0)
+            self.assertEqual(
+                report["secret_findings"],
+                [{"path": "tests/test_secret_leak.py", "rule": "github_pat"}],
+            )
+            self.assertNotIn(token, json.dumps(report))
+
+    def test_scan_secret_findings_reports_rule_without_value(self) -> None:
+        token = "ghp_" + "A" * 24
+        findings = scan_secret_findings(f'TOKEN = "{token}"', source_path="tests/test_secret.py")
+        self.assertEqual(findings, [{"path": "tests/test_secret.py", "rule": "github_pat"}])
+        self.assertNotIn(token, json.dumps(findings))
+
+        real_line = "api_" + "key=supersecretvalue123"
+        self.assertEqual(scan_secret_findings(real_line), [{"path": "<text>", "rule": "kv_secret"}])
 
 
 if __name__ == "__main__":

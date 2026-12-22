@@ -31,6 +31,70 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_KV_PLACEHOLDER_PREFIXES = (
+    "test-",
+    "fake-",
+    "dummy-",
+    "example-",
+    "mock-",
+    "sample-",
+    "placeholder",
+    "changeme",
+    "your_",
+    "xxx",
+)
+_KV_IDENTIFIER_LITERALS = frozenset({"none", "true", "false", "null", "undefined"})
+_PEM_HEADER_SCAN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+
+def _is_kv_placeholder(value: str) -> bool:
+    lowered = value.strip().lower()
+    if not lowered:
+        return True
+    if lowered in {"redacted", "<redacted>"} or lowered.startswith("redacted"):
+        return True
+    return lowered.startswith(_KV_PLACEHOLDER_PREFIXES)
+
+
+def _is_kv_false_positive(value: str, *, quoted: bool) -> bool:
+    if _is_kv_placeholder(value):
+        return True
+    if quoted:
+        return False
+    if any(ch in value for ch in "().[]"):
+        return True
+    if value.lower() in _KV_IDENTIFIER_LITERALS:
+        return True
+    # Pure uppercase env-var references like OPENAI_API_KEY are not literals.
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*", value) is not None:
+        return True
+    return False
+
+
+def scan_secret_findings(text: str, *, source_path: str | None = None) -> list[dict[str, str]]:
+    """Return redacted secret findings (path + rule only; never the secret value)."""
+    path = source_path or "<text>"
+    findings: list[dict[str, str]] = []
+    for name, pattern in _SECRET_PATTERNS:
+        if name == "pem_private_key":
+            matched = _PEM_HEADER_SCAN_RE.search(text) is not None
+        elif name == "kv_secret":
+            matched = False
+            for match in pattern.finditer(text):
+                separator = match.group(2)
+                value = match.group(3)
+                quoted = separator.endswith(("'", '"'))
+                if _is_kv_false_positive(value, quoted=quoted):
+                    continue
+                matched = True
+                break
+        else:
+            matched = pattern.search(text) is not None
+        if matched:
+            findings.append({"path": path, "rule": name})
+    return findings
+
+
 def redact_text(text: str) -> str:
     """Replace recognized secret patterns in text with a safe placeholder."""
     result = text
