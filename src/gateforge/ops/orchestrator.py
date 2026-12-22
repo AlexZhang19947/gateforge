@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 import uuid
 from pathlib import Path
@@ -106,6 +107,33 @@ def select_adapter_for_slot(slot_cfg: dict[str, Any]) -> Any:
     raise ValueError(f"Unsupported adapter slot configuration: engine={engine!r}, pool={pool!r}, provider={provider!r}")
 
 
+DEFAULT_TRACK_TIMEOUT_SECONDS: dict[str, float] = {
+    "fast": 600.0,
+    "standard": 1200.0,
+    "heavy": 1800.0,
+}
+
+
+def resolve_executor_timeout_seconds(track: str, timeout_override: float | None = None) -> float:
+    """Resolve executor timeout in seconds by track, with optional explicit override."""
+    if timeout_override is not None:
+        if timeout_override <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        return float(timeout_override)
+    return float(DEFAULT_TRACK_TIMEOUT_SECONDS.get(str(track).strip().lower(), 1200.0))
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
 def _invoke_adapter(
     adapter: Any,
     *,
@@ -113,24 +141,52 @@ def _invoke_adapter(
     cwd: Path,
     model: str,
     effort: str,
+    timeout_seconds: float | None = None,
 ) -> EngineInvocationResult:
     if hasattr(adapter, "invoke"):
-        return adapter.invoke(
-            prompt=prompt,
-            cwd=str(cwd),
-            model=model,
-            effort=effort,
-            read_only=False,
-        )
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "cwd": str(cwd),
+            "model": model,
+            "effort": effort,
+            "read_only": False,
+        }
+        if timeout_seconds is not None and _accepts_kwarg(adapter.invoke, "timeout_seconds"):
+            kwargs["timeout_seconds"] = timeout_seconds
+        return adapter.invoke(**kwargs)
     if hasattr(adapter, "launch_agent"):
-        return adapter.launch_agent(
-            agent_id="slot:coder",
-            model=model,
-            prompt=prompt,
-            workspace=str(cwd),
-            effort=effort,
-        )
+        kwargs = {
+            "agent_id": "slot:coder",
+            "model": model,
+            "prompt": prompt,
+            "workspace": str(cwd),
+            "effort": effort,
+        }
+        if timeout_seconds is not None and _accepts_kwarg(adapter.launch_agent, "timeout_seconds"):
+            kwargs["timeout_seconds"] = timeout_seconds
+        return adapter.launch_agent(**kwargs)
     raise TypeError(f"Adapter {type(adapter).__name__} exposes neither invoke() nor launch_agent()")
+
+
+def _list_worktree_partial_changes(worktree_path: Path) -> list[str]:
+    """Return modified or untracked file paths in the worktree (best-effort)."""
+    try:
+        status = _git_text(worktree_path, ["status", "--porcelain"])
+    except Exception:
+        return []
+    files: list[str] = []
+    seen: set[str] = set()
+    for raw_line in status.splitlines():
+        if len(raw_line) < 4:
+            continue
+        entry = raw_line[3:].strip()
+        if " -> " in entry:
+            entry = entry.split(" -> ", 1)[1].strip()
+        entry = entry.strip('"')
+        if entry and entry not in seen:
+            seen.add(entry)
+            files.append(entry)
+    return files
 
 
 def _commit_worktree_changes(worktree_path: Path, run_id: str) -> None:
@@ -181,6 +237,8 @@ def _summary(
     merge_tree_sha: str | None = None,
     changed_files: list[str] | None = None,
     issue_claim: dict[str, Any] | None = None,
+    executor_timeout_seconds: float | None = None,
+    partial_changed_files: list[str] | None = None,
 ) -> dict[str, Any]:
     out = {
         "ok": bool(handoff_accepted),
@@ -201,6 +259,14 @@ def _summary(
         "changed_files": list(changed_files or []),
         "failure_reason": failure_reason,
     }
+    if executor_timeout_seconds is not None:
+        out["executor_timeout_seconds"] = executor_timeout_seconds
+    if partial_changed_files:
+        out["partial_changed_files"] = list(partial_changed_files)
+        out["resume_hint"] = (
+            f"Worktree {worktree_path} already has {len(partial_changed_files)} "
+            "modified/untracked file(s); resume in-place instead of discarding."
+        )
     if issue_claim is not None:
         out["issue_claim"] = issue_claim
     return out
@@ -215,6 +281,7 @@ def run_delivery_pipeline(
     risk: str = "normal",
     task_kind: str = "feature",
     gh_issue: int | None = None,
+    timeout_seconds: float | None = None,
     config_root: Path | None = None,
     state_root: Path | None = None,
     run_id: str | None = None,
@@ -340,6 +407,7 @@ def run_delivery_pipeline(
         "Modify files only inside the current working directory."
     )
 
+    effective_timeout = resolve_executor_timeout_seconds(track, timeout_seconds)
     invocation_error: str | None = None
     try:
         invocation = _invoke_adapter(
@@ -348,6 +416,7 @@ def run_delivery_pipeline(
             cwd=worktree_path,
             model=declared_model,
             effort=effort,
+            timeout_seconds=effective_timeout,
         )
     except Exception as exc:  # pragma: no cover - defensive path for adapter failures
         invocation = None
@@ -398,6 +467,7 @@ def run_delivery_pipeline(
 
     if invocation is None:
         reason = invocation_error or "executor invocation failed"
+        partial_files = _list_worktree_partial_changes(worktree_path)
         run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
         return _summary(
             run=run,
@@ -408,6 +478,9 @@ def run_delivery_pipeline(
             handoff_accepted=False,
             failure_reason=reason,
             base_sha=base_sha,
+            issue_claim=issue_claim_receipt,
+            executor_timeout_seconds=effective_timeout,
+            partial_changed_files=partial_files,
         )
 
     if isinstance(invocation.usage, dict):
@@ -421,12 +494,14 @@ def run_delivery_pipeline(
                 "session_id": invocation.session_id,
                 "declared_model": invocation.declared_model,
                 "actual_model": invocation.actual_model,
+                "timeout_seconds": effective_timeout,
                 "usage": invocation.usage,
             },
         )
 
     if invocation.exit_code != 0:
         reason = f"executor exit_code={invocation.exit_code}: {invocation.stderr.strip()[:200]}"
+        partial_files = _list_worktree_partial_changes(worktree_path)
         run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
         return _summary(
             run=run,
@@ -437,6 +512,9 @@ def run_delivery_pipeline(
             handoff_accepted=False,
             failure_reason=reason,
             base_sha=base_sha,
+            issue_claim=issue_claim_receipt,
+            executor_timeout_seconds=effective_timeout,
+            partial_changed_files=partial_files,
         )
 
     if model_verification_blocked:
@@ -558,6 +636,7 @@ def run_delivery_pipeline(
         merge_tree_sha=merge_tree_sha,
         changed_files=changed_files,
         issue_claim=issue_claim_receipt,
+        executor_timeout_seconds=effective_timeout,
     )
 
 

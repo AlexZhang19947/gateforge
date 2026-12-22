@@ -101,7 +101,7 @@ class OrcaHostAdapter:
         if not request_id:
             raise RuntimeError(f"orca agent send did not report a request_id: {send.stdout!r}")
 
-        wait_budget = max(1, min(int(timeout_seconds), 600))
+        wait_budget = max(1, int(timeout_seconds))
         wait = call_runner(
             self._runner,
             [self._binary, "agent", "wait", request_id, "--timeout", str(wait_budget), "--json"],

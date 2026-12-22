@@ -20,7 +20,11 @@ from gateforge.ops.discuss import (
 )
 from gateforge.ops.doctor import run_doctor
 from gateforge.ops.issue_sync import check_issue_claim_status
-from gateforge.ops.orchestrator import resume_run_pipeline, run_delivery_pipeline
+from gateforge.ops.orchestrator import (
+    resolve_executor_timeout_seconds,
+    resume_run_pipeline,
+    run_delivery_pipeline,
+)
 from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
 from gateforge.ops.verify_and_pr import open_pr_with_wal, run_independent_verify
 from gateforge.routing.config import (
@@ -45,6 +49,7 @@ def compute_dry_run_plan(
     risk: str = "normal",
     repo_key: str | None = None,
     gh_issue: int | None = None,
+    timeout_seconds: float | None = None,
     expected_paths: list[str] | None = None,
     config_root: Path | None = None,
     repo_root: Path | None = None,
@@ -81,6 +86,7 @@ def compute_dry_run_plan(
         "release_topology_mode": release_topology.get("mode", "trunk_based"),
         "goal": goal,
         "track": track,
+        "executor_timeout_seconds": resolve_executor_timeout_seconds(track, timeout_seconds),
         "staging_verify_phase": "APPLICABLE" if staging_applicable else "NOT_APPLICABLE",
         "approval_policy": profile.get("approval_policy", {}),
         "release_topology": release_topology,
@@ -291,6 +297,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--repo", default=None)
     p_run.add_argument("--gh-issue", type=int, default=None, help="Linked GitHub issue number for pre-check and WAL claim/linkback")
     p_run.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Override executor timeout in seconds (defaults: fast=600, standard=1200, heavy=1800)",
+    )
+    p_run.add_argument(
         "--task-kind",
         default="feature",
         choices=["feature", "bugfix", "refactor", "chore", "hotfix"],
@@ -427,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
                 risk=args.risk,
                 repo_key=args.repo,
                 gh_issue=args.gh_issue,
+                timeout_seconds=args.timeout,
                 config_root=config_root,
             )
             print(json.dumps(plan, indent=2))
@@ -441,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                 risk=args.risk,
                 task_kind=args.task_kind,
                 gh_issue=args.gh_issue,
+                timeout_seconds=args.timeout,
                 config_root=config_root,
                 state_root=state_root,
             )
