@@ -10,7 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from gateforge.cli import main
-from gateforge.routing.config import detect_local_models_config
+from gateforge.routing.config import detect_local_models_config, explain_model_assignments
 
 
 class TestSmartInit(unittest.TestCase):
@@ -34,6 +34,34 @@ class TestSmartInit(unittest.TestCase):
         self.assertEqual(detected, [])
         self.assertEqual(cfg, fallback)
 
+    def test_explain_model_assignments_distinguishes_cross_vs_same_family(self) -> None:
+        fallback = {"schema_version": "models.v1", "pools": {}, "slots": {}}
+        cross_cfg, cross_detected = detect_local_models_config(
+            fallback_template=fallback,
+            which_fn=lambda name: f"/usr/bin/{name}" if name in {"opencode", "codex"} else None,
+        )
+        cross_exp = explain_model_assignments(
+            models_cfg=cross_cfg,
+            detected_tools=cross_detected,
+            config_root=Path("/tmp/gf-cfg"),
+        )
+        self.assertEqual(cross_exp["diversity_tier"], "cross_family")
+        self.assertIn("slot:coder", cross_exp["slot_rationale"])
+        self.assertIn("slot:auditor", cross_exp["slot_rationale"])
+        self.assertEqual(cross_exp["footprint"]["repo_files_added"], 0)
+        self.assertIn("claude", cross_exp["undetected_tools"])
+
+        single_cfg, single_detected = detect_local_models_config(
+            fallback_template=fallback,
+            which_fn=lambda name: "/usr/bin/claude" if name == "claude" else None,
+        )
+        single_exp = explain_model_assignments(
+            models_cfg=single_cfg,
+            detected_tools=single_detected,
+            config_root=Path("/tmp/gf-cfg"),
+        )
+        self.assertEqual(single_exp["diversity_tier"], "same_family")
+
     def test_cli_init_prints_assigned_slots_and_next_steps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
@@ -43,6 +71,10 @@ class TestSmartInit(unittest.TestCase):
             out = json.loads(buf.getvalue())
             self.assertTrue(out["ok"])
             self.assertIn("assigned_slots", out)
+            self.assertIn("assignment_explanation", out)
+            exp = out["assignment_explanation"]
+            self.assertIn(exp["diversity_tier"], {"cross_family", "same_family"})
+            self.assertEqual(exp["footprint"]["repo_files_added"], 0)
             self.assertIn("next_steps", out)
             self.assertGreaterEqual(len(out["next_steps"]), 3)
 

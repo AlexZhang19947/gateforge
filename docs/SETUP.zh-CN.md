@@ -20,7 +20,11 @@
    - 本地仓库路径：<例如：/path/to/my-repo 或 C:\Users\me\code\my-repo>
    - 分支模式：<trunk_based（单主干 main）或 two_stage_promotion（develop -> main）>
    - 本地 L1 自检命令：<例如：pytest -q 或 npm test>
-5. 运行 `gateforge doctor --project <你的项目名>` 和 `gateforge run --project <你的项目名> --goal "冒烟预演" --dry-run`，把探测到的角色绑定和预演计划汇报给我。
+5. 运行 `gateforge doctor --project <你的项目名>` 和 `gateforge run --project <你的项目名> --goal "冒烟预演" --dry-run`。
+6. 用通俗易懂的表格向我汇报以下透明清单：
+   - **角色（`coordinator`/`coder`/`auditor`）× 智能体/池 × 模型 × 强度（`effort`）× 分配理由**；
+   - 我当前的**诚实对抗多样性评级**（`cross_family` 真跨家族 vs `same_family` 单家族隔离）及含义；
+   - **数据与本地足迹确认**（哪些供应商在 `allowed_providers` 内、业务仓库 0 新增文件，以及后续想换模型或调低强度时改 `models.json` 哪一行）。
 ```
 
 > **全平台说明**：`~/.config/gateforge/` 在 Windows 下自动解析为 `%USERPROFILE%\.config\gateforge\`；`chmod 600` 仅在 macOS / Linux 下需要。
@@ -117,7 +121,17 @@
 3. **`verification.l1_commands`**：`PreHandoffHook` 在交接前自动跑的本地单测/静态检查命令。
 4. **`allowed_providers`**：允许接触该项目代码的模型供应商白名单。
 
-## 5. 全平台排障速查（macOS / Linux / Windows）
+## 5. 透明声明、隐私边界与红线
+
+- **分配理由全透明（`gateforge init`）**：每次初始化都会输出 `assignment_explanation`，讲清楚探测到/未探测到哪些工具、每个角色为何分配该模型与强度、当前属于 `cross_family` 还是 `same_family` 评级，以及如何修改 `~/.config/gateforge/models.json`。
+- **数据流向与零遥测**：GateForge **自身零遥测、不向任何第三方上传数据**；只有 `allowed_providers` 白名单里的模型供应商会接触项目上下文；所有落盘 CAS 日志与轨迹均强制经过 `Redactor` 脱敏。
+- **零惊喜本地足迹与干净卸载**：
+  - 仅在 `~/.config/gateforge/`（配置）与 `~/.local/state/gateforge/`（SQLite WAL 与隔离 worktree）写入，**业务仓库 0 新增文件**；
+  - 随时干净卸载：`pip uninstall gateforge` 并删除上述两个目录即可。
+- **额度与人工门禁预告**：`--dry-run` 在真正调用模型或写入 GitHub 前，先展示轨道、模型槽位、高危升轨条件与必须人工拍板的节点。
+- **GateForge 绝不做的 4 件事**：绝不托管或上传你的 API Key；绝不绕过 GitHub 分支保护；绝不自动部署生产（硬锁 `mandatory_human`）；绝不在无加固 `--network=none` 容器时自动执行不可信反例代码。
+
+## 6. 全平台排障速查（macOS / Linux / Windows）
 
 - **Python 版本低于 3.10**：确认 `python3 --version`（Windows 下用 `py -3 --version`）为 `>= 3.10`。
 - **GitHub 鉴权**：执行 `gateforge open-pr --execute` 前先运行 `gh auth login`（或设置 `GITHUB_TOKEN` / `GH_TOKEN`）。

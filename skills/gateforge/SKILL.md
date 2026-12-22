@@ -37,4 +37,5 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
 ## Safety Boundaries
 
 1. Run `gateforge doctor` or `--dry-run` before first live execution on a project.
-2. Never bypass `production_gate: mandatory_human`, never commit secrets, and never run destructive cleanup without explicit user authorization.
+2. After `gateforge init` or `--dry-run`, clearly present the role/agent/model/effort assignment rationale, honest diversity tier (`cross_family` vs `same_family`), and upcoming human gates to the user before running `--execute`.
+3. Never bypass `production_gate: mandatory_human`, never commit secrets, and never run destructive cleanup without explicit user authorization.

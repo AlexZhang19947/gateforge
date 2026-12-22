@@ -108,6 +108,12 @@ Every core invariant is verified offline via fault-injection in [`tests/test_acc
 - **External Companion (Shipped)**: [**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) — read-only GitHub Issue triage + maintainer `gateforge:approved` delivery trigger.
 - **v2.0 (Next)**: Offline forensic HTML dashboard & empirical telemetry reviews.
 
+## Transparency & Non-Goals
+
+- **No Black-Box Routing**: `gateforge init` explains every detected tool, role/model/effort assignment, and your honest diversity tier (`cross_family` vs `same_family`).
+- **Zero Telemetry & Zero Repo Footprint**: Only providers in `allowed_providers` see your code; all logs are redacted; 0 personal files are added to your repo.
+- **Hard Boundaries**: Never stores/uploads API keys, never bypasses branch protection, never auto-deploys production (`mandatory_human`), and never runs untrusted PoCs outside a hardened no-network container.
+
 ## Contributors & Acknowledgments
 
 - **[@qdb0704](https://github.com/qdb0704)** — Co-designer of the multi-model adversarial verification workflow and core design contributor.

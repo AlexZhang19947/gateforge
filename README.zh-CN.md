@@ -108,6 +108,12 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 - **独立生态外挂（已发布）**：[**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) —— 全自动只读 GitHub Issue 侦察 + 维护者 `gateforge:approved` 标签授权触发交付。
 - **v2.0（下一阶段）**：单文件离线取证仪表盘与基于真实样本的能效复盘。
 
+## 透明承诺与能力边界
+
+- **无黑盒分配**：`gateforge init` 会明确说明探测到的工具、每个角色的模型与强度分配理由，以及诚实的对抗多样性评级（`cross_family` vs `same_family`）。
+- **零遥测、零侵入**：仅 `allowed_providers` 白名单内的供应商接触项目上下文；落盘日志强制脱敏；业务仓库 0 新增个人文件。
+- **明确红线**：绝不托管/上传 API Key、绝不绕过分支保护、绝不自动部署生产（硬锁 `mandatory_human`）、绝不在无加固无网容器时自动执行不可信反例代码。
+
 ## 共建与致谢
 
 - **[@qdb0704](https://github.com/qdb0704)** — 多模型对抗验证机制共创与核心设计贡献者。

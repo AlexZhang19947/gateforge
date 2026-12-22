@@ -20,7 +20,11 @@ Please install and configure GateForge for my project without adding any persona
    - Local repo path: <e.g., /path/to/my-repo or C:\Users\me\code\my-repo>
    - Branch topology: <trunk_based (main) or two_stage_promotion (develop -> main)>
    - Local L1 check command: <e.g., pytest -q or npm test>
-5. Run `gateforge doctor --project <my-project>` and `gateforge run --project <my-project> --goal "Smoke check" --dry-run`, then report the detected slots and plan to me.
+5. Run `gateforge doctor --project <my-project>` and `gateforge run --project <my-project> --goal "Smoke check" --dry-run`.
+6. Report back to me in plain language with:
+   - A table of **Role (`coordinator`/`coder`/`auditor`) → Agent/Pool → Model → Effort → Why**;
+   - My honest **Diversity Tier** (`cross_family` vs `same_family`) and what it means;
+   - **Data & Footprint confirmation** (`allowed_providers`, 0 files added to my repo, and which line of `models.json` to edit if I want to swap models or lower effort).
 ```
 
 > **Cross-platform note**: `~/.config/gateforge/` resolves to `%USERPROFILE%\.config\gateforge\` on Windows. `chmod 600` is only needed on macOS/Linux.
@@ -117,7 +121,17 @@ See [`profiles.example/models.example.json`](../profiles.example/models.example.
 3. **`verification.l1_commands`**: Fast local test/lint command executed by `PreHandoffHook`.
 4. **`allowed_providers`**: Provider whitelist from `models.json` permitted to inspect this repo.
 
-## 5. Quick Troubleshooting (macOS / Linux / Windows)
+## 5. Transparency, Privacy & Boundaries
+
+- **Assignment Rationale (`gateforge init`)**: Every `init` prints `assignment_explanation` — which local tools were detected/missed, why each role got its model and effort level, whether you have `cross_family` or `same_family` adversarial coverage, and how to override `~/.config/gateforge/models.json`.
+- **Data Boundary & Zero Telemetry**: GateForge sends **zero telemetry** anywhere. Only providers explicitly listed in `allowed_providers` receive repo context; all CAS logs and trace artifacts pass through `Redactor` before writing to disk.
+- **Zero-Surprise Local Footprint & Clean Uninstall**:
+  - Writes only to `~/.config/gateforge/` (config) and `~/.local/state/gateforge/` (SQLite WAL + isolated worktrees) — **0 files added to your repository**.
+  - Clean uninstall anytime: `pip uninstall gateforge` and delete those two directories.
+- **Cost & Human-Gate Preview**: `--dry-run` shows the track, model slots, high-risk auto-upgrade triggers, and mandatory human gates before any live model call or GitHub write happens.
+- **What GateForge Will NEVER Do**: Never stores or uploads your API keys; never bypasses GitHub branch protection; never auto-deploys to production (`mandatory_human` is hard-locked); never auto-runs untrusted counterexample code without a hardened `--network=none` container.
+
+## 6. Quick Troubleshooting (macOS / Linux / Windows)
 
 - **Python < 3.10**: Verify `python3 --version` (or `py -3 --version` on Windows) is `>= 3.10`.
 - **GitHub auth**: Run `gh auth login` (or set `GITHUB_TOKEN` / `GH_TOKEN`) before `gateforge open-pr --execute`.

@@ -27,6 +27,7 @@ from gateforge.routing.config import (
     default_config_root,
     default_state_root,
     detect_local_models_config,
+    explain_model_assignments,
     init_project_files,
     load_models_config,
     load_project_profile,
@@ -359,6 +360,12 @@ def main(argv: list[str] | None = None) -> int:
             profile_template=prof_tpl,
         )
         effective_models = load_models_config(config_root=config_root)
+        explanation = explain_model_assignments(
+            models_cfg=effective_models,
+            detected_tools=detected_tools,
+            config_root=config_root,
+            state_root=args.state_root or default_state_root(),
+        )
         payload = {
             "ok": True,
             "actions": actions,
@@ -368,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
                 "profile": str(config_root / "profiles" / f"{args.project}.json"),
             },
             "assigned_slots": effective_models.get("slots", {}),
+            "assignment_explanation": explanation,
             "next_steps": [
                 f"1. Edit {config_root / 'profiles' / (args.project + '.json')} to set your repo local_path and l1_commands.",
                 f"2. Run: gateforge doctor --project {args.project}",
