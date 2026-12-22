@@ -329,6 +329,7 @@ def run_delivery_pipeline(
         invocation_error = f"executor_error: {exc}"
 
     model_verified = False
+    model_verification_blocked = False
     verification_payload: dict[str, Any]
     verification_reason = ""
     if invocation is not None:
@@ -349,6 +350,7 @@ def run_delivery_pipeline(
             }
         except RoutingPolicyError as exc:
             model_verified = False
+            model_verification_blocked = True
             verification_reason = str(exc)
             verification_payload = {
                 "declared_model": declared_model,
@@ -412,7 +414,7 @@ def run_delivery_pipeline(
             base_sha=base_sha,
         )
 
-    if not model_verified:
+    if model_verification_blocked:
         reason = f"model verification failed: {verification_reason}"
         run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
         return _summary(
@@ -424,6 +426,13 @@ def run_delivery_pipeline(
             handoff_accepted=False,
             failure_reason=reason,
             base_sha=base_sha,
+        )
+    if not model_verified:
+        store.append_event(
+            resolved_run_id,
+            epoch,
+            "MODEL_UNVERIFIED_WARNING",
+            {"declared_model": declared_model, "reason": verification_reason, "track": run["track"]},
         )
 
     _commit_worktree_changes(worktree_path, resolved_run_id)
