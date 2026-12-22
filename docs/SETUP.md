@@ -40,9 +40,9 @@ Copy and fill in the `<placeholders>` below when starting real work:
 ### A. Pick up a real GitHub Issue or concrete task
 ```text
 Use GateForge for project `<my-project>` to implement Issue #<N> (<brief goal>):
-1. Run `gateforge run --project <my-project> --repo <repo-key> --goal "<goal>" --dry-run` first and show me the track, model slots, and lock plan.
+1. Run `gateforge run --project <my-project> --repo <repo-key> --goal "<goal>" --dry-run` first and show me the track, target base branch (`target_base_branch`), model slots, and lock plan.
 2. Wait for my confirmation before running with `--execute`.
-3. After implementation, run `gateforge verify` (independent evidence-only review) and `gateforge open-pr --execute`, then stop and report the PR URL + verdict to me (do not merge yet).
+3. After implementation, run `gateforge verify` (independent evidence-only review) and `gateforge open-pr <run_id> --execute` (uses `default_base_branch` from profile, or pass `--base-branch <branch>`), then stop and report the PR URL + verdict to me (do not merge yet).
 ```
 
 ### B. Start from a rough idea or architecture trade-off (Stage 0)

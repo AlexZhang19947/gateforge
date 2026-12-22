@@ -21,7 +21,7 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
   `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
 - **Independent verification & WAL PR creation**:
   `gateforge verify <run_id> [--dry-run]`
-  `gateforge open-pr <run_id> [--dry-run | --execute]`
+  `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)
 - **Inspect / recover / stop runs**:
   `gateforge status [--project <project>]`
   `gateforge resume <run_id>`

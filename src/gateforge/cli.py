@@ -66,17 +66,21 @@ def compute_dry_run_plan(
     )
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
     staging_applicable = len(profile.get("environments", [])) > 0
+    resolved_base_branch = str(repo_cfg.get("default_base_branch") or "main")
+    release_topology = profile.get("release_topology", {})
     return {
         "dry_run": True,
         "side_effects": "none",
         "project_id": project_id,
         "repo_id": repo_cfg["repo_id"],
-        "base_branch": repo_cfg.get("default_base_branch", "main"),
+        "base_branch": resolved_base_branch,
+        "target_base_branch": resolved_base_branch,
+        "release_topology_mode": release_topology.get("mode", "trunk_based"),
         "goal": goal,
         "track": track,
         "staging_verify_phase": "APPLICABLE" if staging_applicable else "NOT_APPLICABLE",
         "approval_policy": profile.get("approval_policy", {}),
-        "release_topology": profile.get("release_topology", {}),
+        "release_topology": release_topology,
         "routing_snapshot": routing,
     }
 

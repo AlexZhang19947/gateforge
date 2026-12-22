@@ -40,9 +40,9 @@
 ### A. 接手真实 GitHub Issue 或明确需求
 ```text
 请用 GateForge 推进项目 `<你的项目名>` 的 Issue #<编号>（<一句话目标>）：
-1. 先执行 `gateforge run --project <你的项目名> --repo <仓库键名> --goal "<目标>" --dry-run`，把判定的轨道、模型槽位和锁检查结果发给我看。
+1. 先执行 `gateforge run --project <你的项目名> --repo <仓库键名> --goal "<目标>" --dry-run`，把判定的轨道、PR 目标分支（`target_base_branch`）、模型槽位和锁检查结果发给我看。
 2. 等我确认后再加 `--execute` 在隔离 worktree 中正式执行。
-3. 编码完成后自动跑 `gateforge verify`（纯证据独立审查）和 `gateforge open-pr --execute`，把 PR 链接和审查裁决汇报给我（先不要合并）。
+3. 编码完成后自动跑 `gateforge verify`（纯证据独立审查）和 `gateforge open-pr <run_id> --execute`（默认取 profile 里的 `default_base_branch`，也可显式传 `--base-branch <分支>`），把 PR 链接和审查裁决汇报给我（先不要合并）。
 ```
 
 ### B. 模糊想法 / 架构方案先跨家族盲审（Stage 0）
