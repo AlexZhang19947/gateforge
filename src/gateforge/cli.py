@@ -11,6 +11,11 @@ from typing import Any
 from gateforge import __version__
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
+from gateforge.ops.discuss import (
+    make_rfc_skeleton,
+    promote_rfc_to_task_contracts,
+    write_rfc_artifact,
+)
 from gateforge.ops.doctor import run_doctor
 from gateforge.ops.orchestrator import resume_run_pipeline, run_delivery_pipeline
 from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
@@ -124,6 +129,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_shadow.add_argument("--head", default="HEAD")
     p_shadow.add_argument("--track", default="standard", choices=["fast", "standard", "heavy"])
     p_shadow.add_argument("--write-report", action="store_true")
+
+    p_discuss = sub.add_parser("discuss", help="Stage 0 blind multi-family RFC discussion")
+    p_discuss.add_argument("--topic", required=True)
+    p_discuss.add_argument("--write-rfc", action="store_true", help="Persist RFC artifact under <state_root>/rfcs")
+
+    p_promote = sub.add_parser("promote", help="Promote approved RFC items into task_contract.v1 JSON")
+    p_promote.add_argument("rfc_id")
+    p_promote.add_argument("--project", required=True)
+    p_promote.add_argument("--repo", required=True)
 
     p_quota = sub.add_parser("quota", help="Manage pool quota cooldowns and hints")
     q_sub = p_quota.add_subparsers(dest="quota_cmd", required=True)
@@ -255,6 +269,34 @@ def main(argv: list[str] | None = None) -> int:
             out_path = write_shadow_report(report, args.state_root or default_state_root())
             report = {**report, "report_path": str(out_path)}
         print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "discuss":
+        state_root = args.state_root or default_state_root()
+        try:
+            artifact = make_rfc_skeleton(topic=args.topic)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 2
+        if args.write_rfc:
+            path = write_rfc_artifact(artifact=artifact, state_root=state_root)
+            artifact = {**artifact, "rfc_path": str(path)}
+        print(json.dumps(artifact, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "promote":
+        state_root = args.state_root or default_state_root()
+        try:
+            contracts = promote_rfc_to_task_contracts(
+                rfc_id=args.rfc_id,
+                state_root=state_root,
+                project_id=args.project,
+                repo_id=args.repo,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps(contracts, indent=2, sort_keys=True))
         return 0
 
     if args.command == "quota":
