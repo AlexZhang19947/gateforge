@@ -1,49 +1,99 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="GateForge — Deterministic Multi-Model Coding Delivery Harness">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B1220"/>
-      <stop offset="55%" stop-color="#111C33"/>
-      <stop offset="100%" stop-color="#0F223A"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="50%" stop-color="#60A5FA"/>
-      <stop offset="100%" stop-color="#34D399"/>
-    </linearGradient>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="1"/>
-    </pattern>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="GateForge — Crash-safe delivery autopilot for AI coding agents">
+  <!-- Warm cotton paper canvas -->
+  <rect width="1200" height="320" rx="16" fill="#FAF7F2"/>
+  <rect x="1" y="1" width="1198" height="318" rx="15" fill="none" stroke="#E6DFD3" stroke-width="2"/>
 
-  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
-  <rect width="1200" height="320" rx="18" fill="url(#grid)" opacity="0.45"/>
-  <rect x="0" y="0" width="1200" height="4" rx="2" fill="url(#accent)"/>
-
-  <!-- Minimal geometric Gate + Anvil emblem -->
-  <g transform="translate(88, 92)">
-    <rect x="0" y="0" width="136" height="136" rx="24" fill="#0F172A" stroke="#334155" stroke-width="2"/>
-    <path d="M36 96 V46 C36 34 46 28 68 28 C90 28 100 34 100 46 V96" fill="none" stroke="url(#accent)" stroke-width="7" stroke-linecap="round"/>
-    <line x1="28" y1="96" x2="108" y2="96" stroke="#94A3B8" stroke-width="5" stroke-linecap="round"/>
-    <circle cx="68" cy="64" r="10" fill="#34D399"/>
-    <path d="M52 64 H84" stroke="#0F172A" stroke-width="3" stroke-linecap="round"/>
+  <!-- Architectural corner registration marks -->
+  <g stroke="#C7BEB0" stroke-width="1.5" stroke-linecap="round" fill="none">
+    <path d="M24 36 V24 H36"/>
+    <path d="M1164 24 H1176 V36"/>
+    <path d="M24 284 V296 H36"/>
+    <path d="M1164 296 H1176 V284"/>
   </g>
 
-  <!-- Title and tagline -->
-  <text x="260" y="142" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-1">GateForge</text>
-  <text x="262" y="186" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Crash-safe delivery autopilot for AI coding agents.</text>
+  <!-- Subtle architectural draft arcs -->
+  <g opacity="0.28" fill="none" stroke="#D4C9B8" stroke-width="1.2">
+    <circle cx="1110" cy="70" r="140"/>
+    <circle cx="1110" cy="70" r="95" stroke-dasharray="4 6"/>
+    <line x1="940" y1="70" x2="1175" y2="70"/>
+    <line x1="1110" y1="0" x2="1110" y2="230"/>
+  </g>
 
-  <!-- Pill badges -->
-  <g transform="translate(262, 212)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="600">
-    <rect x="0" y="0" width="150" height="32" rx="16" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
-    <text x="75" y="21" text-anchor="middle" fill="#7DD3FC">SQLite WAL</text>
+  <!-- Mascot Emblem: Forge Chick in Gate Arch -->
+  <g transform="translate(68, 52)">
+    <rect x="0" y="0" width="216" height="216" rx="34" fill="#F2ECE1" stroke="#DFD6C7" stroke-width="2"/>
 
-    <rect x="166" y="0" width="196" height="32" rx="16" fill="#0F172A" stroke="#60A5FA" stroke-width="1.5"/>
-    <text x="264" y="21" text-anchor="middle" fill="#93C5FD">3 Core Contracts</text>
+    <!-- Outer Gate Arch -->
+    <path d="M44 172 V96 C44 56 72 32 108 32 C144 32 172 56 172 96 V172" fill="#1C1917"/>
+    <!-- Inner Doorway -->
+    <path d="M58 172 V98 C58 66 80 46 108 46 C136 46 158 66 158 98 V172 Z" fill="#FFFDF9"/>
 
-    <rect x="378" y="0" width="196" height="32" rx="16" fill="#0F172A" stroke="#34D399" stroke-width="1.5"/>
-    <text x="476" y="21" text-anchor="middle" fill="#6EE7B7">Zero Runtime Deps</text>
+    <!-- Top Keystone PASS Beacon -->
+    <rect x="95" y="23" width="26" height="15" rx="7.5" fill="#1C1917"/>
+    <circle cx="108" cy="30.5" r="4.5" fill="#22C55E"/>
 
-    <rect x="590" y="0" width="184" height="32" rx="16" fill="#0F172A" stroke="#A78BFA" stroke-width="1.5"/>
-    <text x="682" y="21" text-anchor="middle" fill="#C4B5FD">A01-A29 Matrix</text>
+    <!-- Playful Chick Head Feathers -->
+    <path d="M105 63 C100 50 94 51 97 64" fill="#FACC15" stroke="#1C1917" stroke-width="2.8" stroke-linejoin="round"/>
+    <path d="M110 63 C115 48 123 52 116 66" fill="#FACC15" stroke="#1C1917" stroke-width="2.8" stroke-linejoin="round"/>
+
+    <!-- Soft Floor Shadow -->
+    <ellipse cx="108" cy="168" rx="42" ry="6" fill="#E6DFD3"/>
+
+    <!-- Round Golden Chick Body -->
+    <ellipse cx="108" cy="126" rx="43" ry="43" fill="#FACC15" stroke="#1C1917" stroke-width="3.5"/>
+    <!-- Warm Cream Belly -->
+    <ellipse cx="108" cy="142" rx="25" ry="19" fill="#FEF08A"/>
+
+    <!-- Forge Goggles Resting on Forehead -->
+    <path d="M72 95 H144" stroke="#78350F" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="92" cy="93" r="11" fill="#292524" stroke="#EA580C" stroke-width="3.2"/>
+    <circle cx="92" cy="93" r="6" fill="#38BDF8" opacity="0.55"/>
+    <circle cx="89.5" cy="90.5" r="2" fill="#FFFFFF" opacity="0.8"/>
+    <circle cx="124" cy="93" r="11" fill="#292524" stroke="#EA580C" stroke-width="3.2"/>
+    <circle cx="124" cy="93" r="6" fill="#38BDF8" opacity="0.55"/>
+    <circle cx="121.5" cy="90.5" r="2" fill="#FFFFFF" opacity="0.8"/>
+
+    <!-- Expressive Chick Eyes -->
+    <circle cx="92" cy="117" r="5" fill="#1C1917"/>
+    <circle cx="90.5" cy="115.2" r="1.8" fill="#FFFFFF"/>
+    <circle cx="124" cy="117" r="5" fill="#1C1917"/>
+    <circle cx="122.5" cy="115.2" r="1.8" fill="#FFFFFF"/>
+
+    <!-- Rosy Cheeks -->
+    <ellipse cx="79" cy="124" rx="5.8" ry="3.3" fill="#FDA4AF" opacity="0.85"/>
+    <ellipse cx="137" cy="124" rx="5.8" ry="3.3" fill="#FDA4AF" opacity="0.85"/>
+
+    <!-- Cute Diamond Beak -->
+    <path d="M101 123 L108 118 L115 123 L108 131 Z" fill="#F97316" stroke="#1C1917" stroke-width="2.5" stroke-linejoin="round"/>
+
+    <!-- Little Wings Resting on Threshold -->
+    <ellipse cx="70" cy="149" rx="11" ry="8" transform="rotate(-18 70 149)" fill="#FDE047" stroke="#1C1917" stroke-width="3"/>
+    <ellipse cx="146" cy="149" rx="11" ry="8" transform="rotate(18 146 149)" fill="#FDE047" stroke="#1C1917" stroke-width="3"/>
+
+    <!-- Forge Anvil Plinth -->
+    <path d="M30 172 H186 L178 186 H38 Z" fill="#1C1917"/>
+    <rect x="52" y="176.5" width="112" height="3.5" rx="1.75" fill="#EA580C"/>
+  </g>
+
+  <!-- Typography Block -->
+  <g transform="translate(328, 78)">
+    <circle cx="6" cy="8" r="4.5" fill="#16A34A"/>
+    <text x="20" y="12.5" fill="#78716C" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" letter-spacing="1.8">DETERMINISTIC MULTI-MODEL DELIVERY HARNESS</text>
+
+    <text x="0" y="88" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="72" font-weight="800" letter-spacing="-2.4">Gate<tspan fill="#EA580C">Forge</tspan></text>
+
+    <text x="2" y="130" fill="#44403C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Crash-safe delivery autopilot for AI coding agents — works anywhere, best in Orca.</text>
+
+    <line x1="2" y1="158" x2="800" y2="158" stroke="#E4DDD0" stroke-width="1.5"/>
+
+    <text x="2" y="185" fill="#57534E" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="600">
+      <tspan fill="#18181B">SQLite WAL</tspan>
+      <tspan fill="#C4B9A8">   /   </tspan>
+      <tspan fill="#18181B">Isolated Worktrees</tspan>
+      <tspan fill="#C4B9A8">   /   </tspan>
+      <tspan fill="#18181B">Zero Runtime Deps</tspan>
+      <tspan fill="#C4B9A8">   /   </tspan>
+      <tspan fill="#15803D">A01-A29 Verified</tspan>
+    </text>
   </g>
 </svg>

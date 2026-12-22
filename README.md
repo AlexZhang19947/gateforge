@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="GateForge — Deterministic Multi-Model Coding Delivery Harness" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
+    <img src="docs/assets/banner-light.svg" alt="GateForge — Crash-safe delivery autopilot for AI coding agents" width="100%" />
+  </picture>
 </p>
 
 <p align="center">

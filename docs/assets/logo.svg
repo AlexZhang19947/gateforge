@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 216 216" width="216" height="216" role="img" aria-label="GateForge Mascot — Forge Chick">
+  <rect x="0" y="0" width="216" height="216" rx="40" fill="#F2ECE1" stroke="#DFD6C7" stroke-width="2"/>
+
+  <!-- Outer Gate Arch -->
+  <path d="M44 172 V96 C44 56 72 32 108 32 C144 32 172 56 172 96 V172" fill="#1C1917"/>
+  <!-- Inner Doorway -->
+  <path d="M58 172 V98 C58 66 80 46 108 46 C136 46 158 66 158 98 V172 Z" fill="#FFFDF9"/>
+
+  <!-- Top Keystone PASS Beacon -->
+  <rect x="95" y="23" width="26" height="15" rx="7.5" fill="#1C1917"/>
+  <circle cx="108" cy="30.5" r="4.5" fill="#22C55E"/>
+
+  <!-- Playful Chick Head Feathers -->
+  <path d="M105 63 C100 50 94 51 97 64" fill="#FACC15" stroke="#1C1917" stroke-width="2.8" stroke-linejoin="round"/>
+  <path d="M110 63 C115 48 123 52 116 66" fill="#FACC15" stroke="#1C1917" stroke-width="2.8" stroke-linejoin="round"/>
+
+  <!-- Soft Floor Shadow -->
+  <ellipse cx="108" cy="168" rx="42" ry="6" fill="#E6DFD3"/>
+
+  <!-- Round Golden Chick Body -->
+  <ellipse cx="108" cy="126" rx="43" ry="43" fill="#FACC15" stroke="#1C1917" stroke-width="3.5"/>
+  <!-- Warm Cream Belly -->
+  <ellipse cx="108" cy="142" rx="25" ry="19" fill="#FEF08A"/>
+
+  <!-- Forge Goggles Resting on Forehead -->
+  <path d="M72 95 H144" stroke="#78350F" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="92" cy="93" r="11" fill="#292524" stroke="#EA580C" stroke-width="3.2"/>
+  <circle cx="92" cy="93" r="6" fill="#38BDF8" opacity="0.55"/>
+  <circle cx="89.5" cy="90.5" r="2" fill="#FFFFFF" opacity="0.8"/>
+  <circle cx="124" cy="93" r="11" fill="#292524" stroke="#EA580C" stroke-width="3.2"/>
+  <circle cx="124" cy="93" r="6" fill="#38BDF8" opacity="0.55"/>
+  <circle cx="121.5" cy="90.5" r="2" fill="#FFFFFF" opacity="0.8"/>
+
+  <!-- Expressive Chick Eyes -->
+  <circle cx="92" cy="117" r="5" fill="#1C1917"/>
+  <circle cx="90.5" cy="115.2" r="1.8" fill="#FFFFFF"/>
+  <circle cx="124" cy="117" r="5" fill="#1C1917"/>
+  <circle cx="122.5" cy="115.2" r="1.8" fill="#FFFFFF"/>
+
+  <!-- Rosy Cheeks -->
+  <ellipse cx="79" cy="124" rx="5.8" ry="3.3" fill="#FDA4AF" opacity="0.85"/>
+  <ellipse cx="137" cy="124" rx="5.8" ry="3.3" fill="#FDA4AF" opacity="0.85"/>
+
+  <!-- Cute Diamond Beak -->
+  <path d="M101 123 L108 118 L115 123 L108 131 Z" fill="#F97316" stroke="#1C1917" stroke-width="2.5" stroke-linejoin="round"/>
+
+  <!-- Little Wings Resting on Threshold -->
+  <ellipse cx="70" cy="149" rx="11" ry="8" transform="rotate(-18 70 149)" fill="#FDE047" stroke="#1C1917" stroke-width="3"/>
+  <ellipse cx="146" cy="149" rx="11" ry="8" transform="rotate(18 146 149)" fill="#FDE047" stroke="#1C1917" stroke-width="3"/>
+
+  <!-- Forge Anvil Plinth -->
+  <path d="M30 172 H186 L178 186 H38 Z" fill="#1C1917"/>
+  <rect x="52" y="176.5" width="112" height="3.5" rx="1.75" fill="#EA580C"/>
+</svg>
