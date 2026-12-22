@@ -11,26 +11,26 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from forge_harness.adapters.base import EngineInvocationResult
-from forge_harness.adapters.codex_cli import CodexCliAdapter
-from forge_harness.adapters.opencode_cli import OpenCodeCliAdapter
-from forge_harness.adapters.orca_host import OrcaHostAdapter
-from forge_harness.cli import main as cli_main
-from forge_harness.contracts.schemas import make_task_contract
-from forge_harness.core.fsm import RunStateMachine
-from forge_harness.core.store import ControlPlaneStore
-from forge_harness.core.wal import ExternalWAL, ReconcileOutcome
-from forge_harness.ops.orchestrator import (
+from gateforge.adapters.base import EngineInvocationResult
+from gateforge.adapters.codex_cli import CodexCliAdapter
+from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+from gateforge.adapters.orca_host import OrcaHostAdapter
+from gateforge.cli import main as cli_main
+from gateforge.contracts.schemas import make_task_contract
+from gateforge.core.fsm import RunStateMachine
+from gateforge.core.store import ControlPlaneStore
+from gateforge.core.wal import ExternalWAL, ReconcileOutcome
+from gateforge.ops.orchestrator import (
     resume_run_pipeline,
     run_delivery_pipeline,
     select_adapter_for_slot,
 )
-from forge_harness.routing.config import (
+from gateforge.routing.config import (
     init_project_files,
     load_models_config,
     load_project_profile,
 )
-from forge_harness.routing.policy import build_frozen_routing_snapshot
+from gateforge.routing.policy import build_frozen_routing_snapshot
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -196,7 +196,7 @@ class TestOrchestratorE2E(unittest.TestCase):
         self.assertTrue(summary["model_verified"])
         self.assertTrue(summary["handoff_accepted"])
         self.assertEqual(summary["worktree_path"], str(self.state_root / "worktrees" / "run_e2e_ok"))
-        self.assertEqual(summary["branch_name"], "forge/run_e2e_ok")
+        self.assertEqual(summary["branch_name"], "gateforge/run_e2e_ok")
         self.assertEqual(len(adapter.calls), 1)
         self.assertEqual(Path(adapter.calls[0]["cwd"]), self.state_root / "worktrees" / "run_e2e_ok")
 
@@ -208,7 +208,7 @@ class TestOrchestratorE2E(unittest.TestCase):
         # Isolated worktree exists on its own branch with a real commit and both files.
         worktree = self.state_root / "worktrees" / "run_e2e_ok"
         self.assertTrue(worktree.is_dir())
-        self.assertEqual(_git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "forge/run_e2e_ok")
+        self.assertEqual(_git(worktree, "rev-parse", "--abbrev-ref", "HEAD"), "gateforge/run_e2e_ok")
         head_sha = _git(worktree, "rev-parse", "HEAD")
         self.assertNotEqual(head_sha, self.base_sha)
         self.assertEqual(_git(worktree, "rev-parse", "HEAD^{tree}"), summary["merge_tree_sha"])
@@ -304,7 +304,7 @@ class TestOrchestratorE2E(unittest.TestCase):
         run = fsm.start_run(
             task_contract=task_contract,
             routing_snapshot=snapshot,
-            branch_name="forge/run_resume",
+            branch_name="gateforge/run_resume",
         )
         wal = ExternalWAL(store)
 
@@ -317,7 +317,7 @@ class TestOrchestratorE2E(unittest.TestCase):
                 owner_epoch=run["owner_epoch"],
                 op_type="pr_create",
                 idempotency_key="pr_create:run_resume",
-                request={"branch": "forge/run_resume"},
+                request={"branch": "gateforge/run_resume"},
                 dispatch_fn=_crash_after_dispatch,
             )
         ops = wal.list_ops("run_resume")

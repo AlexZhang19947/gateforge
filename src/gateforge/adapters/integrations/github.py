@@ -1,0 +1,84 @@
+"""Optional GitHub REST adapter (stdlib urllib only) for PR gates, exact commit_id approval, and idempotent linkback."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+LINKBACK_MARKER = "<!-- issue-sync-linkback -->"
+
+
+class GitHubAPIError(RuntimeError):
+    """Raised when a GitHub API request fails."""
+
+
+class GitHubClient:
+    """Minimal zero-dependency GitHub REST API client."""
+
+    def __init__(self, *, token: str, api_base: str = "https://api.github.com") -> None:
+        self._token = token
+        self.api_base = api_base.rstrip("/")
+
+    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
+        url = f"{self.api_base}/{path.lstrip('/')}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "gategateforge/1.8",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise GitHubAPIError(f"GitHub {method} {path} failed ({exc.code}): {body[:300]}") from exc
+
+    def find_pr_by_head(self, owner: str, repo: str, head_branch: str) -> dict[str, Any] | None:
+        items = self._request("GET", f"/repos/{owner}/{repo}/pulls?state=all&head={owner}:{head_branch}")
+        return items[0] if isinstance(items, list) and items else None
+
+    def get_pr(self, owner: str, repo: str, pr_number: int) -> dict[str, Any]:
+        return self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}")
+
+    def submit_commit_bound_approval(self, owner: str, repo: str, pr_number: int, commit_id: str, body: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+            {"commit_id": commit_id, "event": "APPROVE", "body": body},
+        )
+
+    def squash_merge_pr(self, owner: str, repo: str, pr_number: int, expected_head_sha: str) -> dict[str, Any]:
+        return self._request(
+            "PUT",
+            f"/repos/{owner}/{repo}/pulls/{pr_number}/merge",
+            {"merge_method": "squash", "sha": expected_head_sha},
+        )
+
+    def upsert_idempotent_issue_linkback(self, owner: str, repo: str, issue_number: int, run_id: str, body: str) -> dict[str, Any]:
+        tag = f"{LINKBACK_MARKER} <!-- run:{run_id} -->"
+        full_body = f"{tag}\n{body}"
+        comments = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}/comments")
+        if isinstance(comments, list):
+            for c in comments:
+                if tag in str(c.get("body", "")):
+                    return self._request(
+                        "PATCH",
+                        f"/repos/{owner}/{repo}/issues/comments/{c['id']}",
+                        {"body": full_body},
+                    )
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
+            {"body": full_body},
+        )

@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new adapter, guardrail, or orchestration workflow
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What engineering failure mode or workflow friction does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Keep it deterministic, zero-runtime-dependency in core, and testable.
+    validations:
+      required: true

@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug, false positive, or state-machine edge case in GateForge
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior or gate false positive/negative.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Command run (e.g. `gateforge shadow-eval ...`)
+        2. Expected output
+        3. Actual output
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "macOS / Linux, Python 3.12, gateforge 1.8.x"
+    validations:
+      required: true

@@ -1,0 +1,32 @@
+---
+name: gateforge
+description: Route software delivery orchestration, pre-flight checks, shadow diff evaluation, and run management to the `gateforge` CLI. Use when running doctor, shadow-eval, dry-run, execute/resume/abort/supersede delivery runs, or updating model pool quota hints.
+---
+
+# GateForge CLI Router
+
+`gateforge` is a zero-dependency Python >=3.10 deterministic delivery control plane (config in `~/.config/gateforge/`, state in `~/.local/state/gateforge/`). Never pollute target repositories with personal state or secrets.
+
+## Core Verbs
+
+- **Environment & config self-check (read-only)**:
+  `gateforge doctor --project <project>`
+- **Shadow diff evaluation (read-only, non-blocking)**:
+  `gateforge shadow-eval --project <project> --repo <repo> [--base <ref>] [--head HEAD] [--write-report]`
+- **Zero-side-effect plan preview**:
+  `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] --dry-run`
+- **Start live isolated-worktree delivery run** (only when explicitly authorized):
+  `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
+- **Inspect / recover / stop runs**:
+  `gateforge status [--project <project>]`
+  `gateforge resume <run_id>`
+  `gateforge abort <run_id> --reason "<reason>"`
+  `gateforge supersede <run_id> --by <new_run_id>`
+- **Quota calibration**:
+  `gateforge quota reset <pool>`
+  `gateforge quota hint <pool>=<pct>`
+
+## Safety Boundaries
+
+1. Run `gateforge doctor` or `--dry-run` before first live execution on a project.
+2. Never bypass `production_gate: mandatory_human`, never commit secrets, and never run destructive cleanup without explicit user authorization.

@@ -10,9 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from forge_harness.cli import main
-from forge_harness.core.redactor import scan_secret_findings
-from forge_harness.ops.shadow_eval import (
+from gateforge.cli import main
+from gateforge.core.redactor import scan_secret_findings
+from gateforge.ops.shadow_eval import (
     evaluate_git_diff_shadow,
     extract_test_ids_from_source,
     write_shadow_report,

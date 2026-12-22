@@ -1,4 +1,4 @@
-"""Automated A01-A29 failure-path acceptance matrix for forge-harness v1.8.0."""
+"""Automated A01-A29 failure-path acceptance matrix for gateforge v1.8.0."""
 
 from __future__ import annotations
 
@@ -7,16 +7,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from forge_harness.cli import compute_dry_run_plan
-from forge_harness.contracts.schemas import (
+from gateforge.cli import compute_dry_run_plan
+from gateforge.contracts.schemas import (
     ContractValidationError,
     make_task_contract,
     validate_execution_handoff,
     validate_verification_verdict,
 )
-from forge_harness.core.cas import RedactedCAS
-from forge_harness.core.fsm import PolicyGateError, RunStateMachine, TransitionError, check_branch_and_production_gate
-from forge_harness.core.locks import (
+from gateforge.core.cas import RedactedCAS
+from gateforge.core.fsm import PolicyGateError, RunStateMachine, TransitionError, check_branch_and_production_gate
+from gateforge.core.locks import (
     DomainClaimRegistry,
     LEVEL_DOMAIN,
     LEVEL_MERGE,
@@ -27,24 +27,24 @@ from forge_harness.core.locks import (
     LockOrderError,
     OrderedLockManager,
 )
-from forge_harness.core.redactor import REDACTED, contains_secret
-from forge_harness.core.store import ControlPlaneStore, EpochConflictError
-from forge_harness.core.wal import ExternalWAL, ReconcileOutcome
-from forge_harness.ops.closeout import CleanupSafetyError, archive_run, cleanup_run, confirm_done
-from forge_harness.ops.merge_gate import (
+from gateforge.core.redactor import REDACTED, contains_secret
+from gateforge.core.store import ControlPlaneStore, EpochConflictError
+from gateforge.core.wal import ExternalWAL, ReconcileOutcome
+from gateforge.ops.closeout import CleanupSafetyError, archive_run, cleanup_run, confirm_done
+from gateforge.ops.merge_gate import (
     ApprovalStaleError,
     DeploymentMismatchError,
     assert_approval_matches_candidate,
     execute_serial_merge,
     verify_staging_deployment,
 )
-from forge_harness.routing.config import init_project_files, load_models_config, load_project_profile
-from forge_harness.routing.policy import RoutingPolicyError, build_frozen_routing_snapshot, verify_actual_model
-from forge_harness.verification.grounding import evaluate_finding_grounding, snippet_sha256
-from forge_harness.verification.pre_handoff import LocalCheckResult, build_control_plane_handoff
-from forge_harness.verification.tamper_guard import detect_test_tampering
-from forge_harness.verification.triage import classify_ci_failure
-from forge_harness.verification.tribunal import build_verdict, detect_code_oscillation
+from gateforge.routing.config import init_project_files, load_models_config, load_project_profile
+from gateforge.routing.policy import RoutingPolicyError, build_frozen_routing_snapshot, verify_actual_model
+from gateforge.verification.grounding import evaluate_finding_grounding, snippet_sha256
+from gateforge.verification.pre_handoff import LocalCheckResult, build_control_plane_handoff
+from gateforge.verification.tamper_guard import detect_test_tampering
+from gateforge.verification.triage import classify_ci_failure
+from gateforge.verification.tribunal import build_verdict, detect_code_oscillation
 
 
 class FakeClock:
@@ -120,7 +120,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             expected_paths=["app/service.py"],
         )
         snap = build_frozen_routing_snapshot(models_cfg=self.models_cfg, profile=self.profile, track=track)
-        return self.fsm.start_run(task_contract=tc, routing_snapshot=snap, branch_name=f"forge/{run_id}")
+        return self.fsm.start_run(task_contract=tc, routing_snapshot=snap, branch_name=f"gateforge/{run_id}")
 
     def _make_handoff(self, run_id: str, round_num: int, epoch: int, **kw) -> dict:
         defaults = dict(
@@ -147,7 +147,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
                 owner_epoch=run["owner_epoch"],
                 op_type="pr_create",
                 idempotency_key="pr_create:run_a01",
-                request={"branch": "forge/run_a01"},
+                request={"branch": "gateforge/run_a01"},
                 dispatch_fn=lambda _: (_ for _ in ()).throw(RuntimeError("crash after remote PR created")),
             )
         reconciled = self.wal.reconcile_pending(
@@ -168,7 +168,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             owner_epoch=run["owner_epoch"],
             op_type="pr_create",
             idempotency_key="pr_create:run_a01",
-            request={"branch": "forge/run_a01"},
+            request={"branch": "gateforge/run_a01"},
             dispatch_fn=_should_not_run,
         )
         self.assertEqual(calls, 0)

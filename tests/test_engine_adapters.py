@@ -14,11 +14,11 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from forge_harness.adapters.codex_cli import CodexCliAdapter
-from forge_harness.adapters.opencode_cli import OpenCodeCliAdapter
-from forge_harness.adapters.orca_host import HostUnavailableError, OrcaHostAdapter
-from forge_harness.adapters.process_utils import ProcessResult, run_in_process_group
-from forge_harness.routing.policy import RoutingPolicyError, verify_actual_model
+from gateforge.adapters.codex_cli import CodexCliAdapter
+from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+from gateforge.adapters.orca_host import HostUnavailableError, OrcaHostAdapter
+from gateforge.adapters.process_utils import ProcessResult, run_in_process_group
+from gateforge.routing.policy import RoutingPolicyError, verify_actual_model
 
 
 class RecordingRunner:

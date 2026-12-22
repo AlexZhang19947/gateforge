@@ -6,7 +6,7 @@ import re
 import unittest
 from pathlib import Path
 
-from forge_harness.core.redactor import contains_secret
+from gateforge.core.redactor import contains_secret
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

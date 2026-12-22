@@ -1,32 +1,150 @@
-# forge-harness
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="GateForge — Deterministic Multi-Model Coding Delivery Harness" width="100%" />
+</p>
 
-A business-agnostic, zero-runtime-dependency (Python >=3.10 standard library) multi-model software delivery orchestration harness.
+<p align="center">
+  <a href="https://github.com/AlexZhang19947/gateforge/actions/workflows/ci.yml"><img src="https://github.com/AlexZhang19947/gateforge/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB?style=flat&logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/runtime%20deps-0-10B981?style=flat" alt="Zero Runtime Dependencies" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-08C?style=flat" alt="License: MIT" /></a>
+</p>
 
-## Core Design Principles
+<p align="center">
+  <strong>Stop stuffing guardrails into <code>AGENTS.md</code>. Enforce software delivery with a deterministic SQLite state machine.</strong>
+</p>
 
-- **Headless CLI First + Optional Enhanced Host**: Runs anywhere (terminal, IDE, CI) with zero external runtime dependencies; optionally integrates with desktop agent hosts.
-- **SQLite Single-Transaction Control Plane**: All run state, orthogonal `Phase x Status`, external side-effect WAL (`PLANNED -> INTENT_RECORDED -> DISPATCHED -> CONFIRMED | UNKNOWN -> RECONCILE -> terminal`), short-lease ordered locks, `owner_epoch` fencing, and operation receipts live in one SQLite database.
-- **Redacted Content-Addressed Storage (CAS)**: All persisted command outputs and evidence pass through `Redactor` before touching disk.
-- **3 Versioned Core Contracts**:
-  - `task_contract.v1`
-  - `execution_handoff.v1` (strictly separates `control_plane_facts` from `executor_claims`)
-  - `verification_verdict.v1`
-- **Unified Candidate Identity**: Reviews, CI, approvals, deployments, and verifications bind to `candidate_id` (`base_sha` + `head_sha` + `merge_tree_sha` + `canonical_diff_sha256`).
-- **Explicit Closeout Separation**: `confirm-done`, `archive`, and `cleanup` are separate explicit actions with safety preconditions.
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="skills/gateforge/SKILL.md">Agent Skill</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#failure-path-acceptance-matrix-a01-a29">A01–A29 Matrix</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
+
+---
+
+## Why GateForge?
+
+Prompt warnings alone fail under real engineering stress: crashed PR creations open duplicates, silent upstream model swaps break review independence, agents weaken test fixtures to force green CI, and orchestrator scratch files pollute business repositories.
+
+**GateForge** moves delivery guardrails out of fragile prompts into a **zero-dependency Python ≥3.10 control plane**:
+
+| Failure Mode | Prompt-Only Rules | GateForge Control Plane |
+| :--- | :--- | :--- |
+| Crash during `gh pr create` / `merge` | Duplicate PRs or blind retries | **External WAL** (`INTENT_RECORDED → DISPATCHED → UNKNOWN → RECONCILE`) with remote read-back |
+| Concurrent controllers / human edit | Race conditions & silent overwrites | **SQLite `owner_epoch` CAS fencing** + `takeover` / `handback` + ordered short-lease locks |
+| Stale approval after rebase | Blindly inherits old green check | **Unified `candidate_id`** (`base + head + merge_tree + canonical_diff`) invalidates stale evidence |
+| Silent upstream model downgrade | Undetected | **Fail-closed `verify_actual_model`** + frozen per-run routing snapshot |
+| Agent weakens tests / leaks secrets | Hard to catch in large diffs | **`PreHandoffHook`**, AST/regex `TamperGuard`, and mandatory `Redactor` before CAS writes |
+| Business repo pollution | Extra dotfiles & state in Git | **Zero business-repo pollution** — all SQLite state, CAS & worktrees live outside your repo |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    U["Headless CLI / Optional Desktop Host (Orca)"] --> CORE["GateForge Core (Python >=3.10 stdlib, 0 deps)"]
+
+    subgraph CORE_BOX["Single-Transaction Control Plane"]
+        DB["SQLite state.db (Orthogonal Phase x Status, WAL, Locks, owner_epoch)"]
+        CTR["3 Versioned Contracts (task_contract, execution_handoff, verification_verdict)"]
+        VER["Verification Guardrails (PreHandoffHook, Grounding, Triage, TamperGuard, Redactor)"]
+        RTE["Logical Slot Routing (Frozen Snapshots + Fail-Closed verify_actual_model)"]
+    end
+
+    CORE --> CORE_BOX
+    CORE_BOX -->|"Default Automated Engine"| CLI["Headless CLIs: Codex CLI / OpenCode CLI / Custom CLI Pools"]
+    CORE_BOX -->|"First-Class Optional Host"| HOST["OrcaHostAdapter: Antigravity (Gemini / Claude), Visual Takeover & Gates"]
+    CORE_BOX -->|"Optional Integrations"| EXT["GitHub REST · Staging Digest Probe · Issue Trackers"]
+```
+
+---
+
+## Agent & Runtime Ecosystem
+
+GateForge uses a **dual-engine architecture**: headless CLIs are the default zero-UI automation engine, while desktop agent hosts like **Orca** act as a first-class optional adapter.
+
+| Agent / Runtime | Integration Status | How GateForge Uses It |
+| :--- | :--- | :--- |
+| **Codex CLI** | Built-in (`CodexCliAdapter`) | Ephemeral headless execution (`--ephemeral`, `-s read-only`, reasoning effort) |
+| **OpenCode CLI** | Built-in (`OpenCodeCliAdapter`) | Non-interactive JSONL execution (`--auto --format json`, multi-provider models) |
+| **Orca + Antigravity** | Built-in (`OrcaHostAdapter`) | Native `launch → send → wait → read` flow for Antigravity (Gemini / Claude) & visual takeover |
+| **DSH (DeepSeek Harness)** | Detected in `doctor` · Configurable CLI/Host | Supported via Orca Host or headless CLI pool (`dsh --profile headless --json`) |
+| **Pi / Claude Code / Gemini CLI / Cursor** | Pluggable (`ExecutorAdapter` / Orca Host) | Plug into `models.json` via Orca Host or custom CLI adapter implementing `ExecutorAdapter` |
+
+---
 
 ## Quick Start
 
+Core requires **Python ≥ 3.10** and **zero third-party runtime packages**.
+
 ```bash
+git clone https://github.com/AlexZhang19947/gateforge.git
+cd gateforge
 pip install -e .
-forge init --project my-app
-forge doctor --project my-app
-forge run --project my-app --goal "Fix edge-case validation" --dry-run
+
+# 1. Initialize external config (~/.config/gateforge/) without polluting your repo
+gateforge init --project my-app
+
+# 2. Verify Python, available CLIs, models.json, and project profile
+gateforge doctor --project my-app
+
+# 3. Preview track, frozen routing snapshot, and approval policy (zero side effects)
+gateforge run --project my-app --goal "Fix boundary validation" --dry-run
+
+# 4. Run non-blocking read-only shadow evaluation on any git diff
+gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
-## Running Tests
+<details>
+<summary>Sample <code>gateforge shadow-eval</code> output (read-only, redacted)</summary>
 
-Core tests run with Python's built-in `unittest` (no third-party packages required):
+```json
+{
+  "schema_version": "shadow_eval.v1",
+  "mode": "shadow_read_only",
+  "base_ref": "HEAD~1",
+  "head_ref": "HEAD",
+  "high_risk_hits": [],
+  "would_upgrade_to_heavy": false,
+  "secret_findings": [],
+  "secret_scan_ok": true,
+  "tamper_warnings": []
+}
+```
+</details>
+
+### Agent Skill Included
+
+GateForge ships with a concise, ready-to-use Agent Skill at [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) so you can drive `gateforge` in natural language from **Antigravity, Orca, Codex, OpenCode, Claude Code, DSH, or Pi**.
+
+---
+
+## Failure-Path Acceptance Matrix (A01–A29)
+
+Every core invariant is verified offline via fault-injection tests in [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) — zero API keys or network calls required:
+
+- **WAL & Crash Recovery (A01, A02, A17)**: Mid-PR-create crash, merge timeout, mid-`RECONCILE` crash, and partial GitHub/Linear closeout recovery without duplicate side effects.
+- **Concurrency & Ownership Fencing (A03, A04, A05, A26, A28)**: Refusing `takeover` while executor is alive, concurrent `resume` `owner_epoch` CAS, legacy orchestrator mutex, `handback` round preservation, strict lock total order (`repo → domain → merge`), and monotonic TTL expiry.
+- **Candidate Integrity & Deployments (A06, A07, A08, A09, A20, A25)**: New `candidate_id` invalidating stale verdicts/approvals, mid-verification staging overwrite (`SUPERSEDED`), immutable `artifact_digest` mismatch rejection, mandatory human production gate, and authorized `hotfix` path.
+- **Verification Guardrails (A10–A15, A19, A21, A22, A27, A29)**: Anti-self-dismissal, fixture-tampering warnings, out-of-diff `HEAD`-anchored grounding (never silently dropped), `UNKNOWN` CI triage (never auto-green), `PreHandoffHook` retry cap, mandatory `Redactor` scrubbing, frozen routing snapshots, and fail-closed `verify_actual_model`.
+
+Run the full test suite locally (56 tests, < 5 seconds):
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Roadmap
+
+- **v1.8.0 – v1.8.2 (Shipped)**: Zero-dep SQLite + WAL + ordered locks + 3 contracts + dual-engine adapters + read-only `shadow-eval` + end-to-end `run --execute` / `resume` + A01–A29 acceptance matrix.
+- **v1.9 (Next)**: Automated `VERIFY` independent reviewer loop & WAL PR creation, Stage 0 `gateforge discuss` / `promote` (multi-family blind red-team review), and container-isolated counterexample verification sandbox.
+- **v2.0 (Planned)**: Offline forensic HTML dashboard, empirical telemetry reviews, and an external **Intake Trigger Bot** (automated read-only issue triage + human-authorized delivery trigger).
+
+## License
+
+[MIT](LICENSE)

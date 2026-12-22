@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "forge-harness"
+name = "gateforge"
 version = "1.8.0"
 description = "Deterministic multi-model software delivery orchestration harness with SQLite WAL, versioned contracts, and verification guardrails."
 readme = "README.md"
@@ -12,7 +12,7 @@ license = {text = "MIT"}
 dependencies = []
 
 [project.scripts]
-forge = "forge_harness.cli:main"
+gateforge = "gateforge.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
