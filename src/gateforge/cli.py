@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from gateforge import __version__
+from gateforge.adapters.integrations.github import GitHubClient
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.discuss import (
@@ -19,7 +21,9 @@ from gateforge.ops.discuss import (
 from gateforge.ops.doctor import run_doctor
 from gateforge.ops.orchestrator import resume_run_pipeline, run_delivery_pipeline
 from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
+from gateforge.ops.verify_and_pr import open_pr_with_wal, run_independent_verify
 from gateforge.routing.config import (
+    ConfigError,
     default_config_root,
     default_state_root,
     init_project_files,
@@ -80,6 +84,164 @@ def _store(state_root: Path | None) -> ControlPlaneStore:
     return ControlPlaneStore(root / "state.db")
 
 
+def _peek_run(state_root: Path, run_id: str) -> dict[str, Any] | None:
+    """Best-effort read-only run lookup for dry-run previews (never creates the DB)."""
+    db_path = Path(state_root) / "state.db"
+    if not db_path.exists():
+        return None
+    try:
+        return ControlPlaneStore(db_path).get_run(run_id)
+    except Exception:
+        return None
+
+
+def _load_profile_best_effort(project_id: str | None, config_root: Path) -> dict[str, Any] | None:
+    if not project_id:
+        return None
+    try:
+        return load_project_profile(project_id, config_root=config_root)
+    except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _fallback_profile(project_id: str) -> dict[str, Any]:
+    return {
+        "schema_version": "profile.v1",
+        "project_id": project_id,
+        "repos": {},
+        "release_topology": {
+            "mode": "trunk_based",
+            "production_branch": "main",
+            "integration_branch": "develop",
+            "production_gate": "mandatory_human",
+        },
+    }
+
+
+def _resolve_repo_path(
+    *,
+    run: dict[str, Any] | None,
+    profile: dict[str, Any] | None,
+    override: Path | None,
+) -> Path | None:
+    if override is not None:
+        return Path(override)
+    if run:
+        worktree_path = run.get("worktree_path")
+        if worktree_path and Path(str(worktree_path)).exists():
+            return Path(str(worktree_path))
+    if profile and run:
+        repos = profile.get("repos") or {}
+        if isinstance(repos, dict):
+            for repo_cfg in repos.values():
+                if isinstance(repo_cfg, dict) and repo_cfg.get("repo_id") == run.get("repo_id"):
+                    local_path = repo_cfg.get("local_path")
+                    if local_path:
+                        return Path(str(local_path))
+            if len(repos) == 1:
+                only = next(iter(repos.values()))
+                if isinstance(only, dict) and only.get("local_path"):
+                    return Path(str(only["local_path"]))
+    return None
+
+
+def _resolve_open_pr_base_branch(
+    *,
+    profile: dict[str, Any],
+    run: dict[str, Any] | None,
+    base_branch: str | None,
+) -> str | None:
+    if base_branch is not None:
+        return base_branch
+    if run:
+        repos = profile.get("repos") or {}
+        if isinstance(repos, dict):
+            for repo_cfg in repos.values():
+                if isinstance(repo_cfg, dict) and repo_cfg.get("repo_id") == run.get("repo_id"):
+                    return str(repo_cfg.get("default_base_branch") or "main")
+            if len(repos) == 1:
+                only = next(iter(repos.values()))
+                if isinstance(only, dict) and only.get("default_base_branch"):
+                    return str(only["default_base_branch"])
+    topo = profile.get("release_topology") or {}
+    return str(topo.get("integration_branch") or topo.get("production_branch") or "main")
+
+
+def _build_pr_dispatch_fn(*, run_id: str, title: str | None = None, body: str | None = None):
+    """Build a stdlib-only GitHub PR dispatcher; credentials are read lazily at dispatch time."""
+
+    def dispatch(request: dict[str, Any]) -> dict[str, Any]:
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if not token:
+            raise RuntimeError("open-pr --execute requires GITHUB_TOKEN or GH_TOKEN")
+        repo_id = str(request.get("repo_id") or "")
+        if not repo_id.startswith("github:"):
+            raise ValueError(f"Unsupported repo_id {repo_id!r}; expected github:<owner>/<repo>")
+        slug = repo_id[len("github:"):]
+        owner, sep, repo = slug.partition("/")
+        if not sep or not owner.strip() or not repo.strip():
+            raise ValueError(f"Malformed GitHub repo_id {repo_id!r}")
+        owner = owner.strip()
+        repo = repo.strip()
+        branch = str(request.get("branch_name") or request.get("branch") or "")
+        base = str(request.get("base_branch") or "main")
+        client = GitHubClient(token=token)
+        existing = client.find_pr_by_head(owner, repo, branch)
+        if existing is not None:
+            return existing
+        pr_title = title or f"GateForge: {branch or run_id}"
+        pr_body = body or f"Created by GateForge run `{run_id}`."
+        return client.create_pull_request(
+            owner,
+            repo,
+            head=branch,
+            base=base,
+            title=pr_title,
+            body=pr_body,
+        )
+
+    return dispatch
+
+
+def _preview_open_pr_request(
+    *,
+    run: dict[str, Any] | None,
+    profile: dict[str, Any] | None,
+    base_branch: str | None,
+    state_root: Path,
+) -> dict[str, Any]:
+    request: dict[str, Any] = {}
+    if run is not None:
+        branch_name = run.get("branch_name")
+        resolved_base = (
+            _resolve_open_pr_base_branch(profile=profile, run=run, base_branch=base_branch)
+            if profile is not None
+            else (base_branch or "main")
+        )
+        request = {
+            "run_id": run.get("run_id"),
+            "repo_id": run.get("repo_id"),
+            "branch": branch_name,
+            "branch_name": branch_name,
+            "head_branch": branch_name,
+            "base_branch": resolved_base,
+            "task_kind": run.get("task_kind"),
+            "candidate_id": run.get("active_candidate_id"),
+        }
+        db_path = Path(state_root) / "state.db"
+        if db_path.exists():
+            try:
+                handoffs = ControlPlaneStore(db_path).get_contracts(str(run.get("run_id")), "execution_handoff.v1")
+                if handoffs:
+                    candidate = handoffs[-1].get("candidate") or {}
+                    for key in ("base_sha", "head_sha", "merge_tree_sha"):
+                        if candidate.get(key):
+                            request[key] = candidate[key]
+            except Exception:
+                pass
+    return request
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gateforge", description="gateforge multi-model delivery orchestrator")
     parser.add_argument("--version", action="version", version=f"gateforge {__version__}")
@@ -138,6 +300,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_promote.add_argument("rfc_id")
     p_promote.add_argument("--project", required=True)
     p_promote.add_argument("--repo", required=True)
+
+    p_verify = sub.add_parser("verify", help="Run the independent VERIFY reviewer loop for a run")
+    p_verify.add_argument("run_id")
+    p_verify.add_argument("--repo", type=Path, default=None, help="Override repository or worktree path")
+    p_verify.add_argument("--ci-exit-code", type=int, default=0, help="CI command exit code for triage")
+    p_verify.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
+    p_verify.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
+    p_verify.add_argument("--dry-run", action="store_true", help="Preview verification with no model or state side effects")
+
+    p_open_pr = sub.add_parser("open-pr", help="Create a WAL-protected pull request for a run")
+    p_open_pr.add_argument("run_id")
+    open_pr_mode = p_open_pr.add_mutually_exclusive_group()
+    open_pr_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview PR creation without remote writes or WAL mutations (default)",
+    )
+    open_pr_mode.add_argument(
+        "--execute",
+        action="store_true",
+        help="Dispatch the real PR creation through the WAL",
+    )
+    p_open_pr.add_argument("--base-branch", default=None, help="Override target base branch")
+    p_open_pr.add_argument("--title", default=None, help="Pull request title")
+    p_open_pr.add_argument("--body", default=None, help="Pull request body")
+    p_open_pr.add_argument("--human-prod-approved", action="store_true")
+    p_open_pr.add_argument("--human-hotfix-approved", action="store_true")
 
     p_quota = sub.add_parser("quota", help="Manage pool quota cooldowns and hints")
     q_sub = p_quota.add_subparsers(dest="quota_cmd", required=True)
@@ -297,6 +486,132 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
             return 1
         print(json.dumps(contracts, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "verify":
+        state_root = args.state_root or default_state_root()
+        ci_log_text = args.ci_log_text or ""
+        if args.ci_log_file is not None:
+            try:
+                ci_log_text = Path(args.ci_log_file).read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                print(json.dumps({"ok": False, "error": f"Cannot read CI log file: {exc}"}), file=sys.stderr)
+                return 1
+
+        if args.dry_run:
+            run = _peek_run(state_root, args.run_id)
+            profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
+            repo_path = _resolve_repo_path(run=run, profile=profile, override=args.repo)
+            handoff_info: dict[str, Any] = {}
+            if run is not None and (state_root / "state.db").exists():
+                try:
+                    handoffs = ControlPlaneStore(state_root / "state.db").get_contracts(
+                        args.run_id, "execution_handoff.v1"
+                    )
+                    if handoffs:
+                        candidate = handoffs[-1].get("candidate") or {}
+                        handoff_info = {
+                            "round": handoffs[-1].get("round"),
+                            "base_sha": candidate.get("base_sha"),
+                            "head_sha": candidate.get("head_sha"),
+                            "candidate_id": candidate.get("candidate_id"),
+                        }
+                except Exception:
+                    handoff_info = {}
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "side_effects": "none",
+                        "command": "verify",
+                        "run_id": args.run_id,
+                        "run_found": run is not None,
+                        "repo_path": str(repo_path) if repo_path is not None else None,
+                        "ci_exit_code": args.ci_exit_code,
+                        "ci_log_chars": len(ci_log_text),
+                        "handoff": handoff_info,
+                        "would_call": "run_independent_verify",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0
+
+        try:
+            store = _store(state_root)
+            run = store.get_run(args.run_id)
+            profile = _load_profile_best_effort(run.get("project_id"), config_root)
+            repo_path = _resolve_repo_path(run=run, profile=profile, override=args.repo)
+            if repo_path is None:
+                raise ValueError(
+                    f"Could not resolve repository path for run {args.run_id}; pass --repo or configure profile"
+                )
+            result = run_independent_verify(
+                run_id=args.run_id,
+                state_root=state_root,
+                repo_path=repo_path,
+                ci_exit_code=args.ci_exit_code,
+                ci_log_text=ci_log_text,
+            )
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "open-pr":
+        state_root = args.state_root or default_state_root()
+        execute = bool(args.execute) and not bool(args.dry_run)
+        if not execute:
+            run = _peek_run(state_root, args.run_id)
+            profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
+            request = _preview_open_pr_request(
+                run=run,
+                profile=profile,
+                base_branch=args.base_branch,
+                state_root=state_root,
+            )
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "side_effects": "none",
+                        "command": "open-pr",
+                        "run_id": args.run_id,
+                        "run_found": run is not None,
+                        "request": request,
+                        "would_call": "open_pr_with_wal",
+                        "execute_hint": "Pass --execute to create a real pull request via the WAL",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0
+
+        try:
+            store = _store(state_root)
+            run = store.get_run(args.run_id)
+            profile = _load_profile_best_effort(run.get("project_id"), config_root)
+            if profile is None:
+                profile = _fallback_profile(str(run.get("project_id") or ""))
+            dispatch = _build_pr_dispatch_fn(run_id=args.run_id, title=args.title, body=args.body)
+            result = open_pr_with_wal(
+                run_id=args.run_id,
+                state_root=state_root,
+                profile=profile,
+                pr_dispatch_fn=dispatch,
+                base_branch=args.base_branch,
+                human_prod_approved=bool(args.human_prod_approved),
+                human_hotfix_approved=bool(args.human_hotfix_approved),
+            )
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True))
         return 0
 
     if args.command == "quota":

@@ -51,6 +51,23 @@ class GitHubClient:
     def get_pr(self, owner: str, repo: str, pr_number: int) -> dict[str, Any]:
         return self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}")
 
+    def create_pull_request(
+        self,
+        owner: str,
+        repo: str,
+        *,
+        head: str,
+        base: str,
+        title: str,
+        body: str = "",
+        draft: bool = False,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/pulls",
+            {"head": head, "base": base, "title": title, "body": body, "draft": draft},
+        )
+
     def submit_commit_bound_approval(self, owner: str, repo: str, pr_number: int, commit_id: str, body: str) -> dict[str, Any]:
         return self._request(
             "POST",
