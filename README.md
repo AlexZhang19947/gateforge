@@ -177,7 +177,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 - **v1.8.0 – v1.8.2 (Shipped)**: Zero-dep SQLite + WAL + ordered locks + 3 contracts + dual-engine adapters + read-only `shadow-eval` + end-to-end `run --execute` / `resume` + A01–A29 acceptance matrix.
 - **v1.9.0 (Shipped)**: Automated `VERIFY` independent reviewer loop & WAL PR creation, Stage 0 `gateforge discuss` / `promote` (multi-family blind red-team review), and container-isolated counterexample verification sandbox (68/68 tests passing).
-- **v2.0 (Next)**: Offline forensic HTML dashboard, empirical telemetry reviews, and an external **Intake Trigger Bot** (automated read-only issue triage + human-authorized delivery trigger).
+- **External Ecosystem (Shipped)**: [**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) — standalone external intake trigger bot (automated read-only issue triage + maintainer `gateforge:approved` label trigger).
+- **v2.0 (Next)**: Offline forensic HTML dashboard and empirical telemetry reviews.
 
 ## License
 
