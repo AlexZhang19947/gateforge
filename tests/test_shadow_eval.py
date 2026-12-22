@@ -260,9 +260,10 @@ class TestShadowEval(unittest.TestCase):
             root = Path(tmp)
             repo, _, _ = _build_repo(root)
             placeholder_line = "api_" + 'key="test-dummy-key"'
+            synthetic_line = "api_" + 'key="issue516-synthetic"'
             reference_line = "api_" + "key=settings.api_key"
             (repo / "tests" / "test_config.py").write_text(
-                placeholder_line + "\n" + reference_line + "\n",
+                placeholder_line + "\n" + synthetic_line + "\n" + reference_line + "\n",
                 encoding="utf-8",
             )
             _git(repo, "add", "-A")

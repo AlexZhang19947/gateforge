@@ -12,6 +12,7 @@ from forge_harness import __version__
 from forge_harness.core.fsm import RunStateMachine, determine_initial_track
 from forge_harness.core.store import ControlPlaneStore
 from forge_harness.ops.doctor import run_doctor
+from forge_harness.ops.orchestrator import resume_run_pipeline, run_delivery_pipeline
 from forge_harness.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
 from forge_harness.routing.config import (
     default_config_root,
@@ -93,7 +94,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--tier", default="M", choices=["S", "M", "L"])
     p_run.add_argument("--risk", default="normal", choices=["normal", "high"])
     p_run.add_argument("--repo", default=None)
-    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument(
+        "--task-kind",
+        default="feature",
+        choices=["feature", "bugfix", "refactor", "chore", "hotfix"],
+    )
+    run_mode = p_run.add_mutually_exclusive_group()
+    run_mode.add_argument("--dry-run", action="store_true", help="Preview plan with zero side effects")
+    run_mode.add_argument("--execute", action="store_true", help="Start a real delivery pipeline run")
+
+    p_resume = sub.add_parser("resume", help="Reload a run and reconcile pending external WAL operations")
+    p_resume.add_argument("run_id")
 
     p_status = sub.add_parser("status", help="Show runs in control-plane SQLite store")
     p_status.add_argument("--project", default=None)
@@ -159,8 +170,40 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(plan, indent=2))
             return 0
-        print(json.dumps({"ok": False, "error": "Live run execution requires an explicit task_contract; use --dry-run to preview"}), file=sys.stderr)
+        if args.execute:
+            state_root = args.state_root or default_state_root()
+            summary = run_delivery_pipeline(
+                project_id=args.project,
+                repo_key=args.repo,
+                goal=args.goal,
+                tier=args.tier,
+                risk=args.risk,
+                task_kind=args.task_kind,
+                config_root=config_root,
+                state_root=state_root,
+            )
+            print(json.dumps(summary, indent=2))
+            return 0 if summary.get("ok") else 1
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "No run mode selected: pass --dry-run to preview or --execute to start a live run",
+                }
+            ),
+            file=sys.stderr,
+        )
         return 2
+
+    if args.command == "resume":
+        state_root = args.state_root or default_state_root()
+        try:
+            result = resume_run_pipeline(run_id=args.run_id, state_root=state_root)
+        except KeyError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2))
+        return 0
 
     if args.command == "status":
         store = _store(args.state_root)

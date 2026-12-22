@@ -43,6 +43,16 @@ _KV_PLACEHOLDER_PREFIXES = (
     "your_",
     "xxx",
 )
+_KV_PLACEHOLDER_SUFFIXES = (
+    "-synthetic",
+    "_synthetic",
+    "-placeholder",
+    "_placeholder",
+    "-dummy",
+    "_dummy",
+    "-fake",
+    "_fake",
+)
 _KV_IDENTIFIER_LITERALS = frozenset({"none", "true", "false", "null", "undefined"})
 _PEM_HEADER_SCAN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
@@ -51,9 +61,11 @@ def _is_kv_placeholder(value: str) -> bool:
     lowered = value.strip().lower()
     if not lowered:
         return True
-    if lowered in {"redacted", "<redacted>"} or lowered.startswith("redacted"):
+    if lowered in {"redacted", "<redacted>", "synthetic"} or lowered.startswith("redacted"):
         return True
-    return lowered.startswith(_KV_PLACEHOLDER_PREFIXES)
+    if lowered.startswith(_KV_PLACEHOLDER_PREFIXES):
+        return True
+    return lowered.endswith(_KV_PLACEHOLDER_SUFFIXES)
 
 
 def _is_kv_false_positive(value: str, *, quoted: bool) -> bool:
