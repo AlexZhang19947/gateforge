@@ -22,6 +22,9 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
   `gateforge resume <run_id>`
   `gateforge abort <run_id> --reason "<reason>"`
   `gateforge supersede <run_id> --by <new_run_id>`
+- **Stage 0 blind RFC discussion & contract promotion**:
+  `gateforge discuss --topic "<topic>" [--write-rfc]`
+  `gateforge promote <rfc_id> --project <project> --repo <repo>`
 - **Quota calibration**:
   `gateforge quota reset <pool>`
   `gateforge quota hint <pool>=<pct>`

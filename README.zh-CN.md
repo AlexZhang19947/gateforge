@@ -154,8 +154,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ## 演进路线
 
 - **v1.8.0 – v1.8.2（已完成）**：零依赖 SQLite + WAL + 全序锁 + 3 份核心契约 + 双引擎适配器 + 只读 `shadow-eval` + 端到端 `run --execute` / `resume` + A01–A29 故障注入验收矩阵。
-- **v1.9（下一阶段）**：自动 `VERIFY` 独立审查闭环与 WAL 建 PR、Stage 0 `gateforge discuss` / `promote`（自动跨家族红队盲审）与容器隔离反例沙箱。
-- **v2.0（规划中）**：单文件离线取证报告、基于真实样本的能效复盘，以及独立外挂 **Intake Trigger Bot**（自动只读侦察 Issue 反馈 + 人工授权触发交付）。
+- **v1.9.0（已完成）**：自动 `VERIFY` 独立审查闭环与 WAL 幂等建 PR、Stage 0 `gateforge discuss` / `promote`（跨家族盲审与 RFC 拆单）与容器强隔离反例验证沙箱（68/68 测试全绿）。
+- **v2.0（下一阶段）**：单文件离线取证报告、基于真实样本的能效复盘，以及独立外挂 **Intake Trigger Bot**（自动只读侦察 Issue 反馈 + 人工授权触发交付）。
 
 ## 开源协议
 
