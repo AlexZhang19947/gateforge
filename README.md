@@ -80,7 +80,18 @@ GateForge uses a **dual-engine architecture**: headless CLIs are the default zer
 
 ## Quick Start
 
-Core requires **Python ≥ 3.10** and **zero third-party runtime packages**.
+Core requires **Python ≥ 3.10** and **zero third-party runtime packages**. Choose how you prefer to drive GateForge:
+
+### Option A: Agent-First (Recommended — 1 Prompt Setup)
+
+Works with **Antigravity, Orca, Claude Code, Codex, OpenCode, DSH, and Pi**.
+
+1. Install the bundled Agent Skill [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent's skills directory (for example `~/.agents/skills/gateforge/SKILL.md`).
+2. Paste this prompt into your agent chat:
+
+> *"Install GateForge from `https://github.com/AlexZhang19947/gateforge`, initialize external config under `~/.config/gateforge/` for my current repository without adding any files to the repo, run `gateforge doctor`, and preview a `--dry-run` delivery plan."*
+
+### Option B: Terminal CLI (Scripts, CI & Direct Shell)
 
 ```bash
 git clone https://github.com/AlexZhang19947/gateforge.git
@@ -118,9 +129,23 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 </details>
 
-### Agent Skill Included
+---
 
-GateForge ships with a concise, ready-to-use Agent Skill at [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) so you can drive `gateforge` in natural language from **Antigravity, Orca, Codex, OpenCode, Claude Code, DSH, or Pi**.
+## Real-World Workflows
+
+### 1. Risk-Free Shadow Audit on an Existing Repo
+- **Say to your agent**: *"Run a GateForge read-only shadow-eval on the latest backend commit and tell me if anything looks risky."*
+- **What GateForge does**: Runs `gateforge shadow-eval --project my-app --repo backend --base HEAD~1 --head HEAD` with zero repo edits and zero model cost.
+- **What you get**: Immediate visibility into high-risk path hits, deleted tests or weakened fixtures (`tamper_warnings`), and redacted secret locations (`path` + `rule` only).
+
+### 2. Multi-Model Delivery in an Isolated Worktree
+- **Say to your agent**: *"Use GateForge to dry-run a standard task to fix input validation; once I approve the route, execute it in an isolated worktree."*
+- **What GateForge does**: Previews track & frozen model slots via `--dry-run` → on `--execute`, creates an isolated worktree under `~/.local/state/gateforge/worktrees/`, invokes your coder slot, enforces fail-closed `verify_actual_model`, commits on `gateforge/<run_id>`, runs `PreHandoffHook` local checks into redacted CAS, and auto-upgrades to `heavy` track if high-risk paths were touched.
+- **What you get**: Your main working tree stays 100% clean and every gate artifact is recorded in SQLite.
+
+### 3. Crash Recovery & Human Escape Hatch
+- **Say to your agent**: *"The network dropped mid-PR — run `gateforge resume` to reconcile; or pause this run so I can hand-edit two lines."*
+- **What GateForge does**: `resume` scans non-terminal WAL records (`INTENT_RECORDED / DISPATCHED / UNKNOWN / RECONCILE`) and probes remote state so PRs and merges are never duplicated. `takeover` verifies the active executor has stopped and bumps `owner_epoch`; `handback` re-runs `PreHandoffHook`, preserves review round counts, and marks human commits so AI oscillation detection never false-fires.
 
 ---
 

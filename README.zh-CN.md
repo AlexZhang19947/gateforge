@@ -80,7 +80,18 @@ GateForge 采用**双引擎架构**：无界面 CLI 作为默认自动化后端�
 
 ## 快速上手
 
-Core 仅需 **Python ≥ 3.10**，**零第三方运行时依赖**：
+Core 仅需 **Python ≥ 3.10**，**零第三方运行时依赖**。支持两种上手方式：
+
+### 方式 A：智能体一句话接入（推荐）
+
+适用于 **Antigravity、Orca、Claude Code、Codex、OpenCode、DSH、Pi** 等任意支持 Skill 的智能体：
+
+1. 将仓内技能 [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) 放入智能体的 Skills 目录（例如 `~/.agents/skills/gateforge/SKILL.md`）；
+2. 直接把下面这句话发给你的智能体：
+
+> *“帮我从 `https://github.com/AlexZhang19947/gateforge` 安装 GateForge，在 `~/.config/gateforge/` 初始化当前项目的外置配置（不要往项目仓库里加任何文件），跑一遍 `gateforge doctor`，再帮我 `--dry-run` 预演一次交付计划。”*
+
+### 方式 B：终端 CLI 直跑（适合脚本、CI 或命令行党）
 
 ```bash
 git clone https://github.com/AlexZhang19947/gateforge.git
@@ -100,9 +111,23 @@ gateforge run --project my-app --goal "Fix boundary validation" --dry-run
 gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
-### 仓内自带通用 Agent Skill
+---
 
-仓库自带极薄通用 Skill [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md)，可直接在 **Antigravity、Orca、Codex、OpenCode、Claude Code、DSH、Pi** 等智能体中用自然语言一步路由到 `gateforge`。
+## 日常真实使用案例
+
+### 场景 1：零风险先体检（只读影子评估）
+- **你在对话里说**：“用 GateForge 对后端最近一次提交跑一次只读影子评估，看看有没有高危改动或误报。”
+- **GateForge 实际做什么**：执行 `gateforge shadow-eval --project my-app --repo backend --base HEAD~1 --head HEAD`（不改代码、零模型费用）。
+- **你得到的保障**：秒级获知高危路径命中、测试用例被删/fixture 被改告警（`tamper_warnings`），以及只报文件名+规则名的脱敏密钥定位。
+
+### 场景 2：隔离 Worktree 多模型交付（先预演再执行）
+- **你在对话里说**：“用 GateForge 接一个标准任务修复边界校验，先 `--dry-run` 给我看轨道和模型路由，我确认后再执行。”
+- **GateForge 实际做什么**：`--dry-run` 零副作用输出冻结路由快照 → 确认后 `--execute` 在 `~/.local/state/gateforge/worktrees/` 建隔离 worktree，调高性价比模型写码、fail-closed 校验 `verify_actual_model`、自动在独立分支 commit、跑 `PreHandoffHook` 本地单测并脱敏落 CAS，若命中高危路径自动升重装轨。
+- **你得到的保障**：主工作树全程 100% 干净，所有契约与证据落盘 SQLite 可追溯。
+
+### 场景 3：断网崩溃恢复 & 人工随时接管
+- **你在对话里说**：“刚才建 PR 时断网了，帮我 `gateforge resume` 对账恢复；或者先暂停当前单，我自己手改两行。”
+- **GateForge 实际做什么**：`resume` 自动扫描非终态 WAL 记录（`INTENT_RECORDED / DISPATCHED / UNKNOWN / RECONCILE`）并回读远端事实，绝不重复开 PR 或双合入；`takeover` 确认旧执行器已停写并递增 `owner_epoch`，`handback` 重跑门禁、保留原审查轮次且标记人工提交防误触发 AI 震荡熔断。
 
 ---
 
