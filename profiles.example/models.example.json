@@ -1,0 +1,42 @@
+{
+  "schema_version": "models.v1",
+  "pools": {
+    "primary_coder": {
+      "engine": "cli",
+      "provider": "openai",
+      "family": "openai",
+      "command": ["codex", "exec"],
+      "allowed_data_tiers": ["public", "private"]
+    },
+    "secondary_coder": {
+      "engine": "cli",
+      "provider": "opencode",
+      "family": "deepseek",
+      "command": ["opencode", "run", "--auto", "--format", "json"],
+      "allowed_data_tiers": ["public", "private"]
+    },
+    "host_coordinator": {
+      "engine": "host",
+      "provider": "host_runtime",
+      "family": "google",
+      "allowed_data_tiers": ["public", "private"]
+    }
+  },
+  "slots": {
+    "slot:coordinator": {
+      "pool": "host_coordinator",
+      "model": "gemini-4-neon",
+      "effort": "medium"
+    },
+    "slot:coder": {
+      "pool": "secondary_coder",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "effort": "high"
+    },
+    "slot:auditor": {
+      "pool": "primary_coder",
+      "model": "gpt-6.3-astra",
+      "effort": "high"
+    }
+  }
+}

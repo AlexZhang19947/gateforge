@@ -1,0 +1,41 @@
+{
+  "schema_version": "profile.v1",
+  "project_id": "example-oss-lib",
+  "data_tier": "public",
+  "allowed_providers": ["openai", "opencode", "host_runtime"],
+  "repos": {
+    "main": {
+      "repo_id": "github:example-org/example-oss-lib",
+      "local_path": "/path/to/example-oss-lib",
+      "default_base_branch": "main"
+    }
+  },
+  "release_topology": {
+    "mode": "trunk_based",
+    "production_branch": "main",
+    "production_gate": "mandatory_human",
+    "trunk_merge_triggers_production": false
+  },
+  "environments": [],
+  "high_risk_paths": [".github/", "pyproject.toml"],
+  "shared_domains": {
+    "lockfiles": ["uv.lock", "poetry.lock", "package-lock.json"]
+  },
+  "approval_policy": {
+    "default": "human_peer_review",
+    "high_risk": "human_peer_review"
+  },
+  "closeout_policy": {
+    "auto_done_on_green": false
+  },
+  "integrations": {
+    "github": {"enabled": true},
+    "linear": {"enabled": false},
+    "slack": {"enabled": false}
+  },
+  "verification": {
+    "l1_commands": ["python3 -m unittest discover -s tests"],
+    "l2_commands": [],
+    "protected_test_paths": ["tests/"]
+  }
+}

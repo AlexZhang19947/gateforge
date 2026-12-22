@@ -1,0 +1,405 @@
+"""SQLite single-transaction control-plane store.
+
+Uses Python standard library sqlite3 only. Stores runs, audit events,
+versioned contracts, external WAL operations, ordered short-lease locks,
+soft domain claims, receipts, and quota cooldown state in one transactional DB.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from forge_harness.core.redactor import redact_obj
+
+
+class EpochConflictError(RuntimeError):
+    """Raised when a CAS write fails due to stale owner_epoch."""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = FULL;
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    status TEXT NOT NULL,
+    track TEXT NOT NULL,
+    task_kind TEXT NOT NULL DEFAULT 'feature',
+    owner_epoch INTEGER NOT NULL DEFAULT 1,
+    round INTEGER NOT NULL DEFAULT 0,
+    pre_handoff_retries INTEGER NOT NULL DEFAULT 0,
+    active_candidate_id TEXT,
+    routing_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    phase_results_json TEXT NOT NULL DEFAULT '{}',
+    external_pr_number INTEGER,
+    worktree_path TEXT,
+    branch_name TEXT,
+    active_executor_pid INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS contracts (
+    contract_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    candidate_id TEXT,
+    round INTEGER,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS wal_ops (
+    op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    op_type TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    result_json TEXT,
+    error_text TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS locks (
+    lock_key TEXT PRIMARY KEY,
+    lock_level INTEGER NOT NULL,
+    owner_run_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    acquired_mono REAL NOT NULL,
+    expires_mono REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS domain_claims (
+    claim_key TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    domain_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS receipts (
+    receipt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    receipt_type TEXT NOT NULL,
+    candidate_id TEXT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS quota_state (
+    pool_name TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    reason TEXT,
+    cooldown_until_mono REAL,
+    hint_pct REAL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class ControlPlaneStore:
+    """Transactional SQLite store with owner_epoch CAS guards."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def create_run(
+        self,
+        *,
+        run_id: str,
+        project_id: str,
+        repo_id: str,
+        phase: str,
+        status: str,
+        track: str,
+        task_kind: str = "feature",
+        routing_snapshot: dict[str, Any] | None = None,
+        branch_name: str | None = None,
+        worktree_path: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        snap = json.dumps(redact_obj(routing_snapshot or {}), sort_keys=True)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, project_id, repo_id, phase, status, track, task_kind,
+                    owner_epoch, round, pre_handoff_retries, routing_snapshot_json,
+                    phase_results_json, branch_name, worktree_path, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, '{}', ?, ?, ?, ?)
+                """,
+                (run_id, project_id, repo_id, phase, status, track, task_kind, snap, branch_name, worktree_path, now, now),
+            )
+            self._append_event_tx(conn, run_id, 1, "RUN_CREATED", {"phase": phase, "status": status, "track": track})
+        return self.get_run(run_id)
+
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Run not found: {run_id}")
+        data = dict(row)
+        data["routing_snapshot"] = json.loads(data.pop("routing_snapshot_json"))
+        data["phase_results"] = json.loads(data.pop("phase_results_json"))
+        return data
+
+    def list_runs(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if project_id:
+                rows = conn.execute("SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
+        out = []
+        for row in rows:
+            data = dict(row)
+            data["routing_snapshot"] = json.loads(data.pop("routing_snapshot_json"))
+            data["phase_results"] = json.loads(data.pop("phase_results_json"))
+            out.append(data)
+        return out
+
+    def update_run_cas(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        *,
+        increment_epoch: bool = False,
+        event_type: str | None = None,
+        event_payload: dict[str, Any] | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        allowed = {
+            "phase",
+            "status",
+            "track",
+            "round",
+            "pre_handoff_retries",
+            "active_candidate_id",
+            "routing_snapshot",
+            "phase_results",
+            "external_pr_number",
+            "worktree_path",
+            "branch_name",
+            "active_executor_pid",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported run update fields: {sorted(unknown)}")
+
+        set_clauses: list[str] = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+
+        for key, value in fields.items():
+            if key == "routing_snapshot":
+                set_clauses.append("routing_snapshot_json = ?")
+                params.append(json.dumps(redact_obj(value), sort_keys=True))
+            elif key == "phase_results":
+                set_clauses.append("phase_results_json = ?")
+                params.append(json.dumps(redact_obj(value), sort_keys=True))
+            else:
+                set_clauses.append(f"{key} = ?")
+                params.append(value)
+
+        new_epoch = expected_epoch + 1 if increment_epoch else expected_epoch
+        if increment_epoch:
+            set_clauses.append("owner_epoch = ?")
+            params.append(new_epoch)
+
+        params.extend([run_id, expected_epoch])
+        with self.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET {', '.join(set_clauses)} WHERE run_id = ? AND owner_epoch = ?",
+                params,
+            )
+            if cur.rowcount != 1:
+                raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
+            if event_type:
+                self._append_event_tx(conn, run_id, new_epoch, event_type, event_payload or {})
+        return self.get_run(run_id)
+
+    def assert_epoch(self, run_id: str, expected_epoch: int) -> None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if int(row["owner_epoch"]) != expected_epoch:
+            raise EpochConflictError(
+                f"Epoch mismatch for {run_id}: expected {expected_epoch}, actual {row['owner_epoch']}"
+            )
+
+    def _append_event_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        owner_epoch: int,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO events (run_id, owner_epoch, event_type, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (run_id, owner_epoch, event_type, json.dumps(redact_obj(payload), sort_keys=True), utc_now_iso()),
+        )
+
+    def append_event(self, run_id: str, expected_epoch: int, event_type: str, payload: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Run not found: {run_id}")
+            if int(row["owner_epoch"]) != expected_epoch:
+                raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
+            self._append_event_tx(conn, run_id, expected_epoch, event_type, payload)
+
+    def list_events(self, run_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM events WHERE run_id = ? ORDER BY event_id ASC", (run_id,)).fetchall()
+        return [
+            {
+                "event_id": r["event_id"],
+                "run_id": r["run_id"],
+                "owner_epoch": r["owner_epoch"],
+                "event_type": r["event_type"],
+                "payload": json.loads(r["payload_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def save_contract(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        schema_version: str,
+        payload: dict[str, Any],
+        *,
+        candidate_id: str | None = None,
+        round_num: int | None = None,
+    ) -> int:
+        sanitized = redact_obj(payload)
+        with self.transaction() as conn:
+            row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None or int(row["owner_epoch"]) != expected_epoch:
+                raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
+            cur = conn.execute(
+                """
+                INSERT INTO contracts (run_id, schema_version, candidate_id, round, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, schema_version, candidate_id, round_num, json.dumps(sanitized, sort_keys=True), utc_now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def get_contracts(self, run_id: str, schema_version: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if schema_version:
+                rows = conn.execute(
+                    "SELECT * FROM contracts WHERE run_id = ? AND schema_version = ? ORDER BY contract_id ASC",
+                    (run_id, schema_version),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM contracts WHERE run_id = ? ORDER BY contract_id ASC",
+                    (run_id,),
+                ).fetchall()
+        return [json.loads(r["payload_json"]) for r in rows]
+
+    def add_receipt(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        receipt_type: str,
+        payload: dict[str, Any],
+        *,
+        candidate_id: str | None = None,
+    ) -> int:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None or int(row["owner_epoch"]) != expected_epoch:
+                raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
+            cur = conn.execute(
+                """
+                INSERT INTO receipts (run_id, receipt_type, candidate_id, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, receipt_type, candidate_id, json.dumps(redact_obj(payload), sort_keys=True), utc_now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def list_receipts(self, run_id: str, receipt_type: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if receipt_type:
+                rows = conn.execute(
+                    "SELECT * FROM receipts WHERE run_id = ? AND receipt_type = ? ORDER BY receipt_id ASC",
+                    (run_id, receipt_type),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM receipts WHERE run_id = ? ORDER BY receipt_id ASC",
+                    (run_id,),
+                ).fetchall()
+        return [
+            {
+                "receipt_id": r["receipt_id"],
+                "receipt_type": r["receipt_type"],
+                "candidate_id": r["candidate_id"],
+                "payload": json.loads(r["payload_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]

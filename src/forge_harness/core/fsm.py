@@ -1,0 +1,374 @@
+"""Orthogonal Finite State Machine (Phase x Status) for forge-harness."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from forge_harness.contracts.schemas import (
+    ContractValidationError,
+    validate_execution_handoff,
+    validate_task_contract,
+    validate_verification_verdict,
+)
+from forge_harness.core.locks import DomainClaimRegistry, OrderedLockManager
+from forge_harness.core.store import ControlPlaneStore, EpochConflictError
+
+PHASES = (
+    "SCOUT",
+    "ROUTE_PRE_REVIEW",
+    "IMPLEMENT",
+    "VERIFY",
+    "MERGE",
+    "STAGING_VERIFY",
+    "GATE_DONE",
+    "CLOSED",
+)
+
+VALID_PHASES = frozenset(PHASES)
+VALID_STATUSES = frozenset(
+    {
+        "READY",
+        "RUNNING",
+        "WAITING_LOCK",
+        "WAITING_HUMAN",
+        "BLOCKED",
+        "TAKEN_OVER",
+        "PENDING_DONE",
+        "UNKNOWN",
+        "FAILED",
+        "CANCELLED",
+        "SUPERSEDED",
+        "COMPLETED",
+    }
+)
+TERMINAL_STATUSES = frozenset({"CANCELLED", "SUPERSEDED", "COMPLETED"})
+
+
+class TransitionError(RuntimeError):
+    """Raised when a state transition violates FSM invariants."""
+
+
+class PolicyGateError(RuntimeError):
+    """Raised when a branch, hotfix, or production gate blocks an unauthorized action."""
+
+
+def match_high_risk_paths(changed_files: list[str], high_risk_prefixes: list[str]) -> list[str]:
+    hits: list[str] = []
+    for path in changed_files:
+        norm = path.lstrip("./")
+        for prefix in high_risk_prefixes:
+            p = prefix.lstrip("./")
+            if norm == p or norm.startswith(p.rstrip("/") + "/") or (p.endswith("/") and norm.startswith(p)):
+                hits.append(path)
+                break
+    return hits
+
+
+def determine_initial_track(*, tier: str, risk: str, expected_paths: list[str], high_risk_paths: list[str]) -> str:
+    if tier == "L" or risk == "high" or bool(match_high_risk_paths(expected_paths, high_risk_paths)):
+        return "heavy"
+    if tier == "M":
+        return "standard"
+    return "fast"
+
+
+def check_branch_and_production_gate(
+    *,
+    profile: dict[str, Any],
+    base_branch: str,
+    head_branch: str,
+    task_kind: str,
+    human_prod_approved: bool = False,
+    human_hotfix_approved: bool = False,
+) -> None:
+    """Enforce release_topology branch rules and mandatory_human production gate."""
+    topo = profile.get("release_topology", {})
+    mode = topo.get("mode", "trunk_based")
+    prod_branch = topo.get("production_branch", "main")
+    integ_branch = topo.get("integration_branch", "develop")
+
+    if mode == "two_stage_promotion":
+        if task_kind == "hotfix":
+            if base_branch != prod_branch:
+                raise PolicyGateError(f"hotfix must target production branch {prod_branch!r}, got {base_branch!r}")
+            if not (human_hotfix_approved and human_prod_approved):
+                raise PolicyGateError("HOTFIX_APPROVAL_REQUIRED: hotfix requires explicit human hotfix + production approval")
+            return
+        if base_branch == prod_branch:
+            if head_branch != integ_branch:
+                raise PolicyGateError(
+                    f"PR_TARGET_BRANCH_FORBIDDEN: routine PR cannot target {prod_branch!r} directly (use {integ_branch!r})"
+                )
+            if not human_prod_approved:
+                raise PolicyGateError("PRODUCTION_GATE_MANDATORY_HUMAN: promotion to production requires human approval")
+    elif mode == "trunk_based":
+        if base_branch == prod_branch and topo.get("trunk_merge_triggers_production", False):
+            if not human_prod_approved:
+                raise PolicyGateError(
+                    "PRODUCTION_GATE_MANDATORY_HUMAN: trunk_based merge triggers production deploy without human approval"
+                )
+
+
+class RunStateMachine:
+    """Transactional FSM controller backed by ControlPlaneStore."""
+
+    def __init__(
+        self,
+        store: ControlPlaneStore,
+        *,
+        locks: OrderedLockManager | None = None,
+        claims: DomainClaimRegistry | None = None,
+        max_pre_handoff_retries: int = 3,
+        max_review_rounds: int = 6,
+    ) -> None:
+        self.store = store
+        self.locks = locks or OrderedLockManager(store)
+        self.claims = claims or DomainClaimRegistry(store)
+        self.max_pre_handoff_retries = max_pre_handoff_retries
+        self.max_review_rounds = max_review_rounds
+
+    def start_run(
+        self,
+        *,
+        task_contract: dict[str, Any],
+        routing_snapshot: dict[str, Any],
+        branch_name: str | None = None,
+        worktree_path: str | None = None,
+    ) -> dict[str, Any]:
+        validate_task_contract(task_contract)
+        run = self.store.create_run(
+            run_id=task_contract["run_id"],
+            project_id=task_contract["project_id"],
+            repo_id=task_contract["repo_id"],
+            phase="SCOUT",
+            status="READY",
+            track=task_contract["track"],
+            task_kind=task_contract["task_kind"],
+            routing_snapshot=routing_snapshot,
+            branch_name=branch_name,
+            worktree_path=worktree_path,
+        )
+        self.store.save_contract(
+            run["run_id"],
+            run["owner_epoch"],
+            "task_contract.v1",
+            task_contract,
+        )
+        for dom in task_contract.get("shared_domains", []):
+            self.claims.claim(repo_id=task_contract["repo_id"], domain_id=dom, run_id=run["run_id"])
+        return run
+
+    def transition(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        *,
+        phase: str | None = None,
+        status: str | None = None,
+        event_type: str = "STATE_TRANSITION",
+        event_payload: dict[str, Any] | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if run["status"] in TERMINAL_STATUSES:
+            raise TransitionError(f"Run {run_id} is already in terminal status {run['status']}")
+        if phase is not None and phase not in VALID_PHASES:
+            raise TransitionError(f"Unknown phase: {phase!r}")
+        if status is not None and status not in VALID_STATUSES:
+            raise TransitionError(f"Unknown status: {status!r}")
+
+        updates: dict[str, Any] = dict(extra)
+        if phase is not None:
+            updates["phase"] = phase
+        if status is not None:
+            updates["status"] = status
+        return self.store.update_run_cas(
+            run_id,
+            expected_epoch,
+            event_type=event_type,
+            event_payload=event_payload or updates,
+            **updates,
+        )
+
+    def record_pre_handoff_failure(self, run_id: str, expected_epoch: int, reason: str) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        retries = int(run["pre_handoff_retries"]) + 1
+        if retries > self.max_pre_handoff_retries:
+            return self.transition(
+                run_id,
+                expected_epoch,
+                phase="IMPLEMENT",
+                status="BLOCKED",
+                pre_handoff_retries=retries,
+                event_type="PRE_HANDOFF_RETRY_EXCEEDED",
+                event_payload={"retries": retries, "reason": reason},
+            )
+        return self.transition(
+            run_id,
+            expected_epoch,
+            phase="IMPLEMENT",
+            status="RUNNING",
+            pre_handoff_retries=retries,
+            event_type="PRE_HANDOFF_RETRY",
+            event_payload={"retries": retries, "reason": reason},
+        )
+
+    def submit_handoff(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        handoff: dict[str, Any],
+        *,
+        high_risk_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
+        cid = handoff["candidate"]["candidate_id"]
+        changed = handoff["control_plane_facts"]["changed_files"]
+        hits = match_high_risk_paths(changed, high_risk_paths or [])
+
+        new_track = run["track"]
+        upgraded = False
+        if hits and new_track != "heavy":
+            new_track = "heavy"
+            upgraded = True
+
+        self.store.save_contract(
+            run_id,
+            expected_epoch,
+            "execution_handoff.v1",
+            handoff,
+            candidate_id=cid,
+            round_num=handoff["round"],
+        )
+        return self.transition(
+            run_id,
+            expected_epoch,
+            phase="VERIFY",
+            status="RUNNING",
+            track=new_track,
+            round=handoff["round"],
+            pre_handoff_retries=0,
+            active_candidate_id=cid,
+            event_type="HANDOFF_ACCEPTED",
+            event_payload={"candidate_id": cid, "track_upgraded": upgraded, "high_risk_hits": hits},
+        )
+
+    def submit_verdict(self, run_id: str, expected_epoch: int, verdict: dict[str, Any]) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        validate_verification_verdict(verdict)
+        if verdict["bound_candidate_id"] != run["active_candidate_id"]:
+            raise TransitionError(
+                f"Stale verdict candidate {verdict['bound_candidate_id']} != active {run['active_candidate_id']}"
+            )
+        self.store.save_contract(
+            run_id,
+            expected_epoch,
+            "verification_verdict.v1",
+            verdict,
+            candidate_id=verdict["bound_candidate_id"],
+            round_num=verdict["round"],
+        )
+        decision = verdict["tribunal_decision"]
+        if decision == "UPHELD":
+            return self.transition(run_id, expected_epoch, phase="MERGE", status="READY", event_type="VERDICT_UPHELD")
+        if decision == "ARBITRATION_REQUIRED" or verdict["oscillation_detected"]:
+            return self.transition(
+                run_id, expected_epoch, phase="VERIFY", status="WAITING_HUMAN", event_type="GATE_ARBITRATION"
+            )
+        if decision == "BLOCKED":
+            return self.transition(run_id, expected_epoch, phase="VERIFY", status="BLOCKED", event_type="VERDICT_BLOCKED")
+        if verdict["round"] >= self.max_review_rounds:
+            return self.transition(
+                run_id, expected_epoch, phase="VERIFY", status="WAITING_HUMAN", event_type="MAX_ROUNDS_ARBITRATION"
+            )
+        return self.transition(run_id, expected_epoch, phase="IMPLEMENT", status="READY", event_type="CHANGES_REQUESTED")
+
+    def mark_staging_not_applicable(self, run_id: str, expected_epoch: int) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        results = dict(run["phase_results"])
+        results["STAGING_VERIFY"] = "NOT_APPLICABLE"
+        return self.transition(
+            run_id,
+            expected_epoch,
+            phase="GATE_DONE",
+            status="WAITING_HUMAN",
+            phase_results=results,
+            event_type="STAGING_NOT_APPLICABLE",
+        )
+
+    def takeover(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        *,
+        is_executor_stopped_fn: Callable[[int | None], bool],
+    ) -> dict[str, Any]:
+        """Pause run for human editing; refuses takeover if active executor has not stopped."""
+        run = self.store.get_run(run_id)
+        if run["status"] in TERMINAL_STATUSES:
+            raise TransitionError(f"Cannot takeover terminal run {run_id}")
+        if not is_executor_stopped_fn(run.get("active_executor_pid")):
+            raise TransitionError("TAKEOVER_DENIED: active executor is still running; stop it before takeover")
+        self.locks.release_all_for_run(run_id)
+        return self.store.update_run_cas(
+            run_id,
+            expected_epoch,
+            increment_epoch=True,
+            status="TAKEN_OVER",
+            active_executor_pid=None,
+            event_type="HUMAN_TAKEOVER",
+        )
+
+    def handback(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        *,
+        handoff: dict[str, Any],
+        high_risk_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return control from human to FSM: increments epoch, preserves round, validates PreHandoffHook output."""
+        run = self.store.get_run(run_id)
+        if run["status"] != "TAKEN_OVER":
+            raise TransitionError(f"handback requires TAKEN_OVER status, got {run['status']}")
+        if not handoff.get("human_authored", False):
+            raise ContractValidationError("handback execution_handoff must set human_authored=True")
+        if handoff.get("round") != max(1, int(run["round"]) + 1 if int(run["round"]) > 0 else 1):
+            # Preserve monotonic round progression without resetting to 1 when round > 0.
+            if int(run["round"]) > 0 and int(handoff.get("round", 0)) < int(run["round"]):
+                raise TransitionError(f"handback cannot reset round from {run['round']} to {handoff.get('round')}")
+
+        bumped = self.store.update_run_cas(
+            run_id,
+            expected_epoch,
+            increment_epoch=True,
+            status="RUNNING",
+            event_type="HUMAN_HANDBACK",
+        )
+        new_epoch = bumped["owner_epoch"]
+        handoff = dict(handoff)
+        handoff["owner_epoch"] = new_epoch
+        return self.submit_handoff(run_id, new_epoch, handoff, high_risk_paths=high_risk_paths)
+
+    def abort(self, run_id: str, expected_epoch: int, reason: str = "") -> dict[str, Any]:
+        self.locks.release_all_for_run(run_id)
+        self.claims.release_all(run_id)
+        return self.transition(
+            run_id,
+            expected_epoch,
+            status="CANCELLED",
+            event_type="RUN_ABORTED",
+            event_payload={"reason": reason},
+        )
+
+    def supersede(self, run_id: str, expected_epoch: int, replaced_by: str) -> dict[str, Any]:
+        self.locks.release_all_for_run(run_id)
+        self.claims.release_all(run_id)
+        return self.transition(
+            run_id,
+            expected_epoch,
+            status="SUPERSEDED",
+            event_type="RUN_SUPERSEDED",
+            event_payload={"replaced_by": replaced_by},
+        )
