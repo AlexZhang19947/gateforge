@@ -11,8 +11,8 @@
   <circle cx="108" cy="30.5" r="4.5" fill="#22C55E"/>
 
   <!-- Playful Chick Head Feathers -->
-  <path d="M105 63 C100 50 94 51 97 64" fill="#FACC15" stroke="#1C1917" stroke-width="2.8" stroke-linejoin="round"/>
-  <path d="M110 63 C115 48 123 52 116 66" fill="#FACC15" stroke="#1C1917" stroke-width="2.8" stroke-linejoin="round"/>
+  <path d="M106 85 C100 71 93 73 98 86" fill="#FACC15" stroke="#1C1917" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M110 85 C116 69 124 73 117 86" fill="#FACC15" stroke="#1C1917" stroke-width="3" stroke-linejoin="round"/>
 
   <!-- Soft Floor Shadow -->
   <ellipse cx="108" cy="168" rx="42" ry="6" fill="#E6DFD3"/>
