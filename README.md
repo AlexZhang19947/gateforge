@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-    <img src="docs/assets/banner-light.svg" alt="GateForge — Crash-safe delivery autopilot for AI coding agents" width="100%" />
+    <img src="docs/assets/banner-light.svg" alt="GateForge — Adversarial multi-model verification meets a crash-safe delivery control plane" width="100%" />
   </picture>
 </p>
 
@@ -15,7 +15,8 @@
 </p>
 
 <p align="center">
-  <strong>A crash-safe delivery autopilot for AI coding agents</strong> — orchestrate Codex, OpenCode, Antigravity, DSH &amp; Pi in isolated worktrees with hard verification gates instead of fragile prompt rules.
+  <strong>Adversarial multi-model verification meets a crash-safe delivery autopilot.</strong><br/>
+  Don't let one AI rubber-stamp its own code — or let multi-agent chats drift out of control. GateForge orchestrates Codex, OpenCode, Antigravity, DSH &amp; Pi in isolated worktrees with <strong>3-layer adversarial verification and SQLite WAL crash recovery</strong>. Runs headless anywhere and pairs natively with <a href="https://github.com/stablyai/orca"><strong>Orca</strong></a> as a visual cockpit.
 </p>
 
 <p align="center">
@@ -24,25 +25,61 @@
   <a href="docs/SETUP.md">Setup Guide</a> ·
   <a href="skills/gateforge/SKILL.md">Agent Skill</a> ·
   <a href="https://github.com/AlexZhang19947/gateforge-intake">GateForge Intake</a> ·
+  <a href="#3-layer-adversarial-verification">Adversarial Verification</a> ·
   <a href="#failure-path-acceptance-matrix-a01-a29">A01-A29 Matrix</a>
 </p>
 
 ---
 
-## Why GateForge?
+## Why Developers Switch to GateForge
 
-- **Combine every AI subscription you already pay for**: Route Codex, OpenCode, Antigravity (Gemini / Claude), DSH, Pi & Claude Code from one external `models.json` — high-quota models write code while frontier models audit independently, with fail-closed `verify_actual_model` blocking silent upstream downgrades.
-- **Crash-safe & merge-safe under real failures**: SQLite external WAL reconciles remote truth on `resume` (no duplicate PRs or double-merges), rebase invalidates stale approvals via `candidate_id`, and production gates stay hard-locked to `mandatory_human`.
-- **Zero dependencies, zero repo pollution**: Pure Python ≥3.10 stdlib on macOS, Linux, and Windows. All state, CAS logs, and isolated worktrees stay outside your repository.
+- **True Multi-Model Adversary, Not AI Groupthink**: Single-model self-review rubber-stamps its own bugs, and group-chat agents converge on polite sycophancy. GateForge enforces **3 layers of structured opposition** so models cannot talk each other into shipping broken code.
+- **Unify All Your Existing AI Subscriptions**: Route Codex, OpenCode, Antigravity (Gemini / Claude), DSH, Pi & Claude Code from one external `models.json`. High-quota models write routine code; touching high-risk paths auto-upgrades to `heavy` track with frontier auditors — and fail-closed `verify_actual_model` blocks silent upstream downgrades.
+- **Crash-Safe, Rebase-Safe & Human-Gated**: SQLite WAL reconciles remote truth on `resume` (no duplicate PRs or double-merges), rebase invalidates stale approvals via `candidate_id`, repeated AI loops escalate to human arbitration, and production deploys stay hard-locked to `mandatory_human`.
+- **Zero Dependencies, Zero Repo Pollution**: Pure Python ≥3.10 stdlib on macOS, Linux, and Windows. All state, redacted CAS logs, and isolated worktrees stay outside your repository.
+
+### Prompt-Only / Group-Chat Agents vs. GateForge
+
+| Failure Mode | Prompt-Only / Group-Chat Agents | GateForge Control Plane |
+| :--- | :--- | :--- |
+| Self-review / sycophantic consensus | Models agree with prior prose or dismiss their own bugs | **3-Layer Adversarial Verification**: blind `discuss`, prose-stripped `VERIFY`, sandbox veto |
+| Crash during PR create / merge | Duplicate PRs or blind retries | **External WAL** with idempotency keys & remote read-back on `resume` |
+| Concurrent edits / human takeover | Race conditions & silent overwrites | **SQLite `owner_epoch` CAS fencing**, `takeover`/`handback` & ordered short-lease locks |
+| Stale approval after rebase | Blindly inherits old green check | **Unified `candidate_id`** automatically invalidates stale verdicts & approvals |
+| Silent upstream model downgrade | Undetected | **Fail-closed `verify_actual_model`**, frozen routing snapshots & high-risk auto-upgrade |
+| Weakened tests / secret leaks / loops | Easy to miss in large diffs | **`PreHandoffHook`**, `TamperGuard`, mandatory `Redactor`, CI triage & oscillation breaker |
+
+---
+
+## 3-Layer Adversarial Verification
+
+1. **Layer 1 — Blind Cross-Family RFC Review (`gateforge discuss` / `promote`)**: Different model families review the design in isolation (never seeing sibling replies), surfacing real consensus, disagreements, and blind spots before a single line of code is written.
+2. **Layer 2 — Evidence-Only `VERIFY` Tribunal (`gateforge verify`)**: The independent auditor receives **only** the `base..head` diff and acceptance criteria — zero executor prose. Findings are anchored to `HEAD` (ungrounded blocking claims escalate to human review, never silently dropped), and executors cannot self-dismiss blockers.
+3. **Layer 3 — Hardened Counterexample Veto Sandbox**: Untrusted PoCs run in a `--network=none --read-only --cap-drop=ALL --user 65534:65534` container with zero host credentials, earning veto power **only** by proving `base PASS → head FAIL` without timeouts.
+
+---
+
+## End-to-End Architecture
+
+```mermaid
+flowchart LR
+    IN["Issue / Idea<br/>(Optional GateForge Intake)"] --> S0["Stage 0: Blind Discuss<br/>& Promote (RFC -> Contract)"]
+    S0 --> EXEC["Isolated Worktree<br/>Coder Slot + PreHandoffHook"]
+    EXEC --> VER["Evidence-Only VERIFY<br/>Auditor + Sandbox Veto"]
+    VER -->|"Changes / Refuted"| EXEC
+    VER -->|"Upheld"| PR["WAL Open PR &<br/>Serial Merge (CI Gate)"]
+    PR --> DONE["Staging Digest Check /<br/>Human Prod Gate -> Done"]
+```
+
+**Built-in adapters**: Codex CLI · OpenCode CLI · Orca + Antigravity (Gemini / Claude).  
+**Pluggable via `models.json` / Orca Host**: DSH · Pi · Claude Code · Gemini CLI · Cursor.
 
 ---
 
 ## Quick Start
 
 ### Option A: Agent-First (Recommended — 1 Prompt)
-Install [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent (**Antigravity, Orca, Codex, OpenCode, Claude Code, DSH, or Pi**) and send:
-
-> *"Install GateForge from `https://github.com/AlexZhang19947/gateforge`, run `gateforge init --project my-app` to auto-detect my local agents, verify with `gateforge doctor`, and preview a `--dry-run` plan without adding files to my repo."*
+Install [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent and follow the copy-paste setup prompt in **[`docs/SETUP.md`](docs/SETUP.md)**.
 
 ### Option B: Terminal CLI (macOS / Linux / Windows)
 ```bash
@@ -50,39 +87,23 @@ pip install git+https://github.com/AlexZhang19947/gateforge.git@v1.9.0
 gateforge init --project my-app       # auto-detects local agents & prints Next Steps
 gateforge doctor --project my-app     # checks Python, CLIs, models.json & profile
 gateforge run --project my-app --goal "Fix validation" --dry-run
+gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
-> **Next step →** Copy-paste model recipes (Codex-only, Claude-only, dual-engine, Orca + Antigravity) and Windows notes in **[`docs/SETUP.md`](docs/SETUP.md)**.
-
----
-
-## Architecture & Ecosystem
-
-```mermaid
-flowchart LR
-    U["Headless CLI / Orca Cockpit"] --> CORE["GateForge Core (SQLite WAL · Ordered Locks · 3 Contracts · Guardrails)"]
-    CORE --> CLI["Built-in CLIs: Codex · OpenCode"]
-    CORE --> HOST["Built-in Host: Orca + Antigravity (Gemini / Claude)"]
-    CORE --> PLUG["Pluggable: DSH · Pi · Claude Code · Gemini CLI"]
-    CORE --> EXT["GitHub REST · Staging Digest Probe"]
-```
-
-- **Read-only shadow audit**: `gateforge shadow-eval` checks high-risk paths, AST/regex test tampering, and redacted secret locations without touching your repo.
-- **Isolated delivery & independent review**: `gateforge run --execute` works in an external worktree; `gateforge verify` isolates the auditor from executor prose; `gateforge open-pr --execute` creates PRs idempotently via WAL.
-- **Stage 0 & sandbox**: `gateforge discuss` / `promote` runs blind multi-family RFC reviews; counterexamples run in a hardened `--network=none --read-only` container requiring `base PASS → head FAIL`.
+> **Next step →** Agent setup prompt template, 4 subscription recipes, and Windows notes: **[`docs/SETUP.md`](docs/SETUP.md)**.
 
 ---
 
 ## Failure-Path Acceptance Matrix (A01-A29)
 
-Every core invariant is verified offline via fault-injection in [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) (**74 tests passing** across Python 3.10 / 3.11 / 3.12):
-- **WAL & Crash Recovery (A01, A02, A17)** · **Locks & `owner_epoch` Fencing (A03–A05, A26, A28)** · **Candidate & Deployment Integrity (A06–A09, A20, A25)** · **Guardrails & Fail-Closed Model Checks (A10–A15, A19, A21, A22, A27, A29)**.
+Every core invariant is verified offline via fault-injection in [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) (**77 tests passing** across Python 3.10 / 3.11 / 3.12):
+- **WAL & Crash Recovery (A01, A02, A17)** · **Locks & `owner_epoch` Fencing (A03–A05, A26, A28)** · **Candidate & Deployment Integrity (A06–A09, A20, A25)** · **Adversarial Guardrails & Fail-Closed Checks (A10–A15, A19, A21, A22, A27, A29)**.
 
 ## Roadmap & Ecosystem
 
 - **v1.8 – v1.9 (Shipped)**: Zero-dep SQLite WAL core, dual-engine adapters, `shadow-eval`, `run --execute` / `verify` / `open-pr`, Stage 0 `discuss` / `promote`, and container-isolated counterexample sandbox.
 - **External Companion (Shipped)**: [**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) — read-only GitHub Issue triage + maintainer `gateforge:approved` delivery trigger.
-- **v2.0 (Next)**: Offline forensic HTML report & empirical telemetry reviews.
+- **v2.0 (Next)**: Offline forensic HTML dashboard & empirical telemetry reviews.
 
 ## License
 [MIT](LICENSE)
