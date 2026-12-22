@@ -29,28 +29,40 @@ def _as_text(value: str | bytes | None) -> str:
 
 
 def _signal_process_group(pid: int, sig: int) -> None:
+    if not hasattr(os, "killpg"):
+        return
     try:
         os.killpg(pid, sig)
-    except ProcessLookupError:
-        return
-    except PermissionError:
+    except (ProcessLookupError, PermissionError, OSError):
         return
 
 
 def _terminate_process_group(proc: subprocess.Popen[str], exc: subprocess.TimeoutExpired) -> tuple[str, str]:
-    """Terminate the whole process group: SIGTERM, short grace, then SIGKILL, and reap."""
-    _signal_process_group(proc.pid, signal.SIGTERM)
+    """Terminate the whole process group on POSIX, or the child process on Windows, and reap."""
+    if hasattr(os, "killpg"):
+        _signal_process_group(proc.pid, signal.SIGTERM)
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     try:
         out, err = proc.communicate(timeout=1.0)
         return _as_text(out), _as_text(err)
     except subprocess.TimeoutExpired:
-        _signal_process_group(proc.pid, signal.SIGKILL)
+        if hasattr(os, "killpg"):
+            _signal_process_group(proc.pid, signal.SIGKILL)
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
             out, err = proc.communicate(timeout=2.0)
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()
-            except ProcessLookupError:
+            except (ProcessLookupError, OSError):
                 pass
             out, err = proc.communicate()
         return _as_text(out) or _as_text(exc.stdout), _as_text(err) or _as_text(exc.stderr)
@@ -63,18 +75,19 @@ def run_in_process_group(
     timeout_seconds: float = 600.0,
     env: dict[str, str] | None = None,
 ) -> ProcessResult:
-    """Run a command in its own process group and clean up the whole group on timeout."""
+    """Run a command in its own process group (POSIX) or subprocess (Windows) and reap on timeout."""
     if not cmd:
         raise ValueError("cmd must not be empty")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         out, err = proc.communicate(timeout=timeout_seconds)
         exit_code = proc.returncode if proc.returncode is not None else -1

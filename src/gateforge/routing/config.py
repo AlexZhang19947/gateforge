@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 class ConfigError(ValueError):
@@ -108,3 +109,79 @@ def init_project_files(
         prof_path.write_text(json.dumps(prof, indent=2) + "\n", encoding="utf-8")
         actions[f"profiles/{project_id}.json"] = "written"
     return actions
+
+
+def detect_local_models_config(
+    *,
+    fallback_template: dict[str, Any],
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> tuple[dict[str, Any], list[str]]:
+    """Auto-detect installed agent CLIs/hosts and synthesize a ready-to-run models.v1 config."""
+    candidates: list[tuple[str, str, dict[str, Any], str, str]] = [
+        (
+            "codex",
+            "codex",
+            {"engine": "cli", "provider": "openai", "family": "openai", "command": ["codex", "exec"], "allowed_data_tiers": ["public", "private"]},
+            "gpt-6.3-astra",
+            "high",
+        ),
+        (
+            "opencode",
+            "opencode",
+            {"engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--auto", "--format", "json"], "allowed_data_tiers": ["public", "private"]},
+            "opencode-go/deepseek-v4.1-flash",
+            "high",
+        ),
+        (
+            "orca",
+            "orca_host",
+            {"engine": "host", "provider": "host_runtime", "family": "google", "command": ["orca", "agent", "launch", "--agent", "antigravity"], "allowed_data_tiers": ["public", "private"]},
+            "gemini-4-neon",
+            "medium",
+        ),
+        (
+            "claude",
+            "claude_cli",
+            {"engine": "cli", "provider": "anthropic", "family": "anthropic", "command": ["claude", "-p"], "allowed_data_tiers": ["public", "private"]},
+            "claude-sonnet-5-5",
+            "medium",
+        ),
+        (
+            "dsh",
+            "dsh_cli",
+            {"engine": "cli", "provider": "deepseek", "family": "deepseek", "command": ["dsh", "--profile", "headless", "--json"], "allowed_data_tiers": ["public", "private"]},
+            "deepseek-v4-flash",
+            "high",
+        ),
+        (
+            "pi",
+            "pi_cli",
+            {"engine": "cli", "provider": "pi", "family": "pi", "command": ["pi"], "allowed_data_tiers": ["public", "private"]},
+            "default",
+            "medium",
+        ),
+    ]
+
+    detected_tools: list[str] = []
+    pools: dict[str, dict[str, Any]] = {}
+    defaults: dict[str, tuple[str, str]] = {}
+    for bin_name, pool_name, pool_cfg, default_model, default_effort in candidates:
+        if which_fn(bin_name):
+            detected_tools.append(bin_name)
+            pools[pool_name] = pool_cfg
+            defaults[pool_name] = (default_model, default_effort)
+
+    if not pools:
+        return copy.deepcopy(fallback_template), []
+
+    first_pool = next(iter(pools.keys()))
+    coder_pool = "opencode" if "opencode" in pools else ("codex" if "codex" in pools else first_pool)
+    auditor_pool = "codex" if "codex" in pools else ("claude_cli" if "claude_cli" in pools else first_pool)
+    coord_pool = "orca_host" if "orca_host" in pools else auditor_pool
+
+    slots = {
+        "slot:coordinator": {"pool": coord_pool, "model": defaults[coord_pool][0], "effort": defaults[coord_pool][1]},
+        "slot:coder": {"pool": coder_pool, "model": defaults[coder_pool][0], "effort": defaults[coder_pool][1]},
+        "slot:auditor": {"pool": auditor_pool, "model": defaults[auditor_pool][0], "effort": defaults[auditor_pool][1]},
+    }
+    return {"schema_version": "models.v1", "pools": pools, "slots": slots}, detected_tools

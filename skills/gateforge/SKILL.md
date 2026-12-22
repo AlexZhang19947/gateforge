@@ -9,6 +9,8 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
 
 ## Core Verbs
 
+- **Auto-detect local agents & initialize external config**:
+  `gateforge init --project <project>` (detects installed CLIs/hosts and prints assigned slots + Next Steps; see `docs/SETUP.md` to customize)
 - **Environment & config self-check (read-only)**:
   `gateforge doctor --project <project>`
 - **Shadow diff evaluation (read-only, non-blocking)**:
@@ -17,6 +19,9 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
   `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] --dry-run`
 - **Start live isolated-worktree delivery run** (only when explicitly authorized):
   `gateforge run --project <project> --repo <repo> --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
+- **Independent verification & WAL PR creation**:
+  `gateforge verify <run_id> [--dry-run]`
+  `gateforge open-pr <run_id> [--dry-run | --execute]`
 - **Inspect / recover / stop runs**:
   `gateforge status [--project <project>]`
   `gateforge resume <run_id>`

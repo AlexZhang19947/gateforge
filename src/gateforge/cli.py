@@ -26,6 +26,7 @@ from gateforge.routing.config import (
     ConfigError,
     default_config_root,
     default_state_root,
+    detect_local_models_config,
     init_project_files,
     load_models_config,
     load_project_profile,
@@ -345,15 +346,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         examples_dir = Path(__file__).resolve().parents[2] / "profiles.example"
-        models_tpl = json.loads((examples_dir / "models.example.json").read_text(encoding="utf-8"))
+        fallback_models = json.loads((examples_dir / "models.example.json").read_text(encoding="utf-8"))
+        models_tpl, detected_tools = detect_local_models_config(fallback_template=fallback_models)
         prof_tpl = json.loads((examples_dir / "open-source-lib.json").read_text(encoding="utf-8"))
+        prof_tpl["allowed_providers"] = sorted(
+            {str(p.get("provider")) for p in models_tpl.get("pools", {}).values() if p.get("provider")}
+        )
         actions = init_project_files(
             project_id=args.project,
             config_root=config_root,
             models_template=models_tpl,
             profile_template=prof_tpl,
         )
-        print(json.dumps({"ok": True, "actions": actions}, indent=2))
+        effective_models = load_models_config(config_root=config_root)
+        payload = {
+            "ok": True,
+            "actions": actions,
+            "detected_tools": detected_tools,
+            "config_paths": {
+                "models": str(config_root / "models.json"),
+                "profile": str(config_root / "profiles" / f"{args.project}.json"),
+            },
+            "assigned_slots": effective_models.get("slots", {}),
+            "next_steps": [
+                f"1. Edit {config_root / 'profiles' / (args.project + '.json')} to set your repo local_path and l1_commands.",
+                f"2. Run: gateforge doctor --project {args.project}",
+                f"3. Preview plan: gateforge run --project {args.project} --goal \"Your task\" --dry-run",
+                f"4. Read-only audit: gateforge shadow-eval --project {args.project} --repo main --base HEAD~1 --head HEAD",
+            ],
+        }
+        print(json.dumps(payload, indent=2))
         return 0
 
     if args.command == "doctor":
