@@ -249,13 +249,12 @@ def execute_serial_merge(
                 or (live_results.get("HIGH_RISK_GATE") is not None)
                 or bool(is_high_risk)
             )
-            if live_high_risk and not effective_high_risk:
-                _validate_approval_policy(
-                    profile=profile,
-                    approval_receipt=approval_receipt,
-                    remote_state=remote,
-                    is_high_risk=True,
-                )
+            _validate_approval_policy(
+                profile=profile,
+                approval_receipt=approval_receipt,
+                remote_state=remote,
+                is_high_risk=live_high_risk,
+            )
 
         # Atomically verify lock validity, live candidate, phase, and high-risk policy
         # inside the WAL INTENT_RECORDED -> DISPATCHED transaction.

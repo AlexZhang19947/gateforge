@@ -137,8 +137,13 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
             "Reviewer JSON output is missing a valid findings list; failing closed"
         )
 
-    # Check explicit markdown fenced blocks first (must parse cleanly as complete JSON).
-    for match in re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE):
+    # Check explicit line-anchored markdown fenced blocks first (must parse cleanly as complete JSON).
+    # Anchoring to line boundaries prevents matching backticks embedded inside JSON strings.
+    for match in re.finditer(
+        r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*$",
+        text,
+        re.DOTALL | re.IGNORECASE | re.MULTILINE,
+    ):
         block = match.group(1).strip()
         if not block:
             continue
@@ -151,19 +156,20 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
             return findings
 
     # Fallback for prose wrapping a top-level {"findings": [...]} object.
-    # Never accept bare arrays in prose or descend into nested fields of unrelated objects.
+    # Respect both '[' and '{' top-level JSON boundaries so we never descend into arrays,
+    # truncated JSON documents, or unrelated objects.
     decoder = json.JSONDecoder()
     idx = 0
     length = len(text)
     while idx < length:
-        if text[idx] != "{":
+        if text[idx] not in "{[":
             idx += 1
             continue
         try:
             parsed, end_idx = decoder.raw_decode(text, idx)
         except (json.JSONDecodeError, ValueError):
             raise ReviewerOutputParseError(
-                "Reviewer output contains truncated or malformed JSON object; failing closed"
+                "Reviewer output contains truncated or malformed JSON; failing closed"
             )
         if isinstance(parsed, dict) and "findings" in parsed:
             findings = _coerce_findings(parsed)
