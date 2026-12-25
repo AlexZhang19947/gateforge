@@ -26,8 +26,10 @@ from gateforge.routing.config import (
 )
 from gateforge.routing.policy import (
     ModelVerificationResult,
+    PoolSwitchDeniedError,
     RoutingPolicyError,
     build_frozen_routing_snapshot,
+    evaluate_and_record_pool_switch,
     verify_actual_model,
 )
 from gateforge.verification.pre_handoff import (
@@ -239,6 +241,11 @@ def _summary(
     issue_claim: dict[str, Any] | None = None,
     executor_timeout_seconds: float | None = None,
     partial_changed_files: list[str] | None = None,
+    timed_out: bool = False,
+    exit_reason: str | None = None,
+    cleanup_receipt: dict[str, Any] | None = None,
+    recovery_suggestion: str | None = None,
+    pool_switch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out = {
         "ok": bool(handoff_accepted),
@@ -258,7 +265,16 @@ def _summary(
         "merge_tree_sha": merge_tree_sha,
         "changed_files": list(changed_files or []),
         "failure_reason": failure_reason,
+        "timed_out": bool(timed_out),
     }
+    if exit_reason is not None:
+        out["exit_reason"] = exit_reason
+    if cleanup_receipt is not None:
+        out["cleanup_receipt"] = cleanup_receipt
+    if recovery_suggestion is not None:
+        out["recovery_suggestion"] = recovery_suggestion
+    if pool_switch is not None:
+        out["pool_switch"] = pool_switch
     if executor_timeout_seconds is not None:
         out["executor_timeout_seconds"] = executor_timeout_seconds
     if partial_changed_files:
@@ -270,6 +286,30 @@ def _summary(
     if issue_claim is not None:
         out["issue_claim"] = issue_claim
     return out
+
+
+def _classify_switch_failure_reason(invocation: EngineInvocationResult) -> str:
+    if getattr(invocation, "timed_out", False) or getattr(invocation, "exit_reason", "") == "timeout":
+        return "timeout"
+    combined = f"{invocation.stderr}\n{invocation.stdout}".lower()
+    if any(tok in combined for tok in ("401", "unauthorized", "invalid api key", "authentication failed", "auth failed")):
+        return "auth_failed"
+    if any(tok in combined for tok in ("403", "permission denied", "forbidden", "access denied")):
+        return "permission_denied"
+    if any(tok in combined for tok in ("quota_exhausted", "quota exceeded", "insufficient_quota")):
+        return "quota_exhausted"
+    if any(tok in combined for tok in ("429", "rate limit", "too many requests")):
+        return "rate_limit"
+    return "nonzero_exit"
+
+
+def _is_executor_confirmed_stopped(invocation: EngineInvocationResult) -> bool:
+    receipt = getattr(invocation, "cleanup_receipt", None)
+    if isinstance(receipt, dict):
+        if receipt.get("reaped") is True and receipt.get("process_group_terminated") is True:
+            return True
+        return False
+    return False
 
 
 def run_delivery_pipeline(
@@ -287,6 +327,7 @@ def run_delivery_pipeline(
     run_id: str | None = None,
     expected_paths: list[str] | None = None,
     adapter_override: Any = None,
+    fallback_adapter_override: Any = None,
     github_client_override: Any = None,
     local_check_commands: list[str] | None = None,
     causal_repro: dict[str, Any] | None = None,
@@ -385,7 +426,14 @@ def run_delivery_pipeline(
     coder_slot = slots.get("slot:coder")
     if coder_slot is None:
         reason = "routing snapshot is missing slot:coder"
-        run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
+        suggestion = "Configure slot:coder in models.json and start a new run."
+        run = fsm.record_pre_handoff_failure(
+            resolved_run_id,
+            epoch,
+            reason,
+            has_continuing_executor=False,
+            recovery_suggestion=suggestion,
+        )
         return _summary(
             run=run,
             worktree_path=worktree_path,
@@ -395,6 +443,7 @@ def run_delivery_pipeline(
             handoff_accepted=False,
             failure_reason=reason,
             base_sha=base_sha,
+            recovery_suggestion=suggestion,
         )
 
     slot_cfg = dict(coder_slot)
@@ -408,118 +457,202 @@ def run_delivery_pipeline(
     )
 
     effective_timeout = resolve_executor_timeout_seconds(track, timeout_seconds)
-    invocation_error: str | None = None
-    try:
-        invocation = _invoke_adapter(
-            adapter,
-            prompt=prompt,
-            cwd=worktree_path,
-            model=declared_model,
-            effort=effort,
-            timeout_seconds=effective_timeout,
-        )
-    except Exception as exc:  # pragma: no cover - defensive path for adapter failures
-        invocation = None
-        invocation_error = f"executor_error: {exc}"
+    pool_switch_record: dict[str, Any] | None = None
 
-    model_verified = False
-    model_verification_blocked = False
-    verification_payload: dict[str, Any]
-    verification_reason = ""
-    if invocation is not None:
+    while True:
+        invocation_error: str | None = None
         try:
-            verification: ModelVerificationResult = verify_actual_model(
-                declared_model=declared_model,
-                actual_model=invocation.actual_model,
-                track=str(run["track"]),
+            invocation = _invoke_adapter(
+                adapter,
+                prompt=prompt,
+                cwd=worktree_path,
+                model=declared_model,
+                effort=effort,
+                timeout_seconds=effective_timeout,
             )
-            model_verified = bool(verification.verified)
-            verification_reason = verification.reason
-            verification_payload = {
-                "declared_model": verification.declared_model,
-                "actual_model": verification.actual_model,
-                "verified": model_verified,
-                "reason": verification_reason,
-                "track": run["track"],
-            }
-        except RoutingPolicyError as exc:
-            model_verified = False
-            model_verification_blocked = True
-            verification_reason = str(exc)
+        except Exception as exc:  # pragma: no cover - defensive path for adapter failures
+            invocation = None
+            invocation_error = f"executor_error: {exc}"
+
+        model_verified = False
+        model_verification_blocked = False
+        verification_payload: dict[str, Any]
+        verification_reason = ""
+        if invocation is not None:
+            try:
+                verification: ModelVerificationResult = verify_actual_model(
+                    declared_model=declared_model,
+                    actual_model=invocation.actual_model,
+                    track=str(run["track"]),
+                )
+                model_verified = bool(verification.verified)
+                verification_reason = verification.reason
+                verification_payload = {
+                    "declared_model": verification.declared_model,
+                    "actual_model": verification.actual_model,
+                    "verified": model_verified,
+                    "reason": verification_reason,
+                    "track": run["track"],
+                }
+            except RoutingPolicyError as exc:
+                model_verified = False
+                model_verification_blocked = True
+                verification_reason = str(exc)
+                verification_payload = {
+                    "declared_model": declared_model,
+                    "actual_model": invocation.actual_model,
+                    "verified": False,
+                    "reason": verification_reason,
+                    "track": run["track"],
+                }
+        else:
+            verification_reason = invocation_error or "executor invocation failed"
             verification_payload = {
                 "declared_model": declared_model,
-                "actual_model": invocation.actual_model,
+                "actual_model": None,
                 "verified": False,
                 "reason": verification_reason,
                 "track": run["track"],
             }
-    else:
-        verification_reason = invocation_error or "executor invocation failed"
-        verification_payload = {
-            "declared_model": declared_model,
-            "actual_model": None,
-            "verified": False,
-            "reason": verification_reason,
-            "track": run["track"],
-        }
 
-    store.add_receipt(resolved_run_id, epoch, "model_verification", verification_payload)
+        store.add_receipt(resolved_run_id, epoch, "model_verification", verification_payload)
 
-    if invocation is None:
-        reason = invocation_error or "executor invocation failed"
-        partial_files = _list_worktree_partial_changes(worktree_path)
-        run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
-        return _summary(
-            run=run,
-            worktree_path=worktree_path,
-            branch_name=branch_name,
-            candidate_id=None,
-            model_verified=False,
-            handoff_accepted=False,
-            failure_reason=reason,
-            base_sha=base_sha,
-            issue_claim=issue_claim_receipt,
-            executor_timeout_seconds=effective_timeout,
-            partial_changed_files=partial_files,
+        if invocation is None:
+            reason = invocation_error or "executor invocation failed"
+            partial_files = _list_worktree_partial_changes(worktree_path)
+            suggestion = (
+                f"Executor raised an error; inspect worktree {worktree_path} and rerun or resume in-place."
+            )
+            run = fsm.record_pre_handoff_failure(
+                resolved_run_id,
+                epoch,
+                reason,
+                has_continuing_executor=False,
+                recovery_suggestion=suggestion,
+                exit_reason="executor_error",
+            )
+            return _summary(
+                run=run,
+                worktree_path=worktree_path,
+                branch_name=branch_name,
+                candidate_id=None,
+                model_verified=False,
+                handoff_accepted=False,
+                failure_reason=reason,
+                base_sha=base_sha,
+                issue_claim=issue_claim_receipt,
+                executor_timeout_seconds=effective_timeout,
+                partial_changed_files=partial_files,
+                exit_reason="executor_error",
+                recovery_suggestion=suggestion,
+                pool_switch=pool_switch_record,
+            )
+
+        inv_timed_out = bool(getattr(invocation, "timed_out", False))
+        inv_exit_reason = str(
+            getattr(invocation, "exit_reason", None)
+            or ("timeout" if inv_timed_out else ("completed" if invocation.exit_code == 0 else "nonzero_exit"))
         )
+        inv_cleanup_receipt = getattr(invocation, "cleanup_receipt", None)
 
-    if isinstance(invocation.usage, dict):
         store.add_receipt(
             resolved_run_id,
             epoch,
             "executor_invocation",
             {
                 "engine": getattr(adapter, "engine_name", type(adapter).__name__),
+                "pool": slot_cfg.get("pool"),
                 "exit_code": invocation.exit_code,
+                "timed_out": inv_timed_out,
+                "exit_reason": inv_exit_reason,
+                "cleanup_receipt": inv_cleanup_receipt,
                 "session_id": invocation.session_id,
                 "declared_model": invocation.declared_model,
                 "actual_model": invocation.actual_model,
                 "timeout_seconds": effective_timeout,
-                "usage": invocation.usage,
+                "usage": invocation.usage if isinstance(invocation.usage, dict) else None,
             },
         )
 
-    if invocation.exit_code != 0:
-        reason = f"executor exit_code={invocation.exit_code}: {invocation.stderr.strip()[:200]}"
-        partial_files = _list_worktree_partial_changes(worktree_path)
-        run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
-        return _summary(
-            run=run,
-            worktree_path=worktree_path,
-            branch_name=branch_name,
-            candidate_id=None,
-            model_verified=model_verified,
-            handoff_accepted=False,
-            failure_reason=reason,
-            base_sha=base_sha,
-            issue_claim=issue_claim_receipt,
-            executor_timeout_seconds=effective_timeout,
-            partial_changed_files=partial_files,
-        )
+        if invocation.exit_code != 0 or inv_timed_out:
+            partial_files = _list_worktree_partial_changes(worktree_path)
+            switch_reason = _classify_switch_failure_reason(invocation)
+            stopped = _is_executor_confirmed_stopped(invocation)
+            if slot_cfg.get("fallback_pools"):
+                try:
+                    run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
+                        store=store,
+                        run_id=resolved_run_id,
+                        owner_epoch=epoch,
+                        slot_name="slot:coder",
+                        phase=str(run["phase"]),
+                        candidate_id=run.get("active_candidate_id"),
+                        failure_reason=switch_reason,
+                        original_executor_stopped=stopped,
+                        partial_changed_files=partial_files,
+                    )
+                    pool_switch_record = switch_rec
+                    slot_cfg = dict(new_slot_cfg)
+                    declared_model = str(slot_cfg.get("model", ""))
+                    effort = str(slot_cfg.get("effort", "medium"))
+                    adapter = (
+                        fallback_adapter_override
+                        if fallback_adapter_override is not None
+                        else select_adapter_for_slot(slot_cfg)
+                    )
+                    continue
+                except PoolSwitchDeniedError:
+                    pass
+
+            reason = (
+                f"executor exit_code={invocation.exit_code} ({inv_exit_reason}): "
+                f"{invocation.stderr.strip()[:200]}"
+            )
+            suggestion = (
+                f"Executor stopped with {inv_exit_reason}. Inspect worktree {worktree_path} "
+                f"({len(partial_files)} partial file(s)) and resume in-place or raise --timeout."
+            )
+            run = fsm.record_pre_handoff_failure(
+                resolved_run_id,
+                epoch,
+                reason,
+                has_continuing_executor=False,
+                recovery_suggestion=suggestion,
+                timed_out=inv_timed_out,
+                exit_reason=inv_exit_reason,
+                cleanup_receipt=inv_cleanup_receipt,
+            )
+            return _summary(
+                run=run,
+                worktree_path=worktree_path,
+                branch_name=branch_name,
+                candidate_id=None,
+                model_verified=model_verified,
+                handoff_accepted=False,
+                failure_reason=reason,
+                base_sha=base_sha,
+                issue_claim=issue_claim_receipt,
+                executor_timeout_seconds=effective_timeout,
+                partial_changed_files=partial_files,
+                timed_out=inv_timed_out,
+                exit_reason=inv_exit_reason,
+                cleanup_receipt=inv_cleanup_receipt,
+                recovery_suggestion=suggestion,
+                pool_switch=pool_switch_record,
+            )
+        break
 
     if model_verification_blocked:
         reason = f"model verification failed: {verification_reason}"
-        run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
+        suggestion = "Verify provider/model routing configuration; silent model substitution is blocked."
+        run = fsm.record_pre_handoff_failure(
+            resolved_run_id,
+            epoch,
+            reason,
+            has_continuing_executor=False,
+            recovery_suggestion=suggestion,
+            exit_reason="model_mismatch",
+        )
         return _summary(
             run=run,
             worktree_path=worktree_path,
@@ -529,6 +662,9 @@ def run_delivery_pipeline(
             handoff_accepted=False,
             failure_reason=reason,
             base_sha=base_sha,
+            exit_reason="model_mismatch",
+            recovery_suggestion=suggestion,
+            pool_switch=pool_switch_record,
         )
     if not model_verified:
         store.append_event(
@@ -602,7 +738,17 @@ def run_delivery_pipeline(
         if not scan_clean:
             reasons.append("secret_scan_failed")
         reason = " | ".join(reasons)
-        run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, reason)
+        suggestion = (
+            f"Fix local check / secret scan failures in worktree {worktree_path} before retrying handoff."
+        )
+        run = fsm.record_pre_handoff_failure(
+            resolved_run_id,
+            epoch,
+            reason,
+            has_continuing_executor=False,
+            recovery_suggestion=suggestion,
+            exit_reason="local_checks_failed" if failed_checks else "secret_scan_failed",
+        )
         return _summary(
             run=run,
             worktree_path=worktree_path,
@@ -615,6 +761,8 @@ def run_delivery_pipeline(
             head_sha=head_sha,
             merge_tree_sha=merge_tree_sha,
             changed_files=changed_files,
+            recovery_suggestion=suggestion,
+            pool_switch=pool_switch_record,
         )
 
     run = fsm.submit_handoff(
@@ -637,6 +785,7 @@ def run_delivery_pipeline(
         changed_files=changed_files,
         issue_claim=issue_claim_receipt,
         executor_timeout_seconds=effective_timeout,
+        pool_switch=pool_switch_record,
     )
 
 
@@ -673,6 +822,11 @@ def resume_run_pipeline(
         pending_wal = []
         message = "no pending WAL operations"
 
+    manual_required_wal = wal.list_manual_required(run_id)
+    blocked_by_manual_wal = bool(manual_required_wal)
+    if blocked_by_manual_wal:
+        message = "WAL operation(s) in MANUAL_REQUIRED state block automatic progression"
+
     return {
         "run_id": run["run_id"],
         "phase": run["phase"],
@@ -686,6 +840,8 @@ def resume_run_pipeline(
         "worktree_path": run.get("worktree_path"),
         "branch_name": run.get("branch_name"),
         "needs_probe": needs_probe,
+        "blocked_by_manual_wal": blocked_by_manual_wal,
+        "manual_required_wal": manual_required_wal,
         "message": message,
         "reconciled": reconciled,
         "pending_wal": pending_wal,

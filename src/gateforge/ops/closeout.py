@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from gateforge.core.fsm import RunStateMachine
 from gateforge.core.redactor import redact_obj
 from gateforge.core.store import ControlPlaneStore, utc_now_iso
 from gateforge.core.wal import ExternalWAL
@@ -17,10 +18,58 @@ class CleanupSafetyError(RuntimeError):
     """Raised when cleanup preconditions are not satisfied (e.g. dirty worktree, protected resource)."""
 
 
+class CloseoutPreconditionError(RuntimeError):
+    """Raised when confirm-done is invoked before required phases, receipts, or WAL reconciliation complete."""
+
+
 @dataclass(frozen=True)
 class CleanupCheckResult:
     safe: bool
     reasons: list[str]
+
+
+def _validate_closeout_preconditions(
+    *,
+    store: ControlPlaneStore,
+    wal: ExternalWAL,
+    run_id: str,
+) -> dict[str, Any]:
+    run = store.get_run(run_id)
+    if run["phase"] != "GATE_DONE":
+        raise CloseoutPreconditionError(
+            f"confirm-done requires phase='GATE_DONE', got phase={run['phase']!r}"
+        )
+    if run["status"] not in {"WAITING_HUMAN", "PENDING_DONE", "READY"}:
+        raise CloseoutPreconditionError(
+            f"confirm-done requires status in WAITING_HUMAN/PENDING_DONE/READY, got {run['status']!r}"
+        )
+    pending_wal = wal.list_pending_reconcile(run_id)
+    if pending_wal:
+        raise CloseoutPreconditionError(
+            f"confirm-done blocked: {len(pending_wal)} pending WAL op(s) require reconciliation"
+        )
+    manual_wal = wal.list_manual_required(run_id)
+    if manual_wal:
+        raise CloseoutPreconditionError(
+            f"confirm-done blocked: {len(manual_wal)} WAL op(s) in MANUAL_REQUIRED state"
+        )
+
+    merge_receipts = store.list_receipts(run_id, "merge_receipt")
+    if not merge_receipts:
+        raise CloseoutPreconditionError("confirm-done requires a recorded merge_receipt")
+
+    phase_results = run.get("phase_results") or {}
+    staging_result = phase_results.get("STAGING_VERIFY")
+    staging_receipts = store.list_receipts(run_id, "staging_verify_receipt")
+    staging_receipt_passed = any(
+        isinstance(r.get("payload"), dict) and r["payload"].get("status") == "PASSED"
+        for r in staging_receipts
+    )
+    if staging_result not in {"PASSED", "NOT_APPLICABLE"} and not staging_receipt_passed:
+        raise CloseoutPreconditionError(
+            "confirm-done requires STAGING_VERIFY to be PASSED or NOT_APPLICABLE (or a PASSED staging_verify_receipt)"
+        )
+    return run
 
 
 def confirm_done(
@@ -30,18 +79,20 @@ def confirm_done(
     run_id: str,
     owner_epoch: int,
     closes_issue: bool,
+    human_confirmed: bool = False,
     github_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     linear_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     github_issue: int | None = None,
     linear_id: str | None = None,
-    human_confirmed: bool = True,
 ) -> dict[str, Any]:
-    """Explicit confirm-done: updates external trackers via separate WAL ops.
+    """Explicit confirm-done: requires explicit human_confirmed=True and complete prerequisite receipts.
 
     Partial deliveries (closes_issue=False) post progress only and never close parent issues.
     """
-    if not human_confirmed:
-        raise PermissionError("confirm-done requires explicit human confirmation")
+    if human_confirmed is not True:
+        raise PermissionError("confirm-done requires explicit human_confirmed=True")
+
+    _validate_closeout_preconditions(store=store, wal=wal, run_id=run_id)
 
     results: dict[str, Any] = {
         "run_id": run_id,
@@ -74,7 +125,7 @@ def confirm_done(
         )
 
     store.add_receipt(run_id, owner_epoch, "confirm_done_receipt", results)
-    store.update_run_cas(
+    RunStateMachine(store).transition(
         run_id,
         owner_epoch,
         phase="CLOSED",

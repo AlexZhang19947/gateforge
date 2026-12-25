@@ -130,12 +130,20 @@ CREATE TABLE IF NOT EXISTS quota_state (
 class ControlPlaneStore:
     """Transactional SQLite store with owner_epoch CAS guards."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            uri = f"file:{self.db_path.resolve()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            return conn
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -147,6 +155,8 @@ class ControlPlaneStore:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            raise PermissionError("ControlPlaneStore is opened in read-only mode")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")

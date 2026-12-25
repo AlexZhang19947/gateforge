@@ -25,6 +25,16 @@ PHASES = (
 )
 
 VALID_PHASES = frozenset(PHASES)
+ALLOWED_PHASE_TRANSITIONS: dict[str, frozenset[str]] = {
+    "SCOUT": frozenset({"SCOUT", "ROUTE_PRE_REVIEW", "IMPLEMENT"}),
+    "ROUTE_PRE_REVIEW": frozenset({"ROUTE_PRE_REVIEW", "IMPLEMENT"}),
+    "IMPLEMENT": frozenset({"IMPLEMENT", "VERIFY"}),
+    "VERIFY": frozenset({"VERIFY", "IMPLEMENT", "MERGE"}),
+    "MERGE": frozenset({"MERGE", "STAGING_VERIFY", "GATE_DONE"}),
+    "STAGING_VERIFY": frozenset({"STAGING_VERIFY", "GATE_DONE", "IMPLEMENT"}),
+    "GATE_DONE": frozenset({"GATE_DONE", "CLOSED"}),
+    "CLOSED": frozenset({"CLOSED"}),
+}
 VALID_STATUSES = frozenset(
     {
         "READY",
@@ -176,6 +186,14 @@ class RunStateMachine:
             raise TransitionError(f"Unknown phase: {phase!r}")
         if status is not None and status not in VALID_STATUSES:
             raise TransitionError(f"Unknown status: {status!r}")
+        if phase is not None:
+            current_phase = str(run["phase"])
+            allowed_targets = ALLOWED_PHASE_TRANSITIONS.get(current_phase, frozenset())
+            if phase not in allowed_targets:
+                raise TransitionError(
+                    f"Illegal phase transition for run {run_id}: {current_phase!r} -> {phase!r} "
+                    f"(allowed: {sorted(allowed_targets)})"
+                )
 
         updates: dict[str, Any] = dict(extra)
         if phase is not None:
@@ -190,18 +208,47 @@ class RunStateMachine:
             **updates,
         )
 
-    def record_pre_handoff_failure(self, run_id: str, expected_epoch: int, reason: str) -> dict[str, Any]:
+    def record_pre_handoff_failure(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        reason: str,
+        *,
+        has_continuing_executor: bool = False,
+        recovery_suggestion: str | None = None,
+        timed_out: bool = False,
+        exit_reason: str | None = None,
+        cleanup_receipt: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         retries = int(run["pre_handoff_retries"]) + 1
-        if retries > self.max_pre_handoff_retries:
+        retries_exceeded = retries > self.max_pre_handoff_retries
+        payload: dict[str, Any] = {
+            "retries": retries,
+            "reason": reason,
+            "has_continuing_executor": bool(has_continuing_executor),
+            "timed_out": bool(timed_out),
+        }
+        if exit_reason is not None:
+            payload["exit_reason"] = exit_reason
+        if cleanup_receipt is not None:
+            payload["cleanup_receipt"] = cleanup_receipt
+
+        if retries_exceeded or not has_continuing_executor:
+            suggestion = recovery_suggestion or (
+                "Inspect worktree changes and failure receipt, then resume in-place or hand off manually."
+            )
+            payload["recovery_suggestion"] = suggestion
+            event_type = "PRE_HANDOFF_RETRY_EXCEEDED" if retries_exceeded else "PRE_HANDOFF_BLOCKED"
             return self.transition(
                 run_id,
                 expected_epoch,
                 phase="IMPLEMENT",
                 status="BLOCKED",
                 pre_handoff_retries=retries,
-                event_type="PRE_HANDOFF_RETRY_EXCEEDED",
-                event_payload={"retries": retries, "reason": reason},
+                active_executor_pid=None,
+                event_type=event_type,
+                event_payload=payload,
             )
         return self.transition(
             run_id,
@@ -210,7 +257,7 @@ class RunStateMachine:
             status="RUNNING",
             pre_handoff_retries=retries,
             event_type="PRE_HANDOFF_RETRY",
-            event_payload={"retries": retries, "reason": reason},
+            event_payload=payload,
         )
 
     def submit_handoff(
@@ -233,6 +280,11 @@ class RunStateMachine:
             new_track = "heavy"
             upgraded = True
 
+        next_status = "WAITING_HUMAN" if hits else "RUNNING"
+        results = dict(run.get("phase_results") or {})
+        if hits:
+            results["HIGH_RISK_GATE"] = "WAITING_HUMAN"
+
         self.store.save_contract(
             run_id,
             expected_epoch,
@@ -245,13 +297,20 @@ class RunStateMachine:
             run_id,
             expected_epoch,
             phase="VERIFY",
-            status="RUNNING",
+            status=next_status,
             track=new_track,
             round=handoff["round"],
             pre_handoff_retries=0,
             active_candidate_id=cid,
+            active_executor_pid=None,
+            phase_results=results,
             event_type="HANDOFF_ACCEPTED",
-            event_payload={"candidate_id": cid, "track_upgraded": upgraded, "high_risk_hits": hits},
+            event_payload={
+                "candidate_id": cid,
+                "track_upgraded": upgraded,
+                "high_risk_hits": hits,
+                "high_risk_gate_required": bool(hits),
+            },
         )
 
     def submit_verdict(self, run_id: str, expected_epoch: int, verdict: dict[str, Any]) -> dict[str, Any]:

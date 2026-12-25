@@ -15,6 +15,9 @@ class EngineInvocationResult:
     actual_model: str | None
     session_id: str | None = None
     usage: dict[str, Any] | None = None
+    timed_out: bool = False
+    exit_reason: str = "completed"
+    cleanup_receipt: dict[str, Any] | None = None
 
 
 class ExecutorAdapter(Protocol):

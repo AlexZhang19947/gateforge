@@ -70,6 +70,9 @@ class OpenCodeCliAdapter:
             actual_model=actual_model,
             session_id=session_id,
             usage=usage,
+            timed_out=raw.timed_out,
+            exit_reason=raw.exit_reason,
+            cleanup_receipt=raw.cleanup_receipt,
         )
 
 

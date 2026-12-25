@@ -190,7 +190,7 @@ class TestOrchestratorE2E(unittest.TestCase):
 
         self.assertEqual(summary["run_id"], "run_e2e_ok")
         self.assertEqual(summary["phase"], "VERIFY")
-        self.assertEqual(summary["status"], "RUNNING")
+        self.assertEqual(summary["status"], "WAITING_HUMAN")
         self.assertEqual(summary["track"], "heavy")
         self.assertTrue(summary["candidate_id"].startswith("cand_"))
         self.assertTrue(summary["model_verified"])
@@ -231,7 +231,7 @@ class TestOrchestratorE2E(unittest.TestCase):
 
         run = store.get_run("run_e2e_ok")
         self.assertEqual(run["phase"], "VERIFY")
-        self.assertEqual(run["status"], "RUNNING")
+        self.assertEqual(run["status"], "WAITING_HUMAN")
         self.assertEqual(run["track"], "heavy")
         self.assertEqual(run["active_candidate_id"], summary["candidate_id"])
 
@@ -262,7 +262,7 @@ class TestOrchestratorE2E(unittest.TestCase):
         )
 
         self.assertEqual(summary["phase"], "IMPLEMENT")
-        self.assertEqual(summary["status"], "RUNNING")
+        self.assertEqual(summary["status"], "BLOCKED")
         self.assertFalse(summary["handoff_accepted"])
         self.assertEqual(summary["pre_handoff_retries"], 1)
         self.assertTrue(summary["model_verified"])
@@ -271,13 +271,13 @@ class TestOrchestratorE2E(unittest.TestCase):
         store = ControlPlaneStore(self.state_root / "state.db")
         run = store.get_run("run_e2e_fail")
         self.assertEqual(run["phase"], "IMPLEMENT")
-        self.assertEqual(run["status"], "RUNNING")
+        self.assertEqual(run["status"], "BLOCKED")
         self.assertEqual(run["pre_handoff_retries"], 1)
         self.assertEqual(run["track"], "fast")
         self.assertIsNone(run["active_candidate_id"])
         self.assertEqual(store.get_contracts("run_e2e_fail", "execution_handoff.v1"), [])
         events = store.list_events("run_e2e_fail")
-        self.assertIn("PRE_HANDOFF_RETRY", [e["event_type"] for e in events])
+        self.assertIn("PRE_HANDOFF_BLOCKED", [e["event_type"] for e in events])
 
         # Main repo still clean despite the isolated worktree commit.
         self.assertEqual(_git(self.repo_path, "status", "--porcelain"), "")

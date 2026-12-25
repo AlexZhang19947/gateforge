@@ -15,6 +15,10 @@ class ApprovalStaleError(RuntimeError):
     """Raised when an approval does not match the current candidate_id or head_sha."""
 
 
+class MergeGateError(RuntimeError):
+    """Raised when in-lock remote state, approval policy, or required CI verification fails."""
+
+
 class DeploymentMismatchError(RuntimeError):
     """Raised when runtime artifact digest or ancestry check fails."""
 
@@ -42,6 +46,52 @@ def assert_approval_matches_candidate(
         )
 
 
+def _is_bot_actor(actor: str, actor_type: str | None = None) -> bool:
+    norm_type = str(actor_type or "").strip().lower()
+    if norm_type == "bot":
+        return True
+    norm_actor = actor.strip().lower()
+    return norm_actor.endswith("[bot]") or norm_actor.endswith("-bot")
+
+
+def _validate_approval_policy(
+    *,
+    profile: dict[str, Any],
+    approval_receipt: dict[str, Any],
+    remote_state: dict[str, Any],
+    is_high_risk: bool,
+) -> None:
+    policy_cfg = profile.get("approval_policy") or {}
+    effective_policy = str(
+        policy_cfg.get("high_risk" if is_high_risk else "default")
+        or policy_cfg.get("default")
+        or "human_peer_review"
+    ).strip().lower()
+
+    approver = str(remote_state.get("approver") or approval_receipt.get("approver") or "").strip()
+    approver_type = remote_state.get("approver_type") or approval_receipt.get("approver_type")
+    if not approver:
+        raise MergeGateError("Missing approver identity in remote state / approval receipt")
+
+    if effective_policy in {"human_peer_review", "mandatory_human"}:
+        if _is_bot_actor(approver, approver_type):
+            raise PolicyGateError(
+                f"APPROVAL_POLICY_VIOLATION: policy={effective_policy!r} requires human approval, got bot {approver!r}"
+            )
+        pr_author = str(remote_state.get("pr_author") or "").strip()
+        if pr_author and pr_author.lower() == approver.lower():
+            raise PolicyGateError(
+                f"APPROVAL_POLICY_VIOLATION: PR author {pr_author!r} cannot self-approve under {effective_policy!r}"
+            )
+
+    allowed_approvers = policy_cfg.get("allowed_approvers")
+    if isinstance(allowed_approvers, list) and allowed_approvers:
+        if approver not in allowed_approvers:
+            raise PolicyGateError(
+                f"APPROVAL_POLICY_VIOLATION: approver {approver!r} is not in allowed_approvers"
+            )
+
+
 def execute_serial_merge(
     *,
     store: ControlPlaneStore,
@@ -60,11 +110,18 @@ def execute_serial_merge(
     head_sha: str,
     approval_receipt: dict[str, Any],
     merge_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    remote_state_fn: Callable[[], dict[str, Any]] | None = None,
+    is_high_risk: bool | None = None,
     human_prod_approved: bool = False,
     human_hotfix_approved: bool = False,
     lock_ttl_seconds: float = 30.0,
 ) -> dict[str, Any]:
-    """Perform branch/production & approval checks outside lock, then acquire short critical-section bundle."""
+    """Perform pre-checks outside lock, then acquire short lock bundle and re-verify live remote truth inside lock."""
+    if remote_state_fn is None:
+        raise MergeGateError(
+            "remote_state_fn is required to re-verify remote head, base, approvals, and required CI inside the merge lock"
+        )
+
     check_branch_and_production_gate(
         profile=profile,
         base_branch=base_branch,
@@ -79,6 +136,11 @@ def execute_serial_merge(
         head_sha=head_sha,
     )
 
+    run = store.get_run(run_id)
+    effective_high_risk = bool(is_high_risk) if is_high_risk is not None else (
+        run.get("track") == "heavy" or (run.get("phase_results") or {}).get("HIGH_RISK_GATE") is not None
+    )
+
     acquired = locks.acquire_merge_bundle(
         repo_id=repo_id,
         domain_ids=domain_ids,
@@ -87,6 +149,50 @@ def execute_serial_merge(
         ttl_seconds=lock_ttl_seconds,
     )
     try:
+        # In-lock re-verification of lock validity, remote head/base, approval policy, and required CI.
+        locks.assert_locks_valid(lock_keys=acquired, run_id=run_id, owner_epoch=owner_epoch)
+        remote = remote_state_fn()
+        if not isinstance(remote, dict):
+            raise MergeGateError("remote_state_fn must return a dict of live remote PR/branch facts")
+
+        remote_head = str(remote.get("head_sha") or "")
+        if remote_head != head_sha:
+            raise ApprovalStaleError(
+                f"In-lock remote head_sha {remote_head!r} != approved head_sha {head_sha!r}"
+            )
+        remote_base = str(remote.get("base_branch") or "")
+        if remote_base != base_branch:
+            raise MergeGateError(
+                f"In-lock remote base_branch {remote_base!r} != expected base_branch {base_branch!r}"
+            )
+
+        check_branch_and_production_gate(
+            profile=profile,
+            base_branch=remote_base,
+            head_branch=head_branch,
+            task_kind=task_kind,
+            human_prod_approved=human_prod_approved,
+            human_hotfix_approved=human_hotfix_approved,
+        )
+        assert_approval_matches_candidate(
+            approval_receipt=approval_receipt,
+            active_candidate_id=active_candidate_id,
+            head_sha=remote_head,
+        )
+        _validate_approval_policy(
+            profile=profile,
+            approval_receipt=approval_receipt,
+            remote_state=remote,
+            is_high_risk=effective_high_risk,
+        )
+        if remote.get("required_ci_passed") is not True:
+            raise MergeGateError(
+                f"In-lock Required CI check not passing (required_ci_passed={remote.get('required_ci_passed')!r})"
+            )
+
+        # Final lock-validity check immediately before external merge dispatch.
+        locks.assert_locks_valid(lock_keys=acquired, run_id=run_id, owner_epoch=owner_epoch)
+
         op = wal.execute_with_wal(
             run_id=run_id,
             owner_epoch=owner_epoch,

@@ -182,11 +182,12 @@ class TestVerifyAndPr(unittest.TestCase):
             profile=self.profile,
             track=track,
         )
-        return fsm.start_run(
+        run = fsm.start_run(
             task_contract=task_contract,
             routing_snapshot=snapshot,
             branch_name=f"gateforge/{run_id}",
         )
+        return fsm.transition(run_id, int(run["owner_epoch"]), phase="IMPLEMENT", status="RUNNING")
 
     def _submit_handoff(
         self,
@@ -301,6 +302,7 @@ class TestVerifyAndPr(unittest.TestCase):
             run_id=run_id,
             state_root=self.state_root,
             repo_path=self.repo,
+            ci_exit_code=0,
             reviewer_adapter_override=reviewer,
         )
 
@@ -323,6 +325,7 @@ class TestVerifyAndPr(unittest.TestCase):
                 run_id=run_id,
                 state_root=self.state_root,
                 repo_path=self.repo,
+                ci_exit_code=0,
                 reviewer_adapter_override=reviewer,
             )
 
@@ -343,6 +346,7 @@ class TestVerifyAndPr(unittest.TestCase):
             run_id=run_id,
             state_root=self.state_root,
             repo_path=self.repo,
+            ci_exit_code=0,
             findings_override=[
                 {
                     "finding_id": "F-1",

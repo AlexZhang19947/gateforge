@@ -35,6 +35,10 @@ class VerifyGitError(RuntimeError):
     """Raised when the control-plane git diff for base..head cannot be computed."""
 
 
+class ReviewerOutputParseError(ValueError):
+    """Raised when independent reviewer output is empty or unparseable (fail-closed)."""
+
+
 def _git_bytes(repo_path: Path, args: list[str]) -> bytes:
     proc = subprocess.run(
         ["git", "-C", str(repo_path), *args],
@@ -99,19 +103,23 @@ def _invoke_reviewer_adapter(
 def _coerce_findings(parsed: Any) -> list[dict[str, Any]] | None:
     if isinstance(parsed, dict):
         findings = parsed.get("findings")
-        if isinstance(findings, list):
-            return [dict(f) for f in findings if isinstance(f, dict)]
+        if isinstance(findings, list) and all(isinstance(f, dict) for f in findings):
+            return [dict(f) for f in findings]
         return None
-    if isinstance(parsed, list):
-        return [dict(f) for f in parsed if isinstance(f, dict)]
+    if isinstance(parsed, list) and all(isinstance(f, dict) for f in parsed):
+        return [dict(f) for f in parsed]
     return None
 
 
 def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
-    """Extract a findings list from pure JSON, fenced JSON, or JSON embedded in prose."""
+    """Extract a findings list from pure JSON, fenced JSON, or JSON embedded in prose.
+
+    Fails closed (raises ReviewerOutputParseError) on blank or unparseable output so
+    a crashed or malformed reviewer can never be mistaken for zero findings.
+    """
     text = (stdout or "").strip()
     if not text:
-        return []
+        raise ReviewerOutputParseError("Reviewer produced empty output; failing closed")
 
     candidates: list[str] = []
     for match in re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE):
@@ -141,7 +149,9 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
             findings = _coerce_findings(parsed)
             if findings is not None:
                 return findings
-    return []
+    raise ReviewerOutputParseError(
+        "Reviewer output could not be parsed as valid findings JSON; failing closed"
+    )
 
 
 def _normalize_finding(raw: dict[str, Any], idx: int) -> dict[str, Any]:
@@ -174,12 +184,16 @@ def run_independent_verify(
     run_id: str,
     state_root: Path,
     repo_path: Path,
-    ci_exit_code: int = 0,
+    ci_exit_code: int | None = None,
     ci_log_text: str = "",
     reviewer_adapter_override: Any = None,
     findings_override: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
+    if ci_exit_code is None or isinstance(ci_exit_code, bool):
+        raise ValueError(
+            "ci_exit_code must be explicitly provided from observed CI execution; optimistic default=0 is forbidden"
+        )
     st_root = Path(state_root)
     repo_root = Path(repo_path)
     store = ControlPlaneStore(st_root / "state.db")

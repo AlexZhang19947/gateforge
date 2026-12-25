@@ -12,6 +12,7 @@ and remote branch cleanup.
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -21,6 +22,7 @@ from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_
 
 WAL_NON_TERMINAL_FOR_RESUME = frozenset({"INTENT_RECORDED", "DISPATCHED", "UNKNOWN", "RECONCILE"})
 WAL_RECONCILE_TERMINALS = frozenset({"CONFIRMED", "FAILED_SAFE", "MANUAL_REQUIRED"})
+WAL_DISPATCH_FORBIDDEN_STATES = frozenset({"DISPATCHED", "UNKNOWN", "RECONCILE", "MANUAL_REQUIRED", "FAILED_SAFE"})
 WAL_ALLOWED_OP_TYPES = frozenset(
     {
         "pr_create",
@@ -35,6 +37,27 @@ WAL_ALLOWED_OP_TYPES = frozenset(
         "remote_branch_cleanup",
     }
 )
+
+
+class WALIdempotencyConflictError(RuntimeError):
+    """Raised when an idempotency_key is reused with a different request fingerprint."""
+
+
+class WALReconcileRequiredError(RuntimeError):
+    """Raised when an external WAL op must be reconciled before any further dispatch."""
+
+
+class WALManualRequiredError(WALReconcileRequiredError):
+    """Raised when a WAL op is in MANUAL_REQUIRED and blocks automatic progression."""
+
+
+class WALStateConflictError(RuntimeError):
+    """Raised when a conditional WAL state transition fails expected_state verification."""
+
+
+def compute_request_fingerprint(*, run_id: str, op_type: str, request_json: str) -> str:
+    payload = f"{run_id}:{op_type}:{request_json}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -67,6 +90,7 @@ class ExternalWAL:
             raise ValueError(f"Unsupported WAL op_type: {op_type!r}")
         now = utc_now_iso()
         req_json = json.dumps(redact_obj(request), sort_keys=True)
+        expected_fp = compute_request_fingerprint(run_id=run_id, op_type=op_type, request_json=req_json)
         with self.store.transaction() as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
@@ -76,6 +100,16 @@ class ExternalWAL:
                 "SELECT * FROM wal_ops WHERE idempotency_key = ?", (idempotency_key,)
             ).fetchone()
             if existing is not None:
+                existing_fp = compute_request_fingerprint(
+                    run_id=str(existing["run_id"]),
+                    op_type=str(existing["op_type"]),
+                    request_json=str(existing["request_json"]),
+                )
+                if existing_fp != expected_fp:
+                    raise WALIdempotencyConflictError(
+                        f"Idempotency key {idempotency_key!r} already bound to a different request "
+                        f"(existing run_id={existing['run_id']!r}, op_type={existing['op_type']!r})"
+                    )
                 return self._row_to_dict(existing)
 
             conn.execute(
@@ -102,7 +136,7 @@ class ExternalWAL:
         request: dict[str, Any],
         dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
-        """Record intent, CAS-verify owner_epoch, dispatch, and record CONFIRMED or UNKNOWN."""
+        """Record intent, enforce strict idempotency & state guards, claim dispatch right, and confirm."""
         op = self.plan_and_record_intent(
             run_id=run_id,
             owner_epoch=owner_epoch,
@@ -110,11 +144,26 @@ class ExternalWAL:
             idempotency_key=idempotency_key,
             request=request,
         )
-        if op["state"] == "CONFIRMED":
+        state = str(op["state"])
+        if state == "CONFIRMED":
             return op
+        if state == "MANUAL_REQUIRED":
+            raise WALManualRequiredError(
+                f"WAL op {idempotency_key!r} is in MANUAL_REQUIRED and blocks automatic progression"
+            )
+        if state in WAL_DISPATCH_FORBIDDEN_STATES:
+            raise WALReconcileRequiredError(
+                f"WAL op {idempotency_key!r} is in state {state!r}; reconcile remote truth before re-dispatching"
+            )
 
-        # Re-verify owner_epoch via SQLite CAS right before external dispatch.
-        self._transition_state(op["op_id"], run_id, owner_epoch, "DISPATCHED")
+        # Atomically claim unique dispatch ownership from INTENT_RECORDED -> DISPATCHED.
+        self._transition_state(
+            op["op_id"],
+            run_id,
+            owner_epoch,
+            "DISPATCHED",
+            expected_state="INTENT_RECORDED",
+        )
         try:
             result = dispatch_fn(request)
         except Exception as exc:
@@ -123,10 +172,18 @@ class ExternalWAL:
                 run_id,
                 owner_epoch,
                 "UNKNOWN",
+                expected_state="DISPATCHED",
                 error_text=redact_text(str(exc)),
             )
             raise
-        return self._transition_state(op["op_id"], run_id, owner_epoch, "CONFIRMED", result=result)
+        return self._transition_state(
+            op["op_id"],
+            run_id,
+            owner_epoch,
+            "CONFIRMED",
+            expected_state="DISPATCHED",
+            result=result,
+        )
 
     def list_pending_reconcile(self, run_id: str) -> list[dict[str, Any]]:
         """Return all non-terminal WAL ops that must be reconciled on resume (including RECONCILE)."""
@@ -135,6 +192,15 @@ class ExternalWAL:
             rows = conn.execute(
                 f"SELECT * FROM wal_ops WHERE run_id = ? AND state IN ({placeholders}) ORDER BY op_id ASC",
                 [run_id, *sorted(WAL_NON_TERMINAL_FOR_RESUME)],
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_manual_required(self, run_id: str) -> list[dict[str, Any]]:
+        """Return all WAL ops in MANUAL_REQUIRED state that continue to block automatic progression."""
+        with closing(self.store._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM wal_ops WHERE run_id = ? AND state = 'MANUAL_REQUIRED' ORDER BY op_id ASC",
+                (run_id,),
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
@@ -153,13 +219,20 @@ class ExternalWAL:
         """Reconcile all non-terminal WAL operations by probing remote truth."""
         reconciled: list[dict[str, Any]] = []
         for op in self.list_pending_reconcile(run_id):
-            self._transition_state(op["op_id"], run_id, owner_epoch, "RECONCILE")
+            self._transition_state(
+                op["op_id"],
+                run_id,
+                owner_epoch,
+                "RECONCILE",
+                expected_state=op["state"],
+            )
             outcome = probe_fn(op)
             updated = self._transition_state(
                 op["op_id"],
                 run_id,
                 owner_epoch,
                 outcome.terminal_state,
+                expected_state="RECONCILE",
                 result=outcome.result,
                 error_text=outcome.error_text,
             )
@@ -173,6 +246,7 @@ class ExternalWAL:
         owner_epoch: int,
         new_state: str,
         *,
+        expected_state: str | set[str] | frozenset[str] | None = None,
         result: dict[str, Any] | None = None,
         error_text: str | None = None,
     ) -> dict[str, Any]:
@@ -183,15 +257,36 @@ class ExternalWAL:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
-            conn.execute(
-                """
+
+            params: list[Any] = [new_state, owner_epoch, res_json, err, now, op_id, run_id]
+            where_sql = "WHERE op_id = ? AND run_id = ?"
+            if expected_state is not None:
+                if isinstance(expected_state, str):
+                    where_sql += " AND state = ?"
+                    params.append(expected_state)
+                else:
+                    allowed_states = sorted(expected_state)
+                    if not allowed_states:
+                        raise ValueError("expected_state collection must not be empty")
+                    placeholders = ",".join("?" for _ in allowed_states)
+                    where_sql += f" AND state IN ({placeholders})"
+                    params.extend(allowed_states)
+
+            cur = conn.execute(
+                f"""
                 UPDATE wal_ops
                 SET state = ?, owner_epoch = ?, result_json = COALESCE(?, result_json),
                     error_text = COALESCE(?, error_text), updated_at = ?
-                WHERE op_id = ? AND run_id = ?
+                {where_sql}
                 """,
-                (new_state, owner_epoch, res_json, err, now, op_id, run_id),
+                params,
             )
+            if cur.rowcount != 1:
+                current = conn.execute("SELECT state FROM wal_ops WHERE op_id = ? AND run_id = ?", (op_id, run_id)).fetchone()
+                actual = current["state"] if current is not None else "<missing>"
+                raise WALStateConflictError(
+                    f"WAL op {op_id} transition to {new_state!r} rejected: expected_state={expected_state!r}, actual={actual!r}"
+                )
             updated = conn.execute("SELECT * FROM wal_ops WHERE op_id = ?", (op_id,)).fetchone()
             return self._row_to_dict(updated)
 

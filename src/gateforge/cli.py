@@ -25,6 +25,7 @@ from gateforge.ops.orchestrator import (
     resume_run_pipeline,
     run_delivery_pipeline,
 )
+from gateforge.ops.reconcile import reconcile_runs_readonly
 from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
 from gateforge.ops.verify_and_pr import open_pr_with_wal, run_independent_verify
 from gateforge.routing.config import (
@@ -316,6 +317,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Show runs in control-plane SQLite store")
     p_status.add_argument("--project", default=None)
+    p_status.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Read-only orphan reconciliation (inspects PIDs, worktrees, and WAL without modifying DB or worktrees)",
+    )
 
     p_abort = sub.add_parser("abort", help="Abort an active run and release locks/claims")
     p_abort.add_argument("run_id")
@@ -345,7 +351,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="Run the independent VERIFY reviewer loop for a run")
     p_verify.add_argument("run_id")
     p_verify.add_argument("--repo", type=Path, default=None, help="Override repository or worktree path")
-    p_verify.add_argument("--ci-exit-code", type=int, default=0, help="CI command exit code for triage")
+    p_verify.add_argument(
+        "--ci-exit-code",
+        type=int,
+        default=None,
+        help="Observed CI command exit code for triage (required for live verify; no optimistic default)",
+    )
     p_verify.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
     p_verify.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_verify.add_argument("--dry-run", action="store_true", help="Preview verification with no model or state side effects")
@@ -482,6 +493,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "status":
+        state_root = args.state_root or default_state_root()
+        if args.reconcile:
+            report = reconcile_runs_readonly(state_root=state_root, project_id=args.project)
+            print(json.dumps(report, indent=2))
+            return 0
         store = _store(args.state_root)
         print(json.dumps({"runs": store.list_runs(project_id=args.project)}, indent=2))
         return 0

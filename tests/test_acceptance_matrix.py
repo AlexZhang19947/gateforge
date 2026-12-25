@@ -105,7 +105,14 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _start_sample_run(self, run_id: str = "run_1", track: str = "standard", task_kind: str = "feature") -> dict:
+    def _start_sample_run(
+        self,
+        run_id: str = "run_1",
+        track: str = "standard",
+        task_kind: str = "feature",
+        *,
+        enter_implement: bool = False,
+    ) -> dict:
         tc = make_task_contract(
             run_id=run_id,
             project_id="demo-app",
@@ -120,7 +127,28 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             expected_paths=["app/service.py"],
         )
         snap = build_frozen_routing_snapshot(models_cfg=self.models_cfg, profile=self.profile, track=track)
-        return self.fsm.start_run(task_contract=tc, routing_snapshot=snap, branch_name=f"gateforge/{run_id}")
+        run = self.fsm.start_run(task_contract=tc, routing_snapshot=snap, branch_name=f"gateforge/{run_id}")
+        if enter_implement:
+            run = self.fsm.transition(run_id, run["owner_epoch"], phase="IMPLEMENT", status="RUNNING")
+        return run
+
+    def _advance_to_gate_done(self, run_id: str) -> dict:
+        run = self._start_sample_run(run_id, enter_implement=True)
+        ep = run["owner_epoch"]
+        h = self._make_handoff(run_id, 1, ep)
+        self.fsm.submit_handoff(run_id, ep, h, high_risk_paths=[])
+        v = build_verdict(
+            verdict_id=f"v_{run_id}",
+            run_id=run_id,
+            round_num=1,
+            bound_candidate_id=h["candidate"]["candidate_id"],
+            ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
+            findings=[],
+            oscillation_detected=False,
+        )
+        self.fsm.submit_verdict(run_id, ep, v)
+        self.store.add_receipt(run_id, ep, "merge_receipt", {"merged": True}, candidate_id=h["candidate"]["candidate_id"])
+        return self.fsm.mark_staging_not_applicable(run_id, ep)
 
     def _make_handoff(self, run_id: str, round_num: int, epoch: int, **kw) -> dict:
         defaults = dict(
@@ -222,7 +250,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             guard.assert_not_legacy_owned(repo_id="github:org/backend", pr_number=108)
 
     def test_A06_base_change_creates_new_candidate_invalidating_old_verdict(self) -> None:
-        run = self._start_sample_run("run_a06")
+        run = self._start_sample_run("run_a06", enter_implement=True)
         h1 = self._make_handoff("run_a06", 1, run["owner_epoch"], base_sha="1" * 40, merge_tree_sha="2" * 40)
         self.fsm.submit_handoff("run_a06", run["owner_epoch"], h1)
         # Rebase onto a new base_sha produces a different candidate_id even with identical diff text.
@@ -360,14 +388,15 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         )
 
     def test_A15_fast_track_hitting_high_risk_path_auto_upgrades_to_heavy(self) -> None:
-        run = self._start_sample_run("run_a15", track="fast")
+        run = self._start_sample_run("run_a15", track="fast", enter_implement=True)
         self.assertEqual(run["track"], "fast")
         h = self._make_handoff("run_a15", 1, run["owner_epoch"], changed_files=["alembic/versions/001.py"])
         updated = self.fsm.submit_handoff("run_a15", run["owner_epoch"], h, high_risk_paths=["alembic/"])
         self.assertEqual(updated["track"], "heavy")
+        self.assertEqual(updated["status"], "WAITING_HUMAN")
 
     def test_A16_partial_delivery_keeps_parent_issue_open(self) -> None:
-        run = self._start_sample_run("run_a16")
+        run = self._advance_to_gate_done("run_a16")
         actions_seen: list[str] = []
         res = confirm_done(
             store=self.store,
@@ -375,6 +404,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             run_id=run["run_id"],
             owner_epoch=run["owner_epoch"],
             closes_issue=False,
+            human_confirmed=True,
             github_issue=55,
             github_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {"ok": True}),
             linear_id="ISS-55",
@@ -384,7 +414,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         self.assertFalse(res["closes_issue"])
 
     def test_A17_github_done_succeeds_linear_fails_reconciles_only_linear(self) -> None:
-        run = self._start_sample_run("run_a17")
+        run = self._advance_to_gate_done("run_a17")
         gh_calls = 0
         def _gh(req):
             nonlocal gh_calls
@@ -397,6 +427,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
                 run_id=run["run_id"],
                 owner_epoch=run["owner_epoch"],
                 closes_issue=True,
+                human_confirmed=True,
                 github_issue=77,
                 github_dispatch_fn=_gh,
                 linear_id="ISS-77",
@@ -485,7 +516,19 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             validate_verification_verdict(bad_verdict)
 
     def test_A23_no_staging_project_marks_phase_not_applicable(self) -> None:
-        run = self._start_sample_run("run_a23")
+        run = self._start_sample_run("run_a23", enter_implement=True)
+        h = self._make_handoff("run_a23", 1, run["owner_epoch"])
+        self.fsm.submit_handoff("run_a23", run["owner_epoch"], h, high_risk_paths=[])
+        v = build_verdict(
+            verdict_id="v_a23",
+            run_id="run_a23",
+            round_num=1,
+            bound_candidate_id=h["candidate"]["candidate_id"],
+            ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
+            findings=[],
+            oscillation_detected=False,
+        )
+        self.fsm.submit_verdict("run_a23", run["owner_epoch"], v)
         updated = self.fsm.mark_staging_not_applicable("run_a23", run["owner_epoch"])
         self.assertEqual(updated["phase"], "GATE_DONE")
         self.assertEqual(updated["phase_results"]["STAGING_VERIFY"], "NOT_APPLICABLE")
@@ -526,7 +569,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         )
 
     def test_A26_takeover_and_handback_preserve_round_and_exclude_human_from_oscillation(self) -> None:
-        run = self._start_sample_run("run_a26")
+        run = self._start_sample_run("run_a26", enter_implement=True)
         h1 = self._make_handoff("run_a26", 1, run["owner_epoch"])
         run = self.fsm.submit_handoff("run_a26", run["owner_epoch"], h1)
         taken = self.fsm.takeover("run_a26", run["owner_epoch"], is_executor_stopped_fn=lambda _: True)
@@ -546,12 +589,18 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         )
 
     def test_A27_pre_handoff_retry_limit_transitions_to_blocked(self) -> None:
-        run = self._start_sample_run("run_a27")
-        r1 = self.fsm.record_pre_handoff_failure("run_a27", run["owner_epoch"], "lint fail 1")
+        run = self._start_sample_run("run_a27", enter_implement=True)
+        r1 = self.fsm.record_pre_handoff_failure(
+            "run_a27", run["owner_epoch"], "lint fail 1", has_continuing_executor=True
+        )
         self.assertEqual(r1["status"], "RUNNING")
-        r2 = self.fsm.record_pre_handoff_failure("run_a27", run["owner_epoch"], "lint fail 2")
+        r2 = self.fsm.record_pre_handoff_failure(
+            "run_a27", run["owner_epoch"], "lint fail 2", has_continuing_executor=True
+        )
         self.assertEqual(r2["status"], "RUNNING")
-        r3 = self.fsm.record_pre_handoff_failure("run_a27", run["owner_epoch"], "lint fail 3")
+        r3 = self.fsm.record_pre_handoff_failure(
+            "run_a27", run["owner_epoch"], "lint fail 3", has_continuing_executor=True
+        )
         self.assertEqual(r3["status"], "BLOCKED")
 
     def test_A28_lock_total_order_and_monotonic_ttl_expiry(self) -> None:

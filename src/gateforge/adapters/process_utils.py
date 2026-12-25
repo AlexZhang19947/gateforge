@@ -18,6 +18,18 @@ class ProcessResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    exit_reason: str = "completed"
+    cleanup_receipt: dict[str, Any] | None = None
+
+
+def _default_exit_reason(exit_code: int, timed_out: bool) -> str:
+    if timed_out:
+        return "timeout"
+    if exit_code == 0:
+        return "completed"
+    if exit_code < 0:
+        return "signal"
+    return "nonzero_exit"
 
 
 def _as_text(value: str | bytes | None) -> str:
@@ -28,33 +40,57 @@ def _as_text(value: str | bytes | None) -> str:
     return value
 
 
-def _signal_process_group(pid: int, sig: int) -> None:
+def _signal_process_group(pid: int, sig: int) -> bool:
     if not hasattr(os, "killpg"):
-        return
+        return False
     try:
         os.killpg(pid, sig)
+        return True
     except (ProcessLookupError, PermissionError, OSError):
-        return
+        return False
 
 
-def _terminate_process_group(proc: subprocess.Popen[str], exc: subprocess.TimeoutExpired) -> tuple[str, str]:
+def _is_process_group_alive(pid: int) -> bool:
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[str],
+    exc: subprocess.TimeoutExpired,
+) -> tuple[str, str, dict[str, Any]]:
     """Terminate the whole process group on POSIX, or the child process on Windows, and reap."""
+    signals_sent: list[str] = []
     if hasattr(os, "killpg"):
-        _signal_process_group(proc.pid, signal.SIGTERM)
+        if _signal_process_group(proc.pid, signal.SIGTERM):
+            signals_sent.append("SIGTERM")
     else:
         try:
             proc.terminate()
+            signals_sent.append("SIGTERM")
         except OSError:
             pass
     try:
         out, err = proc.communicate(timeout=1.0)
-        return _as_text(out), _as_text(err)
+        out_text = _as_text(out) or _as_text(exc.stdout)
+        err_text = _as_text(err) or _as_text(exc.stderr)
     except subprocess.TimeoutExpired:
         if hasattr(os, "killpg"):
-            _signal_process_group(proc.pid, signal.SIGKILL)
+            if _signal_process_group(proc.pid, signal.SIGKILL):
+                signals_sent.append("SIGKILL")
         else:
             try:
                 proc.kill()
+                signals_sent.append("SIGKILL")
             except OSError:
                 pass
         try:
@@ -65,7 +101,23 @@ def _terminate_process_group(proc: subprocess.Popen[str], exc: subprocess.Timeou
             except (ProcessLookupError, OSError):
                 pass
             out, err = proc.communicate()
-        return _as_text(out) or _as_text(exc.stdout), _as_text(err) or _as_text(exc.stderr)
+        out_text = _as_text(out) or _as_text(exc.stdout)
+        err_text = _as_text(err) or _as_text(exc.stderr)
+
+    # Ensure no lingering process group member survives after reap.
+    if hasattr(os, "killpg") and _is_process_group_alive(proc.pid):
+        if _signal_process_group(proc.pid, signal.SIGKILL):
+            signals_sent.append("SIGKILL_SWEEP")
+
+    pg_terminated = (not _is_process_group_alive(proc.pid)) if hasattr(os, "killpg") else (proc.poll() is not None)
+    receipt = {
+        "pgid": proc.pid,
+        "signals_sent": signals_sent,
+        "reaped": proc.returncode is not None,
+        "final_returncode": proc.returncode,
+        "process_group_terminated": bool(pg_terminated),
+    }
+    return out_text, err_text, receipt
 
 
 def run_in_process_group(
@@ -75,9 +127,15 @@ def run_in_process_group(
     timeout_seconds: float = 600.0,
     env: dict[str, str] | None = None,
 ) -> ProcessResult:
-    """Run a command in its own process group (POSIX) or subprocess (Windows) and reap on timeout."""
+    """Run a command in its own process group (POSIX) or subprocess (Windows) and reap on wall-clock timeout.
+
+    Wall-clock timeout enforces a hard total ceiling: normal silent execution is allowed until
+    timeout_seconds expires, and noisy stdout/stderr cannot extend the deadline.
+    """
     if not cmd:
         raise ValueError("cmd must not be empty")
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
     popen_kwargs: dict[str, Any] = {
         "cwd": cwd,
         "env": env,
@@ -90,38 +148,87 @@ def run_in_process_group(
     proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         out, err = proc.communicate(timeout=timeout_seconds)
-        exit_code = proc.returncode if proc.returncode is not None else -1
-        return ProcessResult(int(exit_code), _as_text(out), _as_text(err), False)
+        exit_code = int(proc.returncode if proc.returncode is not None else -1)
+        pg_terminated = (not _is_process_group_alive(proc.pid)) if hasattr(os, "killpg") else (proc.poll() is not None)
+        receipt = {
+            "pgid": proc.pid,
+            "signals_sent": [],
+            "reaped": proc.returncode is not None,
+            "final_returncode": exit_code,
+            "process_group_terminated": bool(pg_terminated),
+        }
+        return ProcessResult(
+            exit_code=exit_code,
+            stdout=_as_text(out),
+            stderr=_as_text(err),
+            timed_out=False,
+            exit_reason=_default_exit_reason(exit_code, False),
+            cleanup_receipt=receipt,
+        )
     except subprocess.TimeoutExpired as exc:
-        out_text, err_text = _terminate_process_group(proc, exc)
-        exit_code = proc.returncode if proc.returncode is not None else -1
-        return ProcessResult(int(exit_code), out_text, err_text, True)
+        out_text, err_text, receipt = _terminate_process_group(proc, exc)
+        exit_code = int(proc.returncode if proc.returncode is not None else -1)
+        return ProcessResult(
+            exit_code=exit_code,
+            stdout=out_text,
+            stderr=err_text,
+            timed_out=True,
+            exit_reason="timeout",
+            cleanup_receipt=receipt,
+        )
 
 
 def _coerce_process_result(raw: Any) -> ProcessResult:
     if isinstance(raw, ProcessResult):
         return raw
     if isinstance(raw, Mapping):
+        code = int(raw.get("exit_code", raw.get("returncode", 0)))
+        timed_out = bool(raw.get("timed_out", False))
+        exit_reason = str(raw.get("exit_reason") or _default_exit_reason(code, timed_out))
+        cleanup_receipt = raw.get("cleanup_receipt")
         return ProcessResult(
-            int(raw.get("exit_code", raw.get("returncode", 0))),
+            code,
             _as_text(raw.get("stdout")),
             _as_text(raw.get("stderr")),
-            bool(raw.get("timed_out", False)),
+            timed_out,
+            exit_reason,
+            dict(cleanup_receipt) if isinstance(cleanup_receipt, Mapping) else None,
         )
     if isinstance(raw, tuple):
         if len(raw) >= 4:
-            return ProcessResult(int(raw[0]), _as_text(raw[1]), _as_text(raw[2]), bool(raw[3]))
+            code = int(raw[0])
+            timed_out = bool(raw[3])
+            return ProcessResult(
+                code,
+                _as_text(raw[1]),
+                _as_text(raw[2]),
+                timed_out,
+                _default_exit_reason(code, timed_out),
+            )
         if len(raw) == 3:
-            return ProcessResult(int(raw[0]), _as_text(raw[1]), _as_text(raw[2]), False)
+            code = int(raw[0])
+            return ProcessResult(
+                code,
+                _as_text(raw[1]),
+                _as_text(raw[2]),
+                False,
+                _default_exit_reason(code, False),
+            )
         raise TypeError(f"Unsupported runner tuple result of length {len(raw)}")
     exit_code = getattr(raw, "exit_code", getattr(raw, "returncode", None))
     if exit_code is None:
         raise TypeError(f"Runner returned unsupported result object: {type(raw).__name__}")
+    code = int(exit_code)
+    timed_out = bool(getattr(raw, "timed_out", False))
+    exit_reason = str(getattr(raw, "exit_reason", None) or _default_exit_reason(code, timed_out))
+    cleanup_receipt = getattr(raw, "cleanup_receipt", None)
     return ProcessResult(
-        int(exit_code),
+        code,
         _as_text(getattr(raw, "stdout", "")),
         _as_text(getattr(raw, "stderr", "")),
-        bool(getattr(raw, "timed_out", False)),
+        timed_out,
+        exit_reason,
+        dict(cleanup_receipt) if isinstance(cleanup_receipt, Mapping) else None,
     )
 
 
