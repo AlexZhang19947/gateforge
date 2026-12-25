@@ -29,8 +29,10 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
   `gateforge abort <run_id> --reason "<reason>"`
   `gateforge supersede <run_id> --by <new_run_id>`
 - **Stage 0 blind RFC discussion & contract promotion**:
-  `gateforge discuss --topic "<topic>" [--write-rfc] [--verifier none|auto|crossproof] [--must ...] [--forbid ...] [--anchor ...]`
+  `gateforge discuss --topic "<topic>" [--project <project>] [--tier S|M|L] [--risk normal|high] [--write-rfc] [--verifier none|auto|crossproof] [--must ...] [--forbid ...] [--anchor ...]`
   `gateforge promote <rfc_id> --project <project> --repo <repo>`
+- **Layered Crossproof policy (external profile)**:
+  Optional `crossproof` block in `~/.config/gateforge/profiles/<project>.json` (`enabled_tiers: ["M", "L"]`, `enabled_risks: ["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir: true`) auto-enables Crossproof on M/L or `high`-risk tasks while keeping S-tier normal tasks lightweight (`none`). Explicit CLI `--verifier` always overrides profile defaults.
 - **Quota calibration**:
   `gateforge quota reset <pool>`
   `gateforge quota hint <pool>=<pct>`

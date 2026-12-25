@@ -2,6 +2,21 @@
 
 All notable changes to GateForge are documented in this file.
 
+## [2.0.0] - 2026-12-25
+- **Hardened Safety Foundation (Batch 1–2)**:
+  - Atomic single-transaction verdict/lease commits, `owner_epoch + expected_phase` CAS fencing, and strict External WAL idempotency (`DISPATCHED`/`UNKNOWN`/`MANUAL_REQUIRED` never blind-redispatch).
+  - Track-level executor timeouts, credential-stripped local checks, fail-closed `verify_actual_model`, and read-only orphan reconciliation (`gateforge status --reconcile`).
+- **Continuous Delivery Drive (`gateforge drive`, Batch 3–4)**:
+  - Added continuous multi-phase driver (`gateforge drive <run_id> --until scout|route_pre_review|implement|verify|pr|merge|staging|done`) backed by an exclusive SQLite driver lease (`drive:<run_id>`).
+  - Lock-free CI/approval waiting, in-lock live remote `head_sha`/`base_branch`/approver/Required CI/TTL re-verification before serial merge, and mandatory human halt at `GATE_DONE` (`WAITING_HUMAN` / `PENDING_DONE`; never auto-confirms `CLOSED`).
+- **Optional Zero-Awareness Crossproof Dual-Stage Adapter**:
+  - Added optional Crossproof pre-check (`crossproof decide --json`) on `gateforge discuss` and post-verification (`crossproof verify --offline --json` / `crossproof xray --json`) on `gateforge verify` and `gateforge drive` (`--verifier none|auto|crossproof`, fail-closed on contract/parse/infra errors).
+- **External Profile Layered Default Crossproof Policy**:
+  - Added optional backward-compatible `crossproof` block in `profile.v1` (`enabled_tiers` default `["M", "L"]`, `enabled_risks` default `["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir` default `true`).
+  - Added `--project` and `--risk` to `gateforge discuss`; `discuss`, `verify`, and `drive` auto-apply the profile policy when `--verifier` is omitted while explicit CLI `--verifier` always overrides.
+  - Added `auto_trace_dir` binding for run-specific `.trace/<run_id>/` directories and `gateforge doctor` validation for configured Crossproof binaries.
+- **Test Coverage**: 144 offline tests passing across `pytest` and `unittest` (0 skipped, 0 failed).
+
 ## [1.9.0] - 2026-12-22
 - Added independent `VERIFY` reviewer loop (`gateforge.ops.verify_and_pr.run_independent_verify`): strict read-only auditor isolation (diff + acceptance criteria only), fail-closed `verify_actual_model`, `HEAD` grounding escalation, oscillation detection, and FSM verdict submission.
 - Added WAL-protected idempotent PR creation (`open_pr_with_wal`) with `LegacyOwnershipGuard` and branch/production gate enforcement.

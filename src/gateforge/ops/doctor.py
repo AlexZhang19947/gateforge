@@ -23,7 +23,7 @@ def run_doctor(
     checks.append({"name": "python_version", "ok": py_ok, "detail": sys.version.split()[0]})
     ok = ok and py_ok
 
-    for tool in ("git", "gh", "codex", "opencode", "orca", "dsh", "pi", "claude"):
+    for tool in ("git", "gh", "codex", "opencode", "orca", "dsh", "pi", "claude", "crossproof"):
         found = shutil.which(tool)
         required = tool == "git"
         tool_ok = (found is not None) if required else True
@@ -53,6 +53,27 @@ def run_doctor(
                     "detail": f"mode={prof.get('release_topology', {}).get('mode')}, repos={list(prof.get('repos', {}).keys())}",
                 }
             )
+            cp_cfg = prof.get("crossproof")
+            if isinstance(cp_cfg, dict) and cp_cfg:
+                cp_bin = str(cp_cfg.get("bin") or "crossproof")
+                cp_found = shutil.which(cp_bin) or (cp_bin if Path(cp_bin).is_file() else None)
+                requires_cp = (
+                    cp_cfg.get("discuss_verifier") == "crossproof"
+                    or cp_cfg.get("verify_verifier") == "crossproof"
+                )
+                cp_ok = (cp_found is not None) if requires_cp else True
+                checks.append(
+                    {
+                        "name": f"crossproof:{project_id}",
+                        "ok": cp_ok,
+                        "detail": (
+                            f"tiers={cp_cfg.get('enabled_tiers')}, risks={cp_cfg.get('enabled_risks')}, "
+                            f"discuss={cp_cfg.get('discuss_verifier')}, verify={cp_cfg.get('verify_verifier')}, "
+                            f"bin={cp_found or 'not_in_path'}, auto_trace_dir={cp_cfg.get('auto_trace_dir')}"
+                        ),
+                    }
+                )
+                ok = ok and cp_ok
         except ConfigError as exc:
             checks.append({"name": f"profile:{project_id}", "ok": False, "detail": str(exc)})
             ok = False

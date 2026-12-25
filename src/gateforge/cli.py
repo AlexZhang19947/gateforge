@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from gateforge import __version__
-from gateforge.adapters.crossproof import CrossproofAdapterError
+from gateforge.adapters.crossproof import CrossproofAdapterError, resolve_latest_trace_dir
 from gateforge.adapters.integrations.github import GitHubClient, resolve_github_token
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.redactor import redact_obj, redact_text
@@ -41,6 +41,7 @@ from gateforge.routing.config import (
     init_project_files,
     load_models_config,
     load_project_profile,
+    resolve_crossproof_policy,
 )
 from gateforge.routing.policy import build_frozen_routing_snapshot
 from gateforge.routing.quota import QuotaManager
@@ -345,19 +346,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_discuss = sub.add_parser("discuss", help="Stage 0 blind multi-family RFC discussion")
     p_discuss.add_argument("--topic", required=True)
+    p_discuss.add_argument("--project", default=None, help="Optional project profile ID for layered default Crossproof policy")
     p_discuss.add_argument("--write-rfc", action="store_true", help="Persist RFC artifact under <state_root>/rfcs")
     p_discuss.add_argument(
         "--verifier",
-        default="none",
+        default=None,
         choices=["none", "auto", "crossproof"],
-        help="Optional pre-implementation decision verifier (default: none; crossproof fails closed if unavailable)",
+        help="Optional pre-implementation decision verifier (overrides profile crossproof policy; default: none)",
     )
     p_discuss.add_argument("--tier", default="M", choices=["S", "M", "L"])
+    p_discuss.add_argument("--risk", default="normal", choices=["normal", "high"])
     p_discuss.add_argument("--must", action="append", default=[], help="Hard MUST requirement for verifier (repeatable)")
     p_discuss.add_argument("--forbid", action="append", default=[], help="Hard FORBID boundary for verifier (repeatable)")
     p_discuss.add_argument("--anchor", action="append", default=[], help="Workspace path anchor for verifier (repeatable)")
     p_discuss.add_argument("--repo-path", type=Path, default=None, help="Optional read-only repository path for verifier")
-    p_discuss.add_argument("--crossproof-bin", default="crossproof", help="Path or name of crossproof executable")
+    p_discuss.add_argument("--crossproof-bin", default=None, help="Path or name of crossproof executable (default: profile or 'crossproof')")
     p_discuss.add_argument("--crossproof-timeout", type=float, default=300.0, help="Crossproof decide timeout in seconds")
 
     p_drive = sub.add_parser(
@@ -384,14 +387,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_drive.add_argument("--timeout", type=float, default=None, help="Override executor timeout in seconds")
     p_drive.add_argument(
         "--verifier",
-        default="none",
+        default=None,
         choices=["none", "auto", "crossproof"],
-        help="Optional post-verification Crossproof verifier for VERIFY phase (default: none)",
+        help="Optional post-verification Crossproof verifier for VERIFY phase (overrides profile policy; default: none)",
     )
     p_drive.add_argument("--crossproof-trace-dir", type=Path, default=None, help="Explicit .trace/<run_id> directory for Crossproof verify --offline")
     p_drive.add_argument("--crossproof-xray-target", action="append", default=[], help="Table path/glob for Crossproof xray (repeatable)")
     p_drive.add_argument("--crossproof-xray-invariant", action="append", default=[], help="Invariant expression for Crossproof xray (repeatable)")
-    p_drive.add_argument("--crossproof-bin", default="crossproof", help="Path or name of crossproof executable")
+    p_drive.add_argument("--crossproof-bin", default=None, help="Path or name of crossproof executable (default: profile or 'crossproof')")
     p_drive.add_argument("--crossproof-timeout", type=float, default=120.0, help="Crossproof verify/xray timeout in seconds")
     p_drive.add_argument("--base-branch", default=None, help="Override target base branch for PR/merge stages")
     p_drive.add_argument("--human-prod-approved", action="store_true")
@@ -416,14 +419,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_verify.add_argument(
         "--verifier",
-        default="none",
+        default=None,
         choices=["none", "auto", "crossproof"],
-        help="Optional post-verification Crossproof verifier (default: none; crossproof fails closed)",
+        help="Optional post-verification Crossproof verifier (overrides profile policy; default: none; crossproof fails closed)",
     )
     p_verify.add_argument("--crossproof-trace-dir", type=Path, default=None, help="Explicit .trace/<run_id> directory for Crossproof verify --offline")
     p_verify.add_argument("--crossproof-xray-target", action="append", default=[], help="Table path/glob for Crossproof xray (repeatable)")
     p_verify.add_argument("--crossproof-xray-invariant", action="append", default=[], help="Invariant expression for Crossproof xray (repeatable)")
-    p_verify.add_argument("--crossproof-bin", default="crossproof", help="Path or name of crossproof executable")
+    p_verify.add_argument("--crossproof-bin", default=None, help="Path or name of crossproof executable (default: profile or 'crossproof')")
     p_verify.add_argument("--crossproof-timeout", type=float, default=120.0, help="Crossproof verify/xray timeout in seconds")
     p_verify.add_argument("--dry-run", action="store_true", help="Preview verification with no model or state side effects")
 
@@ -617,16 +620,31 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "discuss":
         state_root = args.state_root or default_state_root()
+        profile: dict[str, Any] | None = None
+        if args.project:
+            try:
+                profile = load_project_profile(args.project, config_root=config_root)
+            except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+                print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
+                return 2
         try:
+            cp_policy = resolve_crossproof_policy(
+                profile=profile,
+                stage="discuss",
+                tier=args.tier,
+                risk=args.risk,
+                cli_verifier=args.verifier,
+                cli_bin=args.crossproof_bin,
+            )
             artifact = build_rfc_with_verifier(
                 topic=args.topic,
-                verifier=args.verifier,
+                verifier=cp_policy["verifier"],
                 tier=args.tier,
                 repo_path=args.repo_path,
                 must=tuple(args.must or ()),
                 forbid=tuple(args.forbid or ()),
                 anchors=tuple(args.anchor or ()),
-                crossproof_bin=args.crossproof_bin,
+                crossproof_bin=cp_policy["bin"],
                 crossproof_timeout=args.crossproof_timeout,
             )
         except (ValueError, CrossproofAdapterError) as exc:
@@ -711,11 +729,12 @@ def main(argv: list[str] | None = None) -> int:
             profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
             repo_path = _resolve_repo_path(run=run, profile=profile, override=args.repo)
             handoff_info: dict[str, Any] = {}
+            run_tier: str | None = None
+            run_risk: str | None = None
             if run is not None and (state_root / "state.db").exists():
                 try:
-                    handoffs = ControlPlaneStore(state_root / "state.db").get_contracts(
-                        args.run_id, "execution_handoff.v1"
-                    )
+                    ro_store = ControlPlaneStore(state_root / "state.db", read_only=True)
+                    handoffs = ro_store.get_contracts(args.run_id, "execution_handoff.v1")
                     if handoffs:
                         candidate = handoffs[-1].get("candidate") or {}
                         handoff_info = {
@@ -724,8 +743,36 @@ def main(argv: list[str] | None = None) -> int:
                             "head_sha": candidate.get("head_sha"),
                             "candidate_id": candidate.get("candidate_id"),
                         }
+                    task_contracts = ro_store.get_contracts(args.run_id, "task_contract.v1")
+                    if task_contracts:
+                        run_tier = str(task_contracts[-1].get("tier") or "")
+                        run_risk = str(task_contracts[-1].get("risk") or "")
                 except Exception:
                     handoff_info = {}
+            if not run_tier and run is not None:
+                track = str(run.get("track") or "standard").strip().lower()
+                run_tier = "S" if track == "fast" else ("L" if track == "heavy" else "M")
+                run_risk = "high" if track == "heavy" else "normal"
+            cp_policy = resolve_crossproof_policy(
+                profile=profile,
+                stage="verify",
+                tier=run_tier,
+                risk=run_risk,
+                cli_verifier=args.verifier,
+                cli_bin=args.crossproof_bin,
+            )
+            preview_trace: Path | None = args.crossproof_trace_dir
+            if (
+                preview_trace is None
+                and cp_policy["verifier"] != "none"
+                and cp_policy["auto_trace_dir"]
+                and repo_path is not None
+            ):
+                run_trace_cand = repo_path / ".trace" / args.run_id
+                if run_trace_cand.is_dir():
+                    preview_trace = run_trace_cand.resolve()
+                else:
+                    preview_trace = resolve_latest_trace_dir(repo_path)
             print(
                 json.dumps(
                     {
@@ -738,8 +785,11 @@ def main(argv: list[str] | None = None) -> int:
                         "repo_path": str(repo_path) if repo_path is not None else None,
                         "ci_exit_code": args.ci_exit_code,
                         "ci_log_chars": len(ci_log_text),
-                        "verifier": args.verifier,
-                        "crossproof_trace_dir": str(args.crossproof_trace_dir) if args.crossproof_trace_dir is not None else None,
+                        "verifier": cp_policy["verifier"],
+                        "verifier_source": cp_policy["source"],
+                        "crossproof_bin": cp_policy["bin"],
+                        "auto_trace_dir": cp_policy["auto_trace_dir"],
+                        "crossproof_trace_dir": str(preview_trace) if preview_trace is not None else None,
                         "crossproof_xray_targets": list(args.crossproof_xray_target or ()),
                         "handoff": handoff_info,
                         "would_call": "run_independent_verify",
@@ -771,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
                 crossproof_xray_invariants=tuple(args.crossproof_xray_invariant or ()),
                 crossproof_bin=args.crossproof_bin,
                 crossproof_timeout=args.crossproof_timeout,
+                profile=profile,
             )
         except Exception as exc:
             print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)

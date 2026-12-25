@@ -10,7 +10,7 @@
 
 ```text
 请帮我安装并配置 GateForge，不要往我的业务仓库里添加任何个人配置文件：
-1. 从 `main` 安装 GateForge（`pip install git+https://github.com/AlexZhang19947/gateforge.git@main`；Python >= 3.10，零第三方运行时依赖，包含 v1.9.0 之后新增的 `drive`、`status --reconcile` 与 `--verifier crossproof`）。
+1. 安装 GateForge v2.0.0（`pip install git+https://github.com/AlexZhang19947/gateforge.git@v2.0.0`；Python >= 3.10，零第三方运行时依赖，包含 `drive`、`status --reconcile`、`--verifier crossproof` 与外置 Profile 分层策略）。
 2. 运行 `gateforge init --project <你的项目名>` 自动探测我本机已安装的智能体与 CLI。
 3. 按我的实际订阅更新 `~/.config/gateforge/models.json`：
    - 我拥有的订阅/智能体：<例如：Codex + OpenCode / 仅 Claude Code / Orca + Antigravity + Codex>

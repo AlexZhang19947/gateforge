@@ -10,7 +10,7 @@ Replace the 3 `<placeholders>` below and send this prompt to **Antigravity, Orca
 
 ```text
 Please install and configure GateForge for my project without adding any personal files to my repository:
-1. Install GateForge from `main` (`pip install git+https://github.com/AlexZhang19947/gateforge.git@main`; Python >= 3.10, zero runtime deps, includes post-v1.9.0 `drive`, `status --reconcile`, and `--verifier crossproof`).
+1. Install GateForge v2.0.0 (`pip install git+https://github.com/AlexZhang19947/gateforge.git@v2.0.0`; Python >= 3.10, zero runtime deps, includes `drive`, `status --reconcile`, `--verifier crossproof`, and layered profile Crossproof policy).
 2. Run `gateforge init --project <my-project>` to auto-detect my installed CLIs/hosts.
 3. Update `~/.config/gateforge/models.json` to match my subscriptions:
    - My subscriptions / agents: <e.g., Codex + OpenCode / Claude Code only / Orca + Antigravity>

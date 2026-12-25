@@ -13,6 +13,157 @@ class ConfigError(ValueError):
     """Raised when configuration files are invalid or missing required fields."""
 
 
+VALID_CROSSPROOF_VERIFIERS = frozenset({"none", "auto", "crossproof"})
+VALID_CROSSPROOF_TIERS = frozenset({"S", "M", "L"})
+VALID_CROSSPROOF_RISKS = frozenset({"normal", "high"})
+DEFAULT_CROSSPROOF_TIERS: tuple[str, ...] = ("M", "L")
+DEFAULT_CROSSPROOF_RISKS: tuple[str, ...] = ("high",)
+DEFAULT_CROSSPROOF_BIN = "crossproof"
+
+
+def validate_crossproof_policy(raw: Any) -> dict[str, Any]:
+    """Validate and normalize an optional profile `crossproof` configuration block."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("profile.crossproof must be an object when present")
+
+    raw_tiers = raw.get("enabled_tiers", list(DEFAULT_CROSSPROOF_TIERS))
+    if not isinstance(raw_tiers, list) or not all(isinstance(t, str) for t in raw_tiers):
+        raise ConfigError("profile.crossproof.enabled_tiers must be a list of strings (S, M, L)")
+    enabled_tiers: list[str] = []
+    for item in raw_tiers:
+        norm = item.strip().upper()
+        if norm not in VALID_CROSSPROOF_TIERS:
+            raise ConfigError(
+                f"Invalid tier {item!r} in profile.crossproof.enabled_tiers; allowed: {sorted(VALID_CROSSPROOF_TIERS)}"
+            )
+        if norm not in enabled_tiers:
+            enabled_tiers.append(norm)
+
+    raw_risks = raw.get("enabled_risks", list(DEFAULT_CROSSPROOF_RISKS))
+    if not isinstance(raw_risks, list) or not all(isinstance(r, str) for r in raw_risks):
+        raise ConfigError("profile.crossproof.enabled_risks must be a list of strings (normal, high)")
+    enabled_risks: list[str] = []
+    for item in raw_risks:
+        norm = item.strip().lower()
+        if norm not in VALID_CROSSPROOF_RISKS:
+            raise ConfigError(
+                f"Invalid risk {item!r} in profile.crossproof.enabled_risks; allowed: {sorted(VALID_CROSSPROOF_RISKS)}"
+            )
+        if norm not in enabled_risks:
+            enabled_risks.append(norm)
+
+    discuss_verifier = str(raw.get("discuss_verifier", "none")).strip().lower()
+    if discuss_verifier not in VALID_CROSSPROOF_VERIFIERS:
+        raise ConfigError(
+            f"Invalid profile.crossproof.discuss_verifier {discuss_verifier!r}; allowed: {sorted(VALID_CROSSPROOF_VERIFIERS)}"
+        )
+
+    verify_verifier = str(raw.get("verify_verifier", "none")).strip().lower()
+    if verify_verifier not in VALID_CROSSPROOF_VERIFIERS:
+        raise ConfigError(
+            f"Invalid profile.crossproof.verify_verifier {verify_verifier!r}; allowed: {sorted(VALID_CROSSPROOF_VERIFIERS)}"
+        )
+
+    raw_bin = raw.get("bin", DEFAULT_CROSSPROOF_BIN)
+    if not isinstance(raw_bin, str) or not raw_bin.strip():
+        raise ConfigError("profile.crossproof.bin must be a non-empty string")
+    cp_bin = raw_bin.strip()
+
+    raw_auto_trace = raw.get("auto_trace_dir", True)
+    if not isinstance(raw_auto_trace, bool):
+        raise ConfigError("profile.crossproof.auto_trace_dir must be a boolean")
+
+    return {
+        "enabled_tiers": enabled_tiers,
+        "enabled_risks": enabled_risks,
+        "discuss_verifier": discuss_verifier,
+        "verify_verifier": verify_verifier,
+        "bin": cp_bin,
+        "auto_trace_dir": raw_auto_trace,
+    }
+
+
+def resolve_crossproof_policy(
+    *,
+    profile: dict[str, Any] | None,
+    stage: str,
+    tier: str | None = None,
+    risk: str | None = None,
+    cli_verifier: str | None = None,
+    cli_bin: str | None = None,
+) -> dict[str, Any]:
+    """Resolve effective Crossproof verifier mode, executable, and auto_trace_dir.
+
+    Precedence:
+      1. Explicit CLI `--verifier` always overrides profile defaults.
+      2. When CLI `--verifier` is omitted (`None`), if the profile defines a `crossproof` block
+         and either `tier` matches `enabled_tiers` or `risk` matches `enabled_risks`, use
+         `discuss_verifier` (for `stage="discuss"`) or `verify_verifier` (for `stage="verify"`).
+      3. Otherwise default to `"none"` (100% backward-compatible with profiles lacking `crossproof`).
+    """
+    norm_stage = str(stage or "").strip().lower()
+    if norm_stage not in {"discuss", "verify"}:
+        raise ValueError(f"Unsupported crossproof policy stage {stage!r}; expected 'discuss' or 'verify'")
+
+    raw_cp = (profile or {}).get("crossproof") if isinstance(profile, dict) else None
+    cp_cfg = validate_crossproof_policy(raw_cp) if isinstance(raw_cp, dict) and raw_cp else None
+
+    if cli_bin is not None and str(cli_bin).strip():
+        resolved_bin = str(cli_bin).strip()
+    elif cp_cfg is not None:
+        resolved_bin = str(cp_cfg["bin"])
+    else:
+        resolved_bin = DEFAULT_CROSSPROOF_BIN
+
+    auto_trace_dir = bool(cp_cfg["auto_trace_dir"]) if cp_cfg is not None else True
+
+    if cli_verifier is not None:
+        norm_cli = str(cli_verifier).strip().lower()
+        if norm_cli not in VALID_CROSSPROOF_VERIFIERS:
+            raise ValueError(
+                f"Unsupported verifier mode {cli_verifier!r}; allowed: {sorted(VALID_CROSSPROOF_VERIFIERS)}"
+            )
+        return {
+            "verifier": norm_cli,
+            "source": "cli",
+            "bin": resolved_bin,
+            "auto_trace_dir": auto_trace_dir,
+            "matched": None,
+        }
+
+    if cp_cfg is None:
+        return {
+            "verifier": "none",
+            "source": "default",
+            "bin": resolved_bin,
+            "auto_trace_dir": auto_trace_dir,
+            "matched": False,
+        }
+
+    norm_tier = str(tier or "").strip().upper()
+    norm_risk = str(risk or "").strip().lower()
+    matched = (norm_tier in set(cp_cfg["enabled_tiers"])) or (norm_risk in set(cp_cfg["enabled_risks"]))
+    if matched:
+        stage_verifier = cp_cfg["discuss_verifier"] if norm_stage == "discuss" else cp_cfg["verify_verifier"]
+        return {
+            "verifier": stage_verifier,
+            "source": "profile",
+            "bin": resolved_bin,
+            "auto_trace_dir": auto_trace_dir,
+            "matched": True,
+        }
+
+    return {
+        "verifier": "none",
+        "source": "profile_unmatched",
+        "bin": resolved_bin,
+        "auto_trace_dir": auto_trace_dir,
+        "matched": False,
+    }
+
+
 def default_config_root() -> Path:
     return Path.home() / ".config" / "gateforge"
 
@@ -76,6 +227,8 @@ def load_project_profile(
     if topo.get("production_gate", "mandatory_human") != "mandatory_human":
         raise ConfigError("release_topology.production_gate must remain 'mandatory_human'")
     topo["production_gate"] = "mandatory_human"
+    if "crossproof" in merged and merged["crossproof"] is not None:
+        merged["crossproof"] = validate_crossproof_policy(merged["crossproof"])
     return merged
 
 

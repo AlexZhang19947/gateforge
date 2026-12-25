@@ -34,6 +34,7 @@ from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
 from gateforge.ops.orchestrator import select_adapter_for_slot
+from gateforge.routing.config import ConfigError, load_project_profile, resolve_crossproof_policy
 from gateforge.routing.policy import RoutingPolicyError, verify_actual_model
 from gateforge.verification.grounding import evaluate_finding_grounding
 from gateforge.verification.triage import classify_ci_failure
@@ -240,6 +241,8 @@ def _run_post_verify_crossproof(
     verifier: str,
     repo_root: Path,
     task_contract: dict[str, Any],
+    run_id: str | None = None,
+    auto_trace_dir: bool = True,
     crossproof_trace_dir: Path | None = None,
     crossproof_xray_targets: Sequence[str] = (),
     crossproof_xray_invariants: Sequence[str] = (),
@@ -304,13 +307,18 @@ def _run_post_verify_crossproof(
     elif xray_result is not None and xray_result.trace_dir:
         raw_t = Path(xray_result.trace_dir)
         resolved_trace = raw_t if raw_t.is_absolute() else (repo_root / raw_t)
-    else:
-        dec_ev = task_contract.get("decision_evidence")
-        if isinstance(dec_ev, dict) and dec_ev.get("trace_dir"):
-            raw_t = Path(str(dec_ev["trace_dir"]))
-            cand_t = raw_t if raw_t.is_absolute() else (repo_root / raw_t)
-            if cand_t.is_dir():
-                resolved_trace = cand_t
+    elif auto_trace_dir:
+        if run_id and str(run_id).strip():
+            run_trace_cand = repo_root / ".trace" / str(run_id).strip()
+            if run_trace_cand.is_dir():
+                resolved_trace = run_trace_cand.resolve()
+        if resolved_trace is None:
+            dec_ev = task_contract.get("decision_evidence")
+            if isinstance(dec_ev, dict) and dec_ev.get("trace_dir"):
+                raw_t = Path(str(dec_ev["trace_dir"]))
+                cand_t = raw_t if raw_t.is_absolute() else (repo_root / raw_t)
+                if cand_t.is_dir():
+                    resolved_trace = cand_t
         if resolved_trace is None:
             resolved_trace = resolve_latest_trace_dir(repo_root)
 
@@ -402,16 +410,20 @@ def run_independent_verify(
     expected_owner_epoch: int | None = None,
     expected_candidate_id: str | None = None,
     extra_pre_commit_check: Callable[[Any], None] | None = None,
-    verifier: str = "none",
+    verifier: str | None = None,
     crossproof_trace_dir: Path | None = None,
     crossproof_xray_targets: Sequence[str] = (),
     crossproof_xray_invariants: Sequence[str] = (),
-    crossproof_bin: str = "crossproof",
+    crossproof_bin: str | None = None,
     crossproof_timeout: float = 120.0,
     crossproof_runner: Callable[..., Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    config_root: Path | None = None,
+    auto_trace_dir: bool | None = None,
 ) -> dict[str, Any]:
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
-    verifier_mode = _normalize_verify_verifier(verifier)
+    if verifier is not None:
+        _normalize_verify_verifier(verifier)
     if ci_exit_code is None or isinstance(ci_exit_code, bool):
         raise ValueError(
             "ci_exit_code must be explicitly provided from observed CI execution; optimistic default=0 is forbidden"
@@ -550,14 +562,35 @@ def run_independent_verify(
         triggered_by_infra_rerun=(triage.category == "INFRA_FLAKY"),
     )
 
+    eff_profile = profile
+    if eff_profile is None and config_root is not None and run.get("project_id"):
+        try:
+            eff_profile = load_project_profile(str(run["project_id"]), config_root=config_root)
+        except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
+            eff_profile = None
+
+    cp_policy = resolve_crossproof_policy(
+        profile=eff_profile,
+        stage="verify",
+        tier=str(task_contract.get("tier") or ""),
+        risk=str(task_contract.get("risk") or ""),
+        cli_verifier=verifier,
+        cli_bin=crossproof_bin,
+    )
+    verifier_mode = _normalize_verify_verifier(cp_policy["verifier"])
+    eff_crossproof_bin = str(cp_policy["bin"])
+    eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
+
     crossproof_evidence = _run_post_verify_crossproof(
         verifier=verifier_mode,
         repo_root=repo_root,
         task_contract=task_contract,
+        run_id=run_id,
+        auto_trace_dir=eff_auto_trace_dir,
         crossproof_trace_dir=crossproof_trace_dir,
         crossproof_xray_targets=crossproof_xray_targets,
         crossproof_xray_invariants=crossproof_xray_invariants,
-        crossproof_bin=crossproof_bin,
+        crossproof_bin=eff_crossproof_bin,
         crossproof_timeout=crossproof_timeout,
         crossproof_runner=crossproof_runner,
     )

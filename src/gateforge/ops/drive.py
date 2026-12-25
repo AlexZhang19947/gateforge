@@ -87,6 +87,7 @@ from gateforge.routing.config import (
     default_config_root,
     default_state_root,
     load_project_profile,
+    resolve_crossproof_policy,
 )
 from gateforge.routing.policy import RoutingPolicyError, verify_actual_model
 from gateforge.verification.pre_handoff import (
@@ -690,6 +691,26 @@ def _execute_implement_step(
     }
 
 
+def _resolve_run_tier_risk(store: ControlPlaneStore, run_id: str, run: dict[str, Any]) -> tuple[str, str]:
+    """Read (tier, risk) from the latest task_contract.v1, falling back to run track."""
+    try:
+        contracts = store.get_contracts(run_id, "task_contract.v1")
+        if contracts:
+            latest = contracts[-1]
+            tier = str(latest.get("tier") or "").strip().upper()
+            risk = str(latest.get("risk") or "").strip().lower()
+            if tier in {"S", "M", "L"} and risk in {"normal", "high"}:
+                return tier, risk
+    except Exception:
+        pass
+    track = str(run.get("track") or "standard").strip().lower()
+    if track == "fast":
+        return "S", "normal"
+    if track == "heavy":
+        return "L", "high"
+    return "M", "normal"
+
+
 def drive_run_pipeline(
     *,
     run_id: str,
@@ -708,13 +729,14 @@ def drive_run_pipeline(
     waiver_reason: str | None = None,
     coder_adapter_override: Any = None,
     reviewer_adapter_override: Any = None,
-    verifier: str = "none",
+    verifier: str | None = None,
     crossproof_trace_dir: Path | None = None,
     crossproof_xray_targets: Sequence[str] = (),
     crossproof_xray_invariants: Sequence[str] = (),
-    crossproof_bin: str = "crossproof",
+    crossproof_bin: str | None = None,
     crossproof_timeout: float = 120.0,
     crossproof_runner: Callable[..., Any] | None = None,
+    auto_trace_dir: bool | None = None,
     base_branch: str | None = None,
     pr_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     remote_state_fn: Callable[[], dict[str, Any]] | None = None,
@@ -770,6 +792,17 @@ def drive_run_pipeline(
             for p in all_drive_phases
             if _PHASE_ORDER[p] >= cur_order and _PHASE_ORDER[p] <= target_order
         ]
+        dry_profile, _ = _load_profile_strict(str(run.get("project_id") or ""), cfg_root)
+        run_tier, run_risk = _resolve_run_tier_risk(ro_store, run_id, run)
+        cp_policy = resolve_crossproof_policy(
+            profile=dry_profile,
+            stage="verify",
+            tier=run_tier,
+            risk=run_risk,
+            cli_verifier=verifier,
+            cli_bin=crossproof_bin,
+        )
+        eff_auto_trace = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
         return {
             "ok": True,
             "dry_run": True,
@@ -784,7 +817,10 @@ def drive_run_pipeline(
             "halt_reason": halt_reason,
             "planned_phases": [] if (halt_reason or cur_order > target_order) else planned,
             "max_steps": max_steps,
-            "verifier": verifier,
+            "verifier": cp_policy["verifier"],
+            "verifier_source": cp_policy["source"],
+            "crossproof_bin": cp_policy["bin"],
+            "auto_trace_dir": eff_auto_trace,
             "human_confirmed": False,
         }
 
@@ -1054,6 +1090,20 @@ def drive_run_pipeline(
                             stop_reason = pre_v_halt
                             break
 
+                        run_tier, run_risk = _resolve_run_tier_risk(store, run_id, run)
+                        cp_policy = resolve_crossproof_policy(
+                            profile=profile,
+                            stage="verify",
+                            tier=run_tier,
+                            risk=run_risk,
+                            cli_verifier=verifier,
+                            cli_bin=crossproof_bin,
+                        )
+                        eff_auto_trace = (
+                            bool(cp_policy["auto_trace_dir"])
+                            if auto_trace_dir is None
+                            else bool(auto_trace_dir)
+                        )
                         ver_res = run_independent_verify(
                             run_id=run_id,
                             state_root=st_root,
@@ -1064,13 +1114,15 @@ def drive_run_pipeline(
                             expected_owner_epoch=owner_epoch,
                             expected_candidate_id=str(active_cid) if active_cid is not None else None,
                             extra_pre_commit_check=_make_lease_only_guard(lease_key=lease_key, driver_id=driver_id),
-                            verifier=verifier,
+                            verifier=cp_policy["verifier"],
                             crossproof_trace_dir=crossproof_trace_dir,
                             crossproof_xray_targets=crossproof_xray_targets,
                             crossproof_xray_invariants=crossproof_xray_invariants,
-                            crossproof_bin=crossproof_bin,
+                            crossproof_bin=cp_policy["bin"],
                             crossproof_timeout=crossproof_timeout,
                             crossproof_runner=crossproof_runner,
+                            profile=profile,
+                            auto_trace_dir=eff_auto_trace,
                         )
                         step_record["action"] = "verify"
                         step_record["detail"] = {
