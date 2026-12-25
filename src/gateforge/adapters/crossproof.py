@@ -319,11 +319,15 @@ def parse_crossproof_decide_output(
         raise CrossproofParseError("Contradictory Crossproof output: exit_code=0 cannot report ok=False")
 
     status = str(payload["status"]).strip()
-    disposition = str(payload.get("disposition") or status).strip()
-    if ok and disposition.upper() != "ADOPT":
-        raise CrossproofParseError(
-            f"Contradictory Crossproof output: ok=True requires disposition='ADOPT', got {disposition!r}"
-        )
+    raw_disp = payload.get("disposition")
+    if ok:
+        if not isinstance(raw_disp, str) or raw_disp.strip().upper() != "ADOPT":
+            raise CrossproofParseError(
+                f"Contradictory Crossproof output: ok=True requires explicit disposition='ADOPT', got {raw_disp!r}"
+            )
+        disposition = raw_disp.strip()
+    else:
+        disposition = str(raw_disp or status).strip()
 
     question = str(payload.get("question") or "").strip()
     run_id = str(payload.get("run_id") or "").strip()
@@ -496,10 +500,10 @@ def run_crossproof_decide(
 
     cmd = build_crossproof_decide_command(
         executable=resolved_exe,
-        question=question,
-        must=must,
-        forbid=forbid,
-        anchors=anchors,
+        question=redact_text(question),
+        must=tuple(redact_text(str(m)) for m in must),
+        forbid=tuple(redact_text(str(f)) for f in forbid),
+        anchors=tuple(redact_text(str(a)) for a in anchors),
         attach_files=attach_files,
         candidates=candidates,
         max_repairs=max_repairs,
@@ -519,9 +523,13 @@ def run_crossproof_decide(
             timeout_seconds=timeout_seconds,
         )
     except FileNotFoundError as exc:
-        raise CrossproofUnavailableError(f"Crossproof CLI executable not found: {resolved_exe}") from exc
+        raise CrossproofUnavailableError(
+            redact_text(f"Crossproof CLI executable not found: {resolved_exe}")
+        ) from exc
     except OSError as exc:
-        raise CrossproofExecutionError(f"Failed to launch Crossproof CLI: {exc}") from exc
+        raise CrossproofExecutionError(
+            redact_text(f"Failed to launch Crossproof CLI: {exc}")
+        ) from exc
 
     if getattr(proc, "timed_out", False):
         raise CrossproofTimeoutError(

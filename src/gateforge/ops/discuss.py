@@ -506,10 +506,11 @@ def _run_optional_crossproof(
         if not avail.available:
             return None, {"mode": "auto", "used": "none", "reason": avail.reason}
 
-    # Redact secrets before passing topic/constraints to external verifier CLI arguments.
+    # Redact secrets before passing topic/constraints/anchors to external verifier CLI arguments.
     safe_topic = redact_text(topic)
     safe_must = tuple(redact_text(str(m)) for m in must)
     safe_forbid = tuple(redact_text(str(f)) for f in forbid)
+    safe_anchors = tuple(redact_text(str(a)) for a in anchors)
 
     # Explicit `--verifier crossproof` or available `auto` runs fail-closed.
     result = run_crossproof_decide(
@@ -517,7 +518,7 @@ def _run_optional_crossproof(
         cwd=repo_path,
         must=safe_must,
         forbid=safe_forbid,
-        anchors=anchors,
+        anchors=safe_anchors,
         timeout_seconds=crossproof_timeout,
         executable=crossproof_bin,
         runner=crossproof_runner,
@@ -804,6 +805,26 @@ def promote_rfc_to_task_contracts(
     if not isinstance(raw_items, list):
         raise ValueError("RFC items must be a list")
 
+    top_verifier = artifact.get("verifier")
+    rfc_used_crossproof = isinstance(top_verifier, dict) and top_verifier.get("used") == "crossproof"
+    if rfc_used_crossproof:
+        if (
+            top_verifier.get("ok") is not True
+            or top_verifier.get("exit_code") != 0
+            or str(top_verifier.get("disposition") or "").upper() != "ADOPT"
+            or not str(top_verifier.get("winner_cid") or "").strip()
+        ):
+            # Refuse promoting any item from a Crossproof-verified RFC that did not reach ADOPT.
+            approved_present = any(
+                isinstance(raw, dict) and _is_approved_item(dict(raw), explicit=explicit_items)
+                for raw in raw_items
+            )
+            if approved_present:
+                raise ValueError(
+                    "Refusing to promote items from Crossproof RFC without verified ok=True, exit_code=0, disposition=ADOPT"
+                )
+            return []
+
     contracts: list[dict[str, Any]] = []
     for idx, raw in enumerate(raw_items):
         if not isinstance(raw, dict):
@@ -831,30 +852,33 @@ def promote_rfc_to_task_contracts(
             fallback=objective,
         )
         decision_evidence = item.get("decision_evidence")
-        if decision_evidence is None and isinstance(artifact.get("verifier"), dict):
-            ver = artifact["verifier"]
-            if ver.get("used") == "crossproof":
+        if rfc_used_crossproof:
+            if not isinstance(decision_evidence, dict) or not decision_evidence:
                 decision_evidence = {
                     "engine": "crossproof",
-                    "ok": ver.get("ok"),
-                    "exit_code": ver.get("exit_code"),
-                    "run_id": ver.get("run_id", ""),
-                    "trace_dir": ver.get("trace_dir", ""),
-                    "status": ver.get("status", ""),
-                    "disposition": ver.get("disposition", ""),
-                    "obligation_set_sha256": ver.get("obligation_set_sha256", ""),
-                    "winner_cid": ver.get("winner_cid", ""),
+                    "ok": top_verifier.get("ok"),
+                    "exit_code": top_verifier.get("exit_code"),
+                    "run_id": top_verifier.get("run_id", ""),
+                    "trace_dir": top_verifier.get("trace_dir", ""),
+                    "status": top_verifier.get("status", ""),
+                    "disposition": top_verifier.get("disposition", ""),
+                    "obligation_set_sha256": top_verifier.get("obligation_set_sha256", ""),
+                    "winner_cid": top_verifier.get("winner_cid", ""),
+                    "candidate_cid": top_verifier.get("winner_cid", ""),
                     "rejected_counterexamples": list(artifact.get("rejected_counterexamples") or []),
                 }
         if isinstance(decision_evidence, dict) and decision_evidence.get("engine") == "crossproof":
+            winner_cid = str(decision_evidence.get("winner_cid") or "").strip()
+            candidate_cid = str(decision_evidence.get("candidate_cid") or winner_cid).strip()
             if (
                 decision_evidence.get("ok") is not True
+                or decision_evidence.get("exit_code") != 0
                 or str(decision_evidence.get("disposition") or "").upper() != "ADOPT"
-                or decision_evidence.get("exit_code") not in (0, None)
-                or not str(decision_evidence.get("winner_cid") or "").strip()
+                or not winner_cid
+                or not candidate_cid
             ):
                 raise ValueError(
-                    "Refusing to promote item with non-ADOPT or invalid Crossproof decision_evidence"
+                    "Refusing to promote item with non-ADOPT or incomplete Crossproof decision_evidence"
                 )
         run_id = str(item.get("run_id") or f"{rfc_id}-{item_id}")
         contract = make_task_contract(

@@ -19,11 +19,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from gateforge.contracts.schemas import ContractValidationError
 from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, TransitionError
 from gateforge.core.locks import LEVEL_LOCAL_DB, LockContentionError
@@ -101,6 +103,8 @@ _EXTERNAL_CREDENTIAL_ENV_KEYS: frozenset[str] = frozenset(
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
         "GITLAB_TOKEN",
         "LINEAR_API_KEY",
         "SLACK_BOT_TOKEN",
@@ -108,18 +112,29 @@ _EXTERNAL_CREDENTIAL_ENV_KEYS: frozenset[str] = frozenset(
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
         "NPM_TOKEN",
         "PYPI_API_TOKEN",
         "TWINE_PASSWORD",
         "DOCKER_PASSWORD",
+        "DOCKER_CONFIG",
+        "KUBECONFIG",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "NETRC",
     }
 )
 
+_CREDENTIAL_KEY_RE = re.compile(r"(?i)(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL)")
+
 _FORBIDDEN_EXTERNAL_WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\bgh\s+(pr|issue|release)\s+(create|merge|close|edit|comment)\b"),
-    re.compile(r"(?i)\bgh\s+api\b.*(-X|--method)\s*(POST|PUT|PATCH|DELETE)\b"),
-    re.compile(r"(?i)\bgit\s+push\b"),
-    re.compile(r"(?i)\bgit\s+remote\s+set-url\b"),
+    re.compile(r"(?i)\bgh\b[^;&|]*\b(pr|issue|release)\s+(create|merge|close|edit|comment)\b"),
+    re.compile(r"(?i)\bgh\b[^;&|]*\bapi\b[^;&|]*(-X|--method)\s*(POST|PUT|PATCH|DELETE)\b"),
+    re.compile(r"(?i)\bgit\b[^;&|]*\bpush\b"),
+    re.compile(r"(?i)\bgit\b[^;&|]*\bremote\s+set-url\b"),
 )
 
 
@@ -133,12 +148,31 @@ def normalize_drive_until(until: str | None) -> str:
     return value
 
 
-def _build_isolated_check_env() -> dict[str, str]:
-    """Strip external-write credentials and disable interactive auth prompts for local checks."""
-    env = {k: v for k, v in os.environ.items() if k not in _EXTERNAL_CREDENTIAL_ENV_KEYS}
+def _build_isolated_check_env(isolated_home: Path) -> dict[str, str]:
+    """Strip external-write credentials, redirect HOME/XDG, and disable auth prompts for local checks."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _EXTERNAL_CREDENTIAL_ENV_KEYS and not _CREDENTIAL_KEY_RE.search(k)
+    }
+    env["HOME"] = str(isolated_home)
+    env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+    env["GH_CONFIG_DIR"] = str(isolated_home / ".config" / "gh")
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GH_PROMPT_DISABLED"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def _validate_string_list_policy(profile: dict[str, Any], key: str) -> tuple[list[str] | None, str | None]:
+    """Strictly validate a security path list field in profile (reject None, str, or non-str elements)."""
+    if key not in profile:
+        return [], None
+    val = profile[key]
+    if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+        return None, f"INVALID_PROFILE_POLICY: {key!r} must be a list of strings, got {type(val).__name__}"
+    return list(val), None
 
 
 def _validate_local_check_commands(commands: list[str]) -> str | None:
@@ -189,10 +223,30 @@ def _release_driver_lease(store: ControlPlaneStore, *, lock_key: str, driver_id:
         conn.execute("DELETE FROM locks WHERE lock_key = ? AND owner_run_id = ?", (lock_key, driver_id))
 
 
-def _make_pre_commit_guard(run_id: str, *, require_ready: bool = False) -> Callable[[Any], None]:
-    """In-transaction guard preventing CAS commits over halting statuses or HIGH_RISK_GATE."""
+def _make_pre_commit_guard(
+    run_id: str,
+    *,
+    require_ready: bool = False,
+    lease_key: str | None = None,
+    driver_id: str | None = None,
+) -> Callable[[Any], None]:
+    """In-transaction guard verifying driver lease ownership and refusing halting statuses or HIGH_RISK_GATE."""
 
     def _guard(conn: Any) -> None:
+        if lease_key is not None and driver_id is not None:
+            now = time.monotonic()
+            lock_row = conn.execute(
+                "SELECT owner_run_id, expires_mono FROM locks WHERE lock_key = ?",
+                (lease_key,),
+            ).fetchone()
+            if (
+                lock_row is None
+                or str(lock_row["owner_run_id"]) != driver_id
+                or float(lock_row["expires_mono"]) <= now
+            ):
+                raise LockContentionError(
+                    f"Driver lease {lease_key} lost or expired for {driver_id}"
+                )
         row = conn.execute(
             "SELECT status, phase_results_json FROM runs WHERE run_id = ?",
             (run_id,),
@@ -209,6 +263,25 @@ def _make_pre_commit_guard(run_id: str, *, require_ready: bool = False) -> Calla
             raise TransitionError(
                 f"Run {run_id} must be READY to enter IMPLEMENT, got {live_status!r} (possible concurrent driver)"
             )
+
+    return _guard
+
+
+def _make_lease_only_guard(*, lease_key: str, driver_id: str) -> Callable[[Any], None]:
+    """In-transaction guard ensuring the driver lease is still held and unexpired."""
+
+    def _guard(conn: Any) -> None:
+        now = time.monotonic()
+        lock_row = conn.execute(
+            "SELECT owner_run_id, expires_mono FROM locks WHERE lock_key = ?",
+            (lease_key,),
+        ).fetchone()
+        if (
+            lock_row is None
+            or str(lock_row["owner_run_id"]) != driver_id
+            or float(lock_row["expires_mono"]) <= now
+        ):
+            raise LockContentionError(f"Driver lease {lease_key} lost or expired for {driver_id}")
 
     return _guard
 
@@ -272,11 +345,12 @@ def _resolve_repo_path_for_drive(
     profile: dict[str, Any] | None,
     repo_path_override: Path | None,
 ) -> Path | None:
-    if repo_path_override is not None:
-        return Path(repo_path_override)
+    # Always prefer the run's isolated worktree so CI and VERIFY inspect the exact candidate tree.
     wt = run.get("worktree_path")
     if wt and Path(str(wt)).exists():
         return Path(str(wt))
+    if repo_path_override is not None:
+        return Path(repo_path_override)
     if profile is not None:
         repo_cfg = _resolve_repo_cfg_strict(profile, str(run.get("repo_id") or ""))
         if repo_cfg and repo_cfg.get("local_path"):
@@ -290,6 +364,8 @@ def _execute_implement_step(
     store: ControlPlaneStore,
     fsm: RunStateMachine,
     owner_epoch: int,
+    lease_key: str,
+    driver_id: str,
     state_root: Path,
     profile: dict[str, Any] | None,
     profile_error: str | None,
@@ -308,6 +384,18 @@ def _execute_implement_step(
         updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
         return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
 
+    high_risk_paths, hr_err = _validate_string_list_policy(profile, "high_risk_paths")
+    if hr_err is not None or high_risk_paths is None:
+        reason = hr_err or "INVALID_PROFILE_POLICY: high_risk_paths"
+        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+
+    protected_test_paths, pt_err = _validate_string_list_policy(profile, "protected_test_paths")
+    if pt_err is not None or protected_test_paths is None:
+        reason = pt_err or "INVALID_PROFILE_POLICY: protected_test_paths"
+        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+
     repo_cfg = _resolve_repo_cfg_strict(profile, str(run["repo_id"]))
     if repo_cfg is None:
         reason = f"REPO_MISMATCH: repo_id {run['repo_id']!r} is not declared in profile {profile.get('project_id')!r}"
@@ -321,8 +409,22 @@ def _execute_implement_step(
         return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
     task_contract = contracts[-1]
 
+    # Validate slot and timeout BEFORE transitioning to RUNNING so invalid inputs never wedge the run.
+    routing = run.get("routing_snapshot") or {}
+    coder_slot = (routing.get("frozen_slots") or {}).get("slot:coder")
+    if not isinstance(coder_slot, dict):
+        reason = "routing snapshot is missing slot:coder"
+        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+
+    try:
+        effective_timeout = resolve_executor_timeout_seconds(str(run["track"]), timeout_seconds)
+    except ValueError as exc:
+        reason = redact_text(f"invalid_timeout: {exc}")
+        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+
     base_branch = str(repo_cfg.get("default_base_branch") or "main")
-    high_risk_paths = list(profile.get("high_risk_paths") or [])
     expected_paths = list(task_contract.get("expected_paths") or [])
     goal = str(task_contract.get("objective") or run_id)
     task_kind = str(run.get("task_kind") or task_contract.get("task_kind") or "feature")
@@ -355,7 +457,9 @@ def _execute_implement_step(
             owner_epoch,
             expected_phase="IMPLEMENT",
             require_no_blocking_wal=True,
-            pre_commit_check=_make_pre_commit_guard(run_id, require_ready=True),
+            pre_commit_check=_make_pre_commit_guard(
+                run_id, require_ready=True, lease_key=lease_key, driver_id=driver_id
+            ),
             status="RUNNING",
             event_type="DRIVE_IMPLEMENT_STARTED",
             event_payload={"worktree_path": str(worktree_path), "branch_name": branch_name},
@@ -367,37 +471,37 @@ def _execute_implement_step(
             updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
             return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
         worktree_path = Path(state_root) / "worktrees" / run_id
-        # Atomically claim IMPLEMENT/RUNNING before touching disk/worktrees.
         run = store.update_run_cas(
             run_id,
             owner_epoch,
             expected_phase="IMPLEMENT",
             require_no_blocking_wal=True,
-            pre_commit_check=_make_pre_commit_guard(run_id, require_ready=True),
+            pre_commit_check=_make_pre_commit_guard(
+                run_id, require_ready=True, lease_key=lease_key, driver_id=driver_id
+            ),
             status="RUNNING",
             branch_name=branch_name,
             worktree_path=str(worktree_path),
             event_type="DRIVE_IMPLEMENT_STARTED",
             event_payload={"worktree_path": str(worktree_path), "branch_name": branch_name},
         )
-        base_sha = create_isolated_worktree(
-            repo_path=Path(source_repo),
-            base_branch=base_branch,
-            branch_name=branch_name,
-            worktree_path=worktree_path,
-        )
-
-    routing = run.get("routing_snapshot") or {}
-    coder_slot = (routing.get("frozen_slots") or {}).get("slot:coder")
-    if not isinstance(coder_slot, dict):
-        reason = "routing snapshot is missing slot:coder"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        try:
+            base_sha = create_isolated_worktree(
+                repo_path=Path(source_repo),
+                base_branch=base_branch,
+                branch_name=branch_name,
+                worktree_path=worktree_path,
+            )
+        except Exception as exc:
+            reason = redact_text(f"worktree_creation_failed: {exc}")
+            updated = fsm.record_pre_handoff_failure(
+                run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="worktree_error"
+            )
+            return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
 
     adapter = coder_adapter_override if coder_adapter_override is not None else select_adapter_for_slot(coder_slot)
     declared_model = str(coder_slot.get("model") or "")
     effort = str(coder_slot.get("effort") or "medium")
-    effective_timeout = resolve_executor_timeout_seconds(str(run["track"]), timeout_seconds)
     prompt = (
         f"Task contract {run_id}: {redact_text(goal)}\n"
         f"Repository: {run['repo_id']} on branch {branch_name}\n"
@@ -480,24 +584,30 @@ def _execute_implement_step(
     _commit_worktree_changes(worktree_path, run_id)
     facts = _collect_git_facts(worktree_path, base_sha)
     cas = RedactedCAS(Path(state_root) / "cas")
-    local_checks: list[LocalCheckResult] = run_local_checks(
-        commands=commands,
-        cwd=worktree_path,
-        cas=cas,
-        env=_build_isolated_check_env(),
-    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="gf-check-home-") as iso_home:
+            local_checks: list[LocalCheckResult] = run_local_checks(
+                commands=commands,
+                cwd=worktree_path,
+                cas=cas,
+                env=_build_isolated_check_env(Path(iso_home)),
+            )
+    except Exception as exc:
+        reason = redact_text(f"local_checks_error: {exc}")
+        updated = fsm.record_pre_handoff_failure(
+            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="local_checks_error"
+        )
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
 
     round_num = max(1, int(run.get("round") or 0) + 1)
-    protected_test_paths = list(profile.get("protected_test_paths") or [])
     for item in (repo_cfg.get("verification") or {}).get("protected_test_paths") or []:
-        if item not in protected_test_paths:
+        if isinstance(item, str) and item not in protected_test_paths:
             protected_test_paths.append(item)
 
+    # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
     effective_causal_repro = causal_repro
-    if task_kind == "bugfix" and effective_causal_repro is None:
-        effective_causal_repro = {
-            "waiver_reason": (waiver_reason or "no external base-red/head-green reproduction pair supplied")
-        }
+    if task_kind == "bugfix" and effective_causal_repro is None and waiver_reason is not None and str(waiver_reason).strip():
+        effective_causal_repro = {"waiver_reason": str(waiver_reason).strip()}
 
     handoff = build_control_plane_handoff(
         run_id=run_id,
@@ -525,7 +635,20 @@ def _execute_implement_step(
         )
         return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
 
-    updated = fsm.submit_handoff(run_id, owner_epoch, handoff, high_risk_paths=high_risk_paths)
+    try:
+        updated = fsm.submit_handoff(
+            run_id,
+            owner_epoch,
+            handoff,
+            high_risk_paths=high_risk_paths,
+            extra_pre_commit_check=_make_lease_only_guard(lease_key=lease_key, driver_id=driver_id),
+        )
+    except ContractValidationError as exc:
+        reason = redact_text(f"handoff_contract_invalid: {exc}")
+        updated = fsm.record_pre_handoff_failure(
+            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="contract_validation_failed"
+        )
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
     return {
         "ok": True,
         "phase": updated["phase"],
@@ -681,7 +804,7 @@ def drive_run_pipeline(
                                 phase="SCOUT",
                                 status=halt_status,
                                 require_no_blocking_wal=True,
-                                pre_commit_check=_make_pre_commit_guard(run_id),
+                                pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                                 event_type="DRIVE_SCOUT_HALTED",
                                 event_payload={"reason": redact_text(str(res.get("reason") or halt_status))},
                             )
@@ -699,7 +822,7 @@ def drive_run_pipeline(
                             owner_epoch,
                             expected_phase="SCOUT",
                             require_no_blocking_wal=True,
-                            pre_commit_check=_make_pre_commit_guard(run_id),
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                             event_type="DRIVE_SCOUT_COMPLETED",
                             event_payload={"until": norm_until},
                         )
@@ -718,7 +841,7 @@ def drive_run_pipeline(
                         phase="ROUTE_PRE_REVIEW",
                         status="READY",
                         require_no_blocking_wal=True,
-                        pre_commit_check=_make_pre_commit_guard(run_id),
+                        pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                         event_type="DRIVE_PHASE_ADVANCED",
                         event_payload={"from_phase": "SCOUT", "to_phase": "ROUTE_PRE_REVIEW"},
                     )
@@ -754,7 +877,7 @@ def drive_run_pipeline(
                                     phase="ROUTE_PRE_REVIEW",
                                     status=pr_status,
                                     require_no_blocking_wal=True,
-                                    pre_commit_check=_make_pre_commit_guard(run_id),
+                                    pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                                     event_type="DRIVE_PRE_REVIEW_GATE",
                                     event_payload={"reason": redact_text(str(pr_res.get("reason") or pr_status))},
                                 )
@@ -772,7 +895,7 @@ def drive_run_pipeline(
                             owner_epoch,
                             expected_phase="ROUTE_PRE_REVIEW",
                             require_no_blocking_wal=True,
-                            pre_commit_check=_make_pre_commit_guard(run_id),
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                             event_type="DRIVE_PRE_REVIEW_COMPLETED",
                             event_payload={"until": norm_until},
                         )
@@ -791,7 +914,7 @@ def drive_run_pipeline(
                         phase="IMPLEMENT",
                         status="READY",
                         require_no_blocking_wal=True,
-                        pre_commit_check=_make_pre_commit_guard(run_id),
+                        pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                         event_type="DRIVE_PHASE_ADVANCED",
                         event_payload={"from_phase": "ROUTE_PRE_REVIEW", "to_phase": "IMPLEMENT"},
                     )
@@ -806,6 +929,8 @@ def drive_run_pipeline(
                             store=store,
                             fsm=fsm,
                             owner_epoch=owner_epoch,
+                            lease_key=lease_key,
+                            driver_id=driver_id,
                             state_root=st_root,
                             profile=profile,
                             profile_error=profile_error,
@@ -878,6 +1003,7 @@ def drive_run_pipeline(
                             reviewer_adapter_override=reviewer_adapter_override,
                             expected_owner_epoch=owner_epoch,
                             expected_candidate_id=str(active_cid) if active_cid is not None else None,
+                            extra_pre_commit_check=_make_lease_only_guard(lease_key=lease_key, driver_id=driver_id),
                         )
                         step_record["action"] = "verify"
                         step_record["detail"] = {
@@ -889,6 +1015,10 @@ def drive_run_pipeline(
                     stop_reason = "ALREADY_PAST_UNTIL"
                     break
 
+            except LockContentionError as exc:
+                stop_reason = "CONCURRENT_DRIVER"
+                error_message = redact_text(str(exc))
+                break
             except (EpochConflictError, PhaseConflictError) as exc:
                 stop_reason = "CONCURRENT_MODIFICATION"
                 error_message = redact_text(str(exc))

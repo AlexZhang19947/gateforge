@@ -134,5 +134,5 @@ def redact_obj(obj: Any) -> Any:
     if isinstance(obj, tuple):
         return tuple(redact_obj(item) for item in obj)
     if isinstance(obj, dict):
-        return {k: redact_obj(v) for k, v in obj.items()}
+        return {redact_text(k) if isinstance(k, str) else k: redact_obj(v) for k, v in obj.items()}
     return obj

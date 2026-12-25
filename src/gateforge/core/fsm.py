@@ -58,6 +58,20 @@ VALID_STATUSES = frozenset(
     }
 )
 TERMINAL_STATUSES = frozenset({"CANCELLED", "SUPERSEDED", "COMPLETED"})
+HALTING_STATUSES = frozenset(
+    {
+        "WAITING_HUMAN",
+        "BLOCKED",
+        "UNKNOWN",
+        "TAKEN_OVER",
+        "WAITING_LOCK",
+        "PENDING_DONE",
+        "FAILED",
+        "CANCELLED",
+        "SUPERSEDED",
+        "COMPLETED",
+    }
+)
 
 
 class TransitionError(RuntimeError):
@@ -285,6 +299,7 @@ class RunStateMachine:
         handoff: dict[str, Any],
         *,
         high_risk_paths: list[str] | None = None,
+        extra_pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
@@ -318,10 +333,17 @@ class RunStateMachine:
                 raise TransitionError(
                     f"Cannot submit handoff when run {run_id} is in phase {row['phase']!r}"
                 )
-            if row["status"] in {"WAITING_HUMAN", "BLOCKED", "UNKNOWN", "TAKEN_OVER", "CANCELLED", "SUPERSEDED", "COMPLETED", "FAILED"}:
+            if row["status"] in HALTING_STATUSES:
                 raise TransitionError(
                     f"Cannot submit handoff when run {run_id} is in halting status {row['status']!r}"
                 )
+            live_results = json.loads(row["phase_results_json"] or "{}")
+            if live_results.get("HIGH_RISK_GATE") == "WAITING_HUMAN":
+                raise TransitionError(
+                    f"HIGH_RISK_GATE_REQUIRED: run {run_id} is WAITING_HUMAN; cannot submit handoff"
+                )
+            if extra_pre_commit_check is not None:
+                extra_pre_commit_check(conn)
             self.store._save_contract_tx(
                 conn,
                 run_id,
@@ -342,6 +364,7 @@ class RunStateMachine:
             active_candidate_id=cid,
             active_executor_pid=None,
             phase_results=results,
+            require_no_blocking_wal=True,
             pre_commit_check=_save_handoff_in_tx,
             event_type="HANDOFF_ACCEPTED",
             event_payload={
@@ -375,25 +398,28 @@ class RunStateMachine:
             event_payload={"approver": approver},
         )
 
-    def submit_verdict(self, run_id: str, expected_epoch: int, verdict: dict[str, Any]) -> dict[str, Any]:
+    def submit_verdict(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        verdict: dict[str, Any],
+        *,
+        extra_pre_commit_check: Callable[[Any], None] | None = None,
+    ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         validate_verification_verdict(verdict)
         if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN" or run.get("status") == "WAITING_HUMAN":
             raise TransitionError(
                 "HIGH_RISK_GATE_REQUIRED: run is WAITING_HUMAN; explicit human approval is required before verdict progression"
             )
+        if run.get("status") in HALTING_STATUSES:
+            raise TransitionError(
+                f"Run {run_id} is in halting status {run.get('status')!r}; verdict progression refused"
+            )
         if verdict["bound_candidate_id"] != run["active_candidate_id"]:
             raise TransitionError(
                 f"Stale verdict candidate {verdict['bound_candidate_id']} != active {run['active_candidate_id']}"
             )
-        self.store.save_contract(
-            run_id,
-            expected_epoch,
-            "verification_verdict.v1",
-            verdict,
-            candidate_id=verdict["bound_candidate_id"],
-            round_num=verdict["round"],
-        )
 
         def _check_verdict_preconditions_in_tx(conn: Any) -> None:
             row = conn.execute(
@@ -407,7 +433,7 @@ class RunStateMachine:
                 raise TransitionError(
                     "HIGH_RISK_GATE_REQUIRED: run entered WAITING_HUMAN before verdict commit"
                 )
-            if row["status"] in {"TAKEN_OVER", "BLOCKED", "UNKNOWN", "CANCELLED", "SUPERSEDED", "COMPLETED", "FAILED"}:
+            if row["status"] in HALTING_STATUSES:
                 raise TransitionError(
                     f"Run {run_id} is in halting status {row['status']!r}; verdict commit refused"
                 )
@@ -415,6 +441,16 @@ class RunStateMachine:
                 raise TransitionError(
                     f"Stale verdict candidate {verdict['bound_candidate_id']} != live {row['active_candidate_id']}"
                 )
+            if extra_pre_commit_check is not None:
+                extra_pre_commit_check(conn)
+            self.store._save_contract_tx(
+                conn,
+                run_id,
+                "verification_verdict.v1",
+                verdict,
+                candidate_id=verdict["bound_candidate_id"],
+                round_num=verdict["round"],
+            )
 
         decision = verdict["tribunal_decision"]
         if decision == "UPHELD":
@@ -424,6 +460,7 @@ class RunStateMachine:
                 phase="MERGE",
                 status="READY",
                 event_type="VERDICT_UPHELD",
+                require_no_blocking_wal=True,
                 pre_commit_check=_check_verdict_preconditions_in_tx,
             )
         if decision == "ARBITRATION_REQUIRED" or verdict["oscillation_detected"]:
@@ -433,6 +470,7 @@ class RunStateMachine:
                 phase="VERIFY",
                 status="WAITING_HUMAN",
                 event_type="GATE_ARBITRATION",
+                require_no_blocking_wal=True,
                 pre_commit_check=_check_verdict_preconditions_in_tx,
             )
         if decision == "BLOCKED":
@@ -442,6 +480,7 @@ class RunStateMachine:
                 phase="VERIFY",
                 status="BLOCKED",
                 event_type="VERDICT_BLOCKED",
+                require_no_blocking_wal=True,
                 pre_commit_check=_check_verdict_preconditions_in_tx,
             )
         if verdict["round"] >= self.max_review_rounds:
@@ -451,6 +490,7 @@ class RunStateMachine:
                 phase="VERIFY",
                 status="WAITING_HUMAN",
                 event_type="MAX_ROUNDS_ARBITRATION",
+                require_no_blocking_wal=True,
                 pre_commit_check=_check_verdict_preconditions_in_tx,
             )
         return self.transition(
@@ -459,6 +499,7 @@ class RunStateMachine:
             phase="IMPLEMENT",
             status="READY",
             event_type="CHANGES_REQUESTED",
+            require_no_blocking_wal=True,
             pre_commit_check=_check_verdict_preconditions_in_tx,
         )
 

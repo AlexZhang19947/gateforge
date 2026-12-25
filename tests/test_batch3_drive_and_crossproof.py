@@ -519,17 +519,116 @@ class TestBatch3Drive(unittest.TestCase):
             self.assertEqual(reviewer.calls, 1)
 
             # Forbidden external write command in local checks must be blocked before execution.
-            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_forb_cmd")
-            res_cmd = drive_run_pipeline(
-                run_id="run_forb_cmd",
+            for bad_cmd in ("gh pr create --fill", "gh -R owner/repo pr create", "git -C . push origin main"):
+                rid = f"run_forb_{abs(hash(bad_cmd)) % 10000}"
+                _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id=rid)
+                res_cmd = drive_run_pipeline(
+                    run_id=rid,
+                    until="implement",
+                    state_root=state_root,
+                    config_root=config_root,
+                    local_check_commands=[bad_cmd],
+                    coder_adapter_override=_StubCoderAdapter(),
+                )
+                self.assertFalse(res_cmd["ok"])
+                self.assertEqual(res_cmd["stop_reason"], "BLOCKED")
+
+    def test_drive_verdict_atomic_rollback_on_waiting_lock_and_expired_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_wlock")
+            store = ControlPlaneStore(state_root / "state.db")
+
+            class _SetWaitingLockReviewer(_StubReviewerAdapter):
+                def invoke(self, **kwargs: Any) -> EngineInvocationResult:
+                    live = store.get_run("run_wlock")
+                    store.update_run_cas("run_wlock", live["owner_epoch"], status="WAITING_LOCK")
+                    return super().invoke(**kwargs)
+
+            res = drive_run_pipeline(
+                run_id="run_wlock",
+                until="verify",
+                state_root=state_root,
+                config_root=config_root,
+                ci_exit_code=0,
+                coder_adapter_override=_StubCoderAdapter(),
+                reviewer_adapter_override=_SetWaitingLockReviewer([[]]),
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["stop_reason"], "WAITING_LOCK")
+            self.assertEqual(res["phase"], "VERIFY")
+            self.assertEqual(store.get_contracts("run_wlock", "verification_verdict.v1"), [])
+
+            # Expired/stolen driver lease during reviewer must refuse verdict commit.
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_lease")
+
+            class _StealLeaseReviewer(_StubReviewerAdapter):
+                def invoke(self, **kwargs: Any) -> EngineInvocationResult:
+                    with store.transaction() as conn:
+                        conn.execute(
+                            "UPDATE locks SET owner_run_id = 'other-driver' WHERE lock_key = ?",
+                            ("drive:run_lease",),
+                        )
+                    return super().invoke(**kwargs)
+
+            res_lease = drive_run_pipeline(
+                run_id="run_lease",
+                until="verify",
+                state_root=state_root,
+                config_root=config_root,
+                ci_exit_code=0,
+                coder_adapter_override=_StubCoderAdapter(),
+                reviewer_adapter_override=_StealLeaseReviewer([[]]),
+            )
+            self.assertFalse(res_lease["ok"])
+            self.assertEqual(res_lease["stop_reason"], "CONCURRENT_DRIVER")
+            self.assertEqual(res_lease["phase"], "VERIFY")
+            self.assertEqual(store.get_contracts("run_lease", "verification_verdict.v1"), [])
+
+    def test_drive_rejects_corrupt_high_risk_policy_and_unwaived_bugfix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))
+            # Corrupt high_risk_paths = None must fail closed.
+            bad_profile = dict(profile, high_risk_paths=None)
+            (config_root / "profiles" / "proj-drive.json").write_text(json.dumps(bad_profile), encoding="utf-8")
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_corrupt_hr")
+            res_hr = drive_run_pipeline(
+                run_id="run_corrupt_hr",
                 until="implement",
                 state_root=state_root,
                 config_root=config_root,
-                local_check_commands=["gh pr create --fill"],
                 coder_adapter_override=_StubCoderAdapter(),
             )
-            self.assertFalse(res_cmd["ok"])
-            self.assertEqual(res_cmd["stop_reason"], "BLOCKED")
+            self.assertFalse(res_hr["ok"])
+            self.assertEqual(res_hr["stop_reason"], "BLOCKED")
+
+            # Restore valid profile and verify bugfix without causal_repro/waiver_reason is blocked.
+            (config_root / "profiles" / "proj-drive.json").write_text(json.dumps(profile), encoding="utf-8")
+            store = ControlPlaneStore(state_root / "state.db")
+            fsm = RunStateMachine(store)
+            routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track="standard")
+            bug_contract = make_task_contract(
+                run_id="run_bugfix_nowaiver",
+                project_id="proj-drive",
+                repo_id="github:demo/proj-drive",
+                tier="M",
+                risk="normal",
+                track="standard",
+                task_kind="bugfix",
+                objective="Fix bug",
+                root_cause="Root cause",
+                acceptance_criteria=[{"id": "AC-1", "desc": "Fixed", "verify_type": "automated"}],
+            )
+            fsm.start_run(task_contract=bug_contract, routing_snapshot=routing)
+            res_bug = drive_run_pipeline(
+                run_id="run_bugfix_nowaiver",
+                until="implement",
+                state_root=state_root,
+                config_root=config_root,
+                coder_adapter_override=_StubCoderAdapter(),
+            )
+            self.assertFalse(res_bug["ok"])
+            self.assertEqual(res_bug["stop_reason"], "BLOCKED")
 
 
 def _sample_crossproof_payload(trace_dir: Path, *, ok: bool = True) -> dict[str, Any]:
@@ -860,6 +959,33 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                     runner=lambda cmd, **_: ProcessResult(exit_code=1, stdout="", stderr=f"failed with {secret}"),
                 )
             self.assertNotIn("leakCanary123456", str(cm.exception))
+
+            # Missing explicit disposition on ok=True -> CrossproofParseError.
+            no_disp = _sample_crossproof_payload(trace_dir, ok=True)
+            no_disp.pop("disposition")
+            no_disp["status"] = "ADOPT"
+            with self.assertRaises(CrossproofParseError):
+                parse_crossproof_decide_output(json.dumps(no_disp), exit_code=0)
+
+            # Tampering an item to status='approved' with decision_evidence={} on a no-winner RFC cannot bypass promote.
+            state_root = tmp_path / "state_tamper"
+            tampered = dict(artifact)
+            tampered["proposed_items"] = [{"item_id": "x", "title": "Bypass", "status": "approved", "decision_evidence": {}}]
+            write_rfc_artifact(artifact=tampered, state_root=state_root)
+            with self.assertRaises(ValueError):
+                promote_rfc_to_task_contracts(
+                    rfc_id=tampered["rfc_id"],
+                    state_root=state_root,
+                    project_id="proj-1",
+                    repo_id="github:demo/repo",
+                )
+
+            # Dict key secret is redacted by redact_obj.
+            tok = "gh" + "p_" + "z" * 32
+            from gateforge.core.redactor import redact_obj
+
+            redacted_dict = redact_obj({tok: "value"})
+            self.assertNotIn(tok, json.dumps(redacted_dict))
 
 
 if __name__ == "__main__":

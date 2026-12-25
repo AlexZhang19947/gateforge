@@ -227,6 +227,7 @@ def run_independent_verify(
     allow_findings_override: bool = False,
     expected_owner_epoch: int | None = None,
     expected_candidate_id: str | None = None,
+    extra_pre_commit_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
     if ci_exit_code is None or isinstance(ci_exit_code, bool):
@@ -385,7 +386,12 @@ def run_independent_verify(
     )
 
     fsm = RunStateMachine(store)
-    updated_run = fsm.submit_verdict(run_id, epoch, verdict)
+    updated_run = fsm.submit_verdict(
+        run_id,
+        epoch,
+        verdict,
+        extra_pre_commit_check=extra_pre_commit_check,
+    )
     return {
         "ok": True,
         "run_id": run_id,
