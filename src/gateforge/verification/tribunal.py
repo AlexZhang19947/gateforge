@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from gateforge.contracts.schemas import validate_verification_verdict
+from gateforge.core.redactor import redact_obj
 from gateforge.core.store import utc_now_iso
 
 
@@ -38,6 +39,7 @@ def build_verdict(
     total_files: int = 0,
     reviewed_files: int = 0,
     batched: bool = False,
+    crossproof_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble and validate verification_verdict.v1 from control-plane & reviewer facts."""
     ci_cat = ci_triage.get("category")
@@ -49,17 +51,22 @@ def build_verdict(
         if f.get("severity") == "blocking" and f.get("rebuttal_ruling") != "DISMISSED"
     ]
     escalated = [f for f in unresolved_blocking if f.get("grounding_status") == "escalated_human"]
+    crossproof_failed = isinstance(crossproof_evidence, dict) and crossproof_evidence.get("ok") is False
 
     if oscillation_detected or escalated:
         decision = "ARBITRATION_REQUIRED"
-    elif ci_cat in {"BASELINE_BROKEN", "UNKNOWN", "CANCELLED", "SUPERSEDED"} or ci_status in {"UNKNOWN", "CANCELLED", "SUPERSEDED"}:
+    elif (
+        crossproof_failed
+        or ci_cat in {"BASELINE_BROKEN", "UNKNOWN", "CANCELLED", "SUPERSEDED"}
+        or ci_status in {"UNKNOWN", "CANCELLED", "SUPERSEDED"}
+    ):
         decision = "BLOCKED"
     elif ci_cat == "PRODUCT_DEFECT" or ci_status == "FAILED" or unresolved_blocking:
         decision = "CHANGES_REQUESTED"
     else:
         decision = "UPHELD"
 
-    verdict = {
+    verdict: dict[str, Any] = {
         "schema_version": "verification_verdict.v1",
         "verdict_id": verdict_id,
         "run_id": run_id,
@@ -76,4 +83,6 @@ def build_verdict(
         "oscillation_detected": oscillation_detected,
         "tribunal_decision": decision,
     }
+    if crossproof_evidence is not None:
+        verdict["crossproof_evidence"] = redact_obj(crossproof_evidence)
     return validate_verification_verdict(verdict)

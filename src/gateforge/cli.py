@@ -362,14 +362,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_drive = sub.add_parser(
         "drive",
-        help="Continuously drive an existing run across local phases up to --until (max: verify, zero external PR/merge writes)",
+        help="Continuously drive an existing run across local and external phases up to --until (halts before human Done)",
     )
     p_drive.add_argument("run_id")
     p_drive.add_argument(
         "--until",
         default="verify",
         choices=list(ALLOWED_DRIVE_UNTIL),
-        help="Target stop phase (default: verify; strictly limited to local phases without external writes)",
+        help="Target stop phase (default: verify; done halts at GATE_DONE awaiting explicit human confirmation)",
     )
     p_drive.add_argument("--repo", type=Path, default=None, help="Override repository or worktree path")
     p_drive.add_argument(
@@ -382,6 +382,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_drive.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_drive.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS, help="Safety cap on drive loop steps")
     p_drive.add_argument("--timeout", type=float, default=None, help="Override executor timeout in seconds")
+    p_drive.add_argument(
+        "--verifier",
+        default="none",
+        choices=["none", "auto", "crossproof"],
+        help="Optional post-verification Crossproof verifier for VERIFY phase (default: none)",
+    )
+    p_drive.add_argument("--crossproof-trace-dir", type=Path, default=None, help="Explicit .trace/<run_id> directory for Crossproof verify --offline")
+    p_drive.add_argument("--crossproof-xray-target", action="append", default=[], help="Table path/glob for Crossproof xray (repeatable)")
+    p_drive.add_argument("--crossproof-xray-invariant", action="append", default=[], help="Invariant expression for Crossproof xray (repeatable)")
+    p_drive.add_argument("--crossproof-bin", default="crossproof", help="Path or name of crossproof executable")
+    p_drive.add_argument("--crossproof-timeout", type=float, default=120.0, help="Crossproof verify/xray timeout in seconds")
+    p_drive.add_argument("--base-branch", default=None, help="Override target base branch for PR/merge stages")
+    p_drive.add_argument("--human-prod-approved", action="store_true")
+    p_drive.add_argument("--human-hotfix-approved", action="store_true")
     p_drive.add_argument("--dry-run", action="store_true", help="Preview drive plan with zero side effects")
 
     p_promote = sub.add_parser("promote", help="Promote approved RFC items into task_contract.v1 JSON")
@@ -400,6 +414,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
     p_verify.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
+    p_verify.add_argument(
+        "--verifier",
+        default="none",
+        choices=["none", "auto", "crossproof"],
+        help="Optional post-verification Crossproof verifier (default: none; crossproof fails closed)",
+    )
+    p_verify.add_argument("--crossproof-trace-dir", type=Path, default=None, help="Explicit .trace/<run_id> directory for Crossproof verify --offline")
+    p_verify.add_argument("--crossproof-xray-target", action="append", default=[], help="Table path/glob for Crossproof xray (repeatable)")
+    p_verify.add_argument("--crossproof-xray-invariant", action="append", default=[], help="Invariant expression for Crossproof xray (repeatable)")
+    p_verify.add_argument("--crossproof-bin", default="crossproof", help="Path or name of crossproof executable")
+    p_verify.add_argument("--crossproof-timeout", type=float, default=120.0, help="Crossproof verify/xray timeout in seconds")
     p_verify.add_argument("--dry-run", action="store_true", help="Preview verification with no model or state side effects")
 
     p_open_pr = sub.add_parser("open-pr", help="Create a WAL-protected pull request for a run")
@@ -623,6 +648,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": redact_text(f"Cannot read CI log file: {exc}")}), file=sys.stderr)
                 return 1
         try:
+            pr_dispatch = (
+                _build_pr_dispatch_fn(run_id=args.run_id)
+                if (not args.dry_run and args.until in {"pr", "merge", "staging", "done"})
+                else None
+            )
             result = drive_run_pipeline(
                 run_id=args.run_id,
                 until=args.until,
@@ -634,6 +664,16 @@ def main(argv: list[str] | None = None) -> int:
                 max_steps=args.max_steps,
                 dry_run=bool(args.dry_run),
                 timeout_seconds=args.timeout,
+                verifier=args.verifier,
+                crossproof_trace_dir=args.crossproof_trace_dir,
+                crossproof_xray_targets=tuple(args.crossproof_xray_target or ()),
+                crossproof_xray_invariants=tuple(args.crossproof_xray_invariant or ()),
+                crossproof_bin=args.crossproof_bin,
+                crossproof_timeout=args.crossproof_timeout,
+                base_branch=args.base_branch,
+                pr_dispatch_fn=pr_dispatch,
+                human_prod_approved=bool(args.human_prod_approved),
+                human_hotfix_approved=bool(args.human_hotfix_approved),
             )
         except Exception as exc:
             print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
@@ -698,6 +738,9 @@ def main(argv: list[str] | None = None) -> int:
                         "repo_path": str(repo_path) if repo_path is not None else None,
                         "ci_exit_code": args.ci_exit_code,
                         "ci_log_chars": len(ci_log_text),
+                        "verifier": args.verifier,
+                        "crossproof_trace_dir": str(args.crossproof_trace_dir) if args.crossproof_trace_dir is not None else None,
+                        "crossproof_xray_targets": list(args.crossproof_xray_target or ()),
                         "handoff": handoff_info,
                         "would_call": "run_independent_verify",
                     },
@@ -722,11 +765,17 @@ def main(argv: list[str] | None = None) -> int:
                 repo_path=repo_path,
                 ci_exit_code=args.ci_exit_code,
                 ci_log_text=ci_log_text,
+                verifier=args.verifier,
+                crossproof_trace_dir=args.crossproof_trace_dir,
+                crossproof_xray_targets=tuple(args.crossproof_xray_target or ()),
+                crossproof_xray_invariants=tuple(args.crossproof_xray_invariant or ()),
+                crossproof_bin=args.crossproof_bin,
+                crossproof_timeout=args.crossproof_timeout,
             )
         except Exception as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 1
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(redact_obj(result), indent=2, sort_keys=True))
         return 0
 
     if args.command == "open-pr":

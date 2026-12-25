@@ -1,20 +1,23 @@
-"""Optional one-way adapter for `crossproof decide` (Crossproof zero-awareness).
+"""Optional one-way adapter for Crossproof (`decide`, `verify --offline`, `xray`).
 
-GateForge adapts to Crossproof's native CLI and `.trace/<run_id>/` contract:
-- CLI: `crossproof decide <question> [--must ...] [--forbid ...] [--anchor ...] --json`
-- Native exit codes:
-  - `0`: completed with an `ADOPT` winner (`ok == True`)
-  - `2`: completed lawfully without an `ADOPT` winner (e.g., `NO_SAFE_CANDIDATE`,
-    `DISSENT_UNVERIFIED`, `NO_WORTHWHILE_CANDIDATE`; stdout still emits valid JSON)
-  - any other non-zero exit code: execution error (fail-closed)
-- `.trace/<run_id>/` evidence directory (read-only inspection):
-  - `manifest.json`
-  - `events.jsonl`
-  - `artifacts/decision_memo.md`
+GateForge adapts to Crossproof's native CLI and `.trace/<run_id>/` contract
+without requiring Crossproof to know about GateForge (zero-awareness):
+- `crossproof decide <question> [--must ...] [--forbid ...] [--anchor ...] --json`
+  - exit `0`: completed with an `ADOPT` winner (`ok == True`)
+  - exit `2`: completed lawfully without an `ADOPT` winner (`ok == False`, valid JSON)
+- `crossproof verify <trace_dir> --offline --json`
+  - exit `0`: trace hash chain, CAS digests, anti-downgrade, and secret checks passed (`ok == True`)
+  - exit `2`: verification completed and detected failure (`ok == False`, valid JSON)
+- `crossproof xray <targets...> [--invariant ...] --json`
+  - exit `0`: dataset checks `SUPPORTED` or `MEASURED` (`ok == True`)
+  - exit `2`: dataset checks `REFUTED` or `UNCOVERED` (`ok == False`, valid JSON)
+- Any other non-zero exit code, timeout, missing binary (when explicitly requested), or
+  malformed/contradictory JSON fails closed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -23,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from gateforge.adapters.process_utils import ProcessResult, run_in_process_group
-from gateforge.core.redactor import redact_text
+from gateforge.core.redactor import redact_obj, redact_text
 
 
 class CrossproofAdapterError(RuntimeError):
@@ -246,21 +249,45 @@ def _summarize_trace_dir(
     if manifest_path.is_file():
         summary["manifest_present"] = True
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            raw_manifest = manifest_path.read_bytes()
+            summary["manifest_sha256"] = hashlib.sha256(raw_manifest).hexdigest()
+            manifest = json.loads(raw_manifest.decode("utf-8"))
             if isinstance(manifest, dict):
                 summary["manifest_kind"] = manifest.get("kind")
                 summary["manifest_status"] = manifest.get("status")
                 summary["manifest_disposition"] = manifest.get("disposition")
                 summary["manifest_winner_cid"] = manifest.get("winner_cid")
                 summary["manifest_obligation_set_sha256"] = manifest.get("obligation_set_sha256")
-        except (OSError, json.JSONDecodeError, ValueError):
+                if manifest.get("log_sha256"):
+                    summary["manifest_log_sha256"] = str(manifest.get("log_sha256"))
+                if manifest.get("sanitization_attestation_sha256"):
+                    summary["manifest_sanitization_attestation_sha256"] = str(
+                        manifest.get("sanitization_attestation_sha256")
+                    )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             summary["manifest_corrupt"] = True
 
     events_path = tpath / "events.jsonl"
     if events_path.is_file():
         try:
-            lines = [ln for ln in events_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            raw_events = events_path.read_bytes()
+            summary["events_sha256"] = hashlib.sha256(raw_events).hexdigest()
+            lines = [ln for ln in raw_events.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             summary["events_count"] = len(lines)
+            if lines:
+                try:
+                    last_ev = json.loads(lines[-1])
+                    if isinstance(last_ev, dict) and last_ev.get("entry_sha256"):
+                        summary["events_tail_sha256"] = str(last_ev["entry_sha256"])
+                except (json.JSONDecodeError, ValueError):
+                    summary["events_tail_corrupt"] = True
+        except OSError:
+            pass
+
+    cas_dir = tpath / "cas"
+    if cas_dir.is_dir():
+        try:
+            summary["cas_blob_count"] = sum(1 for p in cas_dir.rglob("*") if p.is_file())
         except OSError:
             pass
 
@@ -269,7 +296,7 @@ def _summarize_trace_dir(
         summary["decision_memo_present"] = True
         summary["decision_memo_path"] = str(memo_path)
 
-    return summary
+    return redact_obj(summary)
 
 
 def _effective_verdict(decision: Mapping[str, Any]) -> str:
@@ -546,3 +573,404 @@ def run_crossproof_decide(
         )
 
     return parse_crossproof_decide_output(proc.stdout, exit_code=proc.exit_code, base_cwd=cwd)
+
+
+@dataclass(frozen=True)
+class CrossproofVerifyResult:
+    ok: bool
+    exit_code: int
+    verifier_id: str
+    trust_level: str
+    run_id: str
+    trace_dir: str
+    log_sha256: str
+    sanitization_attestation_sha256: str
+    checks: dict[str, bool | None] = field(default_factory=dict)
+    details: dict[str, Any] = field(default_factory=dict)
+    trace_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return redact_obj(
+            {
+                "ok": self.ok,
+                "exit_code": self.exit_code,
+                "verifier_id": self.verifier_id,
+                "trust_level": self.trust_level,
+                "run_id": self.run_id,
+                "trace_dir": self.trace_dir,
+                "log_sha256": self.log_sha256,
+                "sanitization_attestation_sha256": self.sanitization_attestation_sha256,
+                "checks": dict(self.checks),
+                "details": dict(self.details),
+                "trace_summary": dict(self.trace_summary),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class CrossproofXrayResult:
+    ok: bool
+    exit_code: int
+    status: str
+    run_id: str
+    trace_dir: str
+    discriminator: dict[str, Any] = field(default_factory=dict)
+    tables: list[dict[str, Any]] = field(default_factory=list)
+    invariants: list[dict[str, Any]] = field(default_factory=list)
+    chart_checks: list[dict[str, Any]] = field(default_factory=list)
+    trace_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return redact_obj(
+            {
+                "ok": self.ok,
+                "exit_code": self.exit_code,
+                "status": self.status,
+                "run_id": self.run_id,
+                "trace_dir": self.trace_dir,
+                "discriminator": dict(self.discriminator),
+                "tables": list(self.tables),
+                "invariants": list(self.invariants),
+                "chart_checks": list(self.chart_checks),
+                "trace_summary": dict(self.trace_summary),
+            }
+        )
+
+
+def resolve_latest_trace_dir(workspace_or_trace_root: str | Path) -> Path | None:
+    """Find the most recent Crossproof `.trace/<run_id>/` directory containing manifest.json or events.jsonl."""
+    base = Path(workspace_or_trace_root)
+    if not base.exists() or not base.is_dir():
+        return None
+    if (base / "manifest.json").is_file() or (base / "events.jsonl").is_file():
+        return base.resolve()
+    trace_root = base / ".trace" if (base / ".trace").is_dir() else base
+    if not trace_root.is_dir():
+        return None
+    candidates: list[tuple[float, str, Path]] = []
+    try:
+        for child in trace_root.iterdir():
+            if not child.is_dir():
+                continue
+            manifest = child / "manifest.json"
+            events = child / "events.jsonl"
+            if manifest.is_file() or events.is_file():
+                marker = manifest if manifest.is_file() else events
+                try:
+                    mtime = marker.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, child.name, child.resolve()))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
+def build_crossproof_verify_command(
+    *,
+    executable: str,
+    trace_dir: str | Path,
+    offline: bool = True,
+    verifier_plugin: str = "local",
+) -> list[str]:
+    """Build native `crossproof verify <trace_dir> [--offline] [--verifier ...] --json` argv list."""
+    clean_trace = str(trace_dir or "").strip()
+    if not clean_trace:
+        raise ValueError("trace_dir must be a non-empty path")
+    cmd = [executable, "verify", clean_trace]
+    if verifier_plugin and str(verifier_plugin).strip():
+        cmd.extend(["--verifier", str(verifier_plugin).strip()])
+    if offline:
+        cmd.append("--offline")
+    cmd.append("--json")
+    return cmd
+
+
+def parse_crossproof_verify_output(
+    stdout: str,
+    *,
+    exit_code: int = 0,
+    trace_dir: str | Path = "",
+    base_cwd: str | Path | None = None,
+) -> CrossproofVerifyResult:
+    """Strictly parse `crossproof verify --offline --json` stdout (fail-closed)."""
+    text = (stdout or "").strip()
+    if not text:
+        raise CrossproofParseError("Crossproof verify produced empty stdout; failing closed")
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise CrossproofParseError(redact_text(f"Crossproof verify stdout is not valid JSON: {exc}")) from exc
+
+    if not isinstance(payload, dict):
+        raise CrossproofParseError("Crossproof verify JSON root must be an object")
+    if "ok" not in payload or not isinstance(payload.get("ok"), bool):
+        raise CrossproofParseError("Crossproof verify JSON is missing required boolean 'ok'")
+
+    ok = bool(payload["ok"])
+    if exit_code == 2 and ok:
+        raise CrossproofParseError("Contradictory Crossproof verify output: exit_code=2 cannot report ok=True")
+    if exit_code == 0 and not ok:
+        raise CrossproofParseError("Contradictory Crossproof verify output: exit_code=0 cannot report ok=False")
+
+    checks_raw = payload.get("checks")
+    if not isinstance(checks_raw, dict):
+        raise CrossproofParseError("Crossproof verify JSON 'checks' must be an object")
+    checks: dict[str, bool | None] = {}
+    for k, v in checks_raw.items():
+        if v is not None and not isinstance(v, bool):
+            raise CrossproofParseError(
+                redact_text(f"Crossproof verify check {k!r} must be bool or null, got {type(v).__name__}")
+            )
+        checks[str(k)] = v
+
+    log_sha256 = str(payload.get("log_sha256") or "").strip()
+    if ok:
+        if checks.get("hash_chain_and_cas") is not True:
+            raise CrossproofParseError("Contradictory Crossproof verify output: ok=True requires hash_chain_and_cas=True")
+        if any(v is False for v in checks.values()):
+            raise CrossproofParseError("Contradictory Crossproof verify output: ok=True cannot have failed checks")
+        if not log_sha256:
+            raise CrossproofParseError("Crossproof verify reported ok=True without log_sha256")
+
+    details_raw = payload.get("details")
+    if details_raw is not None and not isinstance(details_raw, dict):
+        raise CrossproofParseError("Crossproof verify JSON 'details' must be an object")
+    details = redact_obj(dict(details_raw or {}))
+
+    run_id = str(payload.get("run_id") or "").strip()
+    verifier_id = str(payload.get("verifier_id") or "local").strip()
+    trust_level = str(payload.get("trust_level") or "").strip()
+    sanitization_sha = str(payload.get("sanitization_attestation_sha256") or "").strip()
+    trace_dir_str = str(trace_dir or payload.get("trace_dir") or "").strip()
+    trace_summary = _summarize_trace_dir(trace_dir_str, base_cwd=base_cwd, expected_run_id=run_id)
+
+    return CrossproofVerifyResult(
+        ok=ok,
+        exit_code=exit_code,
+        verifier_id=verifier_id,
+        trust_level=trust_level,
+        run_id=run_id,
+        trace_dir=redact_text(trace_dir_str),
+        log_sha256=log_sha256,
+        sanitization_attestation_sha256=sanitization_sha,
+        checks=checks,
+        details=details,
+        trace_summary=trace_summary,
+    )
+
+
+def run_crossproof_verify(
+    *,
+    trace_dir: str | Path,
+    cwd: str | Path | None = None,
+    offline: bool = True,
+    verifier_plugin: str = "local",
+    timeout_seconds: float = 120.0,
+    executable: str = "crossproof",
+    runner: Callable[..., ProcessResult] | None = None,
+) -> CrossproofVerifyResult:
+    """Invoke `crossproof verify <trace_dir> --offline --json` (fail-closed on infra/parse errors)."""
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+
+    resolved_exe = executable
+    if runner is None:
+        avail = detect_crossproof(executable)
+        if not avail.available or not avail.resolved_path:
+            raise CrossproofUnavailableError(
+                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+            )
+        resolved_exe = avail.resolved_path
+
+    cmd = build_crossproof_verify_command(
+        executable=resolved_exe,
+        trace_dir=trace_dir,
+        offline=offline,
+        verifier_plugin=verifier_plugin,
+    )
+    exec_fn = runner or run_in_process_group
+    try:
+        proc = exec_fn(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            timeout_seconds=timeout_seconds,
+        )
+    except FileNotFoundError as exc:
+        raise CrossproofUnavailableError(
+            redact_text(f"Crossproof CLI executable not found: {resolved_exe}")
+        ) from exc
+    except OSError as exc:
+        raise CrossproofExecutionError(
+            redact_text(f"Failed to launch Crossproof CLI: {exc}")
+        ) from exc
+
+    if getattr(proc, "timed_out", False):
+        raise CrossproofTimeoutError(
+            f"Crossproof verify timed out after {timeout_seconds}s (exit_code={proc.exit_code})"
+        )
+    if proc.exit_code not in (0, 2):
+        err_excerpt = redact_text((proc.stderr or proc.stdout or "").strip())[:300]
+        raise CrossproofExecutionError(
+            f"Crossproof verify failed with exit_code={proc.exit_code}: {err_excerpt}"
+        )
+
+    return parse_crossproof_verify_output(
+        proc.stdout,
+        exit_code=proc.exit_code,
+        trace_dir=trace_dir,
+        base_cwd=cwd,
+    )
+
+
+def build_crossproof_xray_command(
+    *,
+    executable: str,
+    targets: Sequence[str],
+    invariants: Sequence[str] = (),
+    simpson_specs: Sequence[str] = (),
+    discrete_x_cols: Sequence[str] = (),
+    trace_root: str | Path | None = None,
+) -> list[str]:
+    """Build native `crossproof xray <targets...> [--invariant ...] --json` argv list."""
+    clean_targets = [str(t or "").strip() for t in targets if str(t or "").strip()]
+    if not clean_targets:
+        raise ValueError("xray targets must contain at least one non-empty path or glob")
+    cmd = [executable, "xray", *clean_targets]
+    for inv in invariants:
+        val = str(inv or "").strip()
+        if val:
+            cmd.extend(["--invariant", val])
+    for spec in simpson_specs:
+        val = str(spec or "").strip()
+        if val:
+            cmd.extend(["--simpson", val])
+    for col in discrete_x_cols:
+        val = str(col or "").strip()
+        if val:
+            cmd.extend(["--discrete-x", val])
+    if trace_root is not None and str(trace_root).strip():
+        cmd.extend(["--trace-root", str(trace_root).strip()])
+    cmd.append("--json")
+    return cmd
+
+
+def parse_crossproof_xray_output(
+    stdout: str,
+    *,
+    exit_code: int = 0,
+    base_cwd: str | Path | None = None,
+) -> CrossproofXrayResult:
+    """Strictly parse `crossproof xray --json` stdout (fail-closed)."""
+    text = (stdout or "").strip()
+    if not text:
+        raise CrossproofParseError("Crossproof xray produced empty stdout; failing closed")
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise CrossproofParseError(redact_text(f"Crossproof xray stdout is not valid JSON: {exc}")) from exc
+
+    if not isinstance(payload, dict):
+        raise CrossproofParseError("Crossproof xray JSON root must be an object")
+    if "ok" not in payload or not isinstance(payload.get("ok"), bool):
+        raise CrossproofParseError("Crossproof xray JSON is missing required boolean 'ok'")
+    status = str(payload.get("status") or "").strip()
+    if not status:
+        raise CrossproofParseError("Crossproof xray JSON is missing required non-empty 'status'")
+
+    ok = bool(payload["ok"])
+    if exit_code == 2 and ok:
+        raise CrossproofParseError("Contradictory Crossproof xray output: exit_code=2 cannot report ok=True")
+    if exit_code == 0 and not ok:
+        raise CrossproofParseError("Contradictory Crossproof xray output: exit_code=0 cannot report ok=False")
+
+    disc = payload.get("discriminator")
+    if disc is not None and not isinstance(disc, dict):
+        raise CrossproofParseError("Crossproof xray JSON 'discriminator' must be an object")
+
+    for field_name in ("tables", "invariants", "chart_checks"):
+        val = payload.get(field_name, [])
+        if not isinstance(val, list) or not all(isinstance(x, dict) for x in val):
+            raise CrossproofParseError(f"Crossproof xray JSON {field_name!r} must be a list of objects")
+
+    run_id = str(payload.get("run_id") or "").strip()
+    trace_dir = str(payload.get("trace_dir") or "").strip()
+    trace_summary = _summarize_trace_dir(trace_dir, base_cwd=base_cwd, expected_run_id=run_id)
+
+    return CrossproofXrayResult(
+        ok=ok,
+        exit_code=exit_code,
+        status=status,
+        run_id=run_id,
+        trace_dir=redact_text(trace_dir),
+        discriminator=redact_obj(dict(disc or {})),
+        tables=redact_obj([dict(x) for x in payload.get("tables", [])]),
+        invariants=redact_obj([dict(x) for x in payload.get("invariants", [])]),
+        chart_checks=redact_obj([dict(x) for x in payload.get("chart_checks", [])]),
+        trace_summary=trace_summary,
+    )
+
+
+def run_crossproof_xray(
+    *,
+    targets: Sequence[str],
+    cwd: str | Path | None = None,
+    invariants: Sequence[str] = (),
+    simpson_specs: Sequence[str] = (),
+    discrete_x_cols: Sequence[str] = (),
+    trace_root: str | Path | None = None,
+    timeout_seconds: float = 120.0,
+    executable: str = "crossproof",
+    runner: Callable[..., ProcessResult] | None = None,
+) -> CrossproofXrayResult:
+    """Invoke `crossproof xray <targets...> --json` (fail-closed on infra/parse errors)."""
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+
+    resolved_exe = executable
+    if runner is None:
+        avail = detect_crossproof(executable)
+        if not avail.available or not avail.resolved_path:
+            raise CrossproofUnavailableError(
+                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+            )
+        resolved_exe = avail.resolved_path
+
+    cmd = build_crossproof_xray_command(
+        executable=resolved_exe,
+        targets=tuple(redact_text(str(t)) for t in targets),
+        invariants=tuple(redact_text(str(i)) for i in invariants),
+        simpson_specs=tuple(redact_text(str(s)) for s in simpson_specs),
+        discrete_x_cols=tuple(redact_text(str(c)) for c in discrete_x_cols),
+        trace_root=redact_text(str(trace_root)) if trace_root is not None else None,
+    )
+    exec_fn = runner or run_in_process_group
+    try:
+        proc = exec_fn(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            timeout_seconds=timeout_seconds,
+        )
+    except FileNotFoundError as exc:
+        raise CrossproofUnavailableError(
+            redact_text(f"Crossproof CLI executable not found: {resolved_exe}")
+        ) from exc
+    except OSError as exc:
+        raise CrossproofExecutionError(
+            redact_text(f"Failed to launch Crossproof CLI: {exc}")
+        ) from exc
+
+    if getattr(proc, "timed_out", False):
+        raise CrossproofTimeoutError(
+            f"Crossproof xray timed out after {timeout_seconds}s (exit_code={proc.exit_code})"
+        )
+    if proc.exit_code not in (0, 2):
+        err_excerpt = redact_text((proc.stderr or proc.stdout or "").strip())[:300]
+        raise CrossproofExecutionError(
+            f"Crossproof xray failed with exit_code={proc.exit_code}: {err_excerpt}"
+        )
+
+    return parse_crossproof_xray_output(proc.stdout, exit_code=proc.exit_code, base_cwd=cwd)

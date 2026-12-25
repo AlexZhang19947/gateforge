@@ -212,6 +212,11 @@ class ExternalWAL:
             rows = conn.execute("SELECT * FROM wal_ops WHERE run_id = ? ORDER BY op_id ASC", (run_id,)).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def get_op_by_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        with closing(self.store._connect()) as conn:
+            row = conn.execute("SELECT * FROM wal_ops WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+        return self._row_to_dict(row) if row is not None else None
+
     def reconcile_pending(
         self,
         *,

@@ -509,7 +509,14 @@ class RunStateMachine:
             pre_commit_check=_check_verdict_preconditions_in_tx,
         )
 
-    def mark_staging_not_applicable(self, run_id: str, expected_epoch: int) -> dict[str, Any]:
+    def mark_staging_not_applicable(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        *,
+        pre_commit_check: Callable[[Any], None] | None = None,
+        require_no_blocking_wal: bool = False,
+    ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         results = dict(run["phase_results"])
         results["STAGING_VERIFY"] = "NOT_APPLICABLE"
@@ -519,6 +526,8 @@ class RunStateMachine:
             phase="GATE_DONE",
             status="WAITING_HUMAN",
             phase_results=results,
+            pre_commit_check=pre_commit_check,
+            require_no_blocking_wal=require_no_blocking_wal,
             event_type="STAGING_NOT_APPLICABLE",
         )
 

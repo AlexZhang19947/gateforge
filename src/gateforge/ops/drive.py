@@ -1,17 +1,24 @@
-"""Batch-3 autonomous drive loop (`gateforge drive <run_id> --until verify`).
+"""Batch-3/Batch-4 autonomous drive loop (`gateforge drive <run_id> --until ...`).
 
-Drives an existing run continuously across local, side-effect-free phases
-(SCOUT -> ROUTE_PRE_REVIEW -> IMPLEMENT -> VERIFY) with strict safety invariants:
-- `--until` is restricted to `scout|route_pre_review|implement|verify` (default: `verify`);
-  external PR / merge / staging / closeout writes are strictly forbidden.
+Drives an existing run continuously across local and external delivery phases:
+  SCOUT -> ROUTE_PRE_REVIEW -> IMPLEMENT -> VERIFY -> (open-pr) -> MERGE -> STAGING_VERIFY -> GATE_DONE
+
+Strict safety invariants:
+- `--until` accepts `scout|route_pre_review|implement|verify|pr|merge|staging|done`
+  (default: `verify` for backward compatibility). Direct progression to `closed` is forbidden.
+- `--until done` NEVER sets `human_confirmed=True` and NEVER transitions to `CLOSED`;
+  once `GATE_DONE` is reached, drive halts with `WAITING_HUMAN` / `PENDING_DONE` awaiting
+  explicit human `confirm_done(...)`.
 - Single effective driver enforced via exclusive SQLite driver lease (`drive:<run_id>`)
   plus `owner_epoch + expected_phase` CAS with in-transaction gate & WAL preconditions.
 - Immediately halts on WAITING_HUMAN / BLOCKED / UNKNOWN / TAKEN_OVER / HIGH_RISK_GATE /
-  pending or manual WAL / concurrent driver or epoch conflict / no-progress / max_steps.
-- `--until` can only shorten execution scope and can never bypass any gate.
-- CI evidence is strictly bound per candidate_id; stale CI results are never reused across
-  different candidates.
-- Local checks strip external-write credentials and block external write commands.
+  policy or production gate / pending or manual WAL / concurrent driver or epoch conflict /
+  no-progress / max_steps.
+- Waiting for CI or human approval NEVER holds the merge lock; entering the merge lock
+  re-verifies live remote `head_sha`, `base_branch`, live `approver`, Required CI, and lock TTL.
+- Every external mutation (`pr_create`, `pr_merge`) goes through `wal.py` strict idempotency
+  (`DISPATCHED`/`UNKNOWN`/`MANUAL_REQUIRED` never blind-redispatch).
+- CI evidence is strictly bound per candidate_id; local checks strip external credentials.
 """
 
 from __future__ import annotations
@@ -23,12 +30,20 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
+from gateforge.adapters.crossproof import CrossproofAdapterError
 from gateforge.contracts.schemas import ContractValidationError
 from gateforge.core.cas import RedactedCAS
-from gateforge.core.fsm import RunStateMachine, TransitionError
-from gateforge.core.locks import LEVEL_LOCAL_DB, LockContentionError
+from gateforge.core.fsm import PolicyGateError, RunStateMachine, TransitionError, check_branch_and_production_gate
+from gateforge.core.locks import (
+    LEVEL_LOCAL_DB,
+    DomainClaimRegistry,
+    LegacyOwnershipConflictError,
+    LockContentionError,
+    LockExpiredError,
+    OrderedLockManager,
+)
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import (
     BlockingWALError,
@@ -36,7 +51,21 @@ from gateforge.core.store import (
     EpochConflictError,
     PhaseConflictError,
 )
-from gateforge.core.wal import ExternalWAL
+from gateforge.core.wal import (
+    ExternalWAL,
+    WALManualRequiredError,
+    WALReconcileRequiredError,
+    WALStateConflictError,
+)
+from gateforge.ops.closeout import is_ready_for_human_done
+from gateforge.ops.merge_gate import (
+    ApprovalStaleError,
+    DeploymentMismatchError,
+    MergeGateError,
+    StagingVerifyOutcome,
+    evaluate_remote_merge_readiness,
+    execute_serial_merge,
+)
 from gateforge.ops.orchestrator import (
     _collect_git_facts,
     _commit_worktree_changes,
@@ -47,7 +76,12 @@ from gateforge.ops.orchestrator import (
     resolve_executor_timeout_seconds,
     select_adapter_for_slot,
 )
-from gateforge.ops.verify_and_pr import run_independent_verify
+from gateforge.ops.verify_and_pr import (
+    _extract_pr_number,
+    _resolve_base_branch,
+    open_pr_with_wal,
+    run_independent_verify,
+)
 from gateforge.routing.config import (
     ConfigError,
     default_config_root,
@@ -61,12 +95,25 @@ from gateforge.verification.pre_handoff import (
     run_local_checks,
 )
 
-ALLOWED_DRIVE_UNTIL: tuple[str, ...] = ("scout", "route_pre_review", "implement", "verify")
+ALLOWED_DRIVE_UNTIL: tuple[str, ...] = (
+    "scout",
+    "route_pre_review",
+    "implement",
+    "verify",
+    "pr",
+    "merge",
+    "staging",
+    "done",
+)
 _UNTIL_TO_PHASE: dict[str, str] = {
     "scout": "SCOUT",
     "route_pre_review": "ROUTE_PRE_REVIEW",
     "implement": "IMPLEMENT",
     "verify": "VERIFY",
+    "pr": "MERGE",
+    "merge": "MERGE",
+    "staging": "STAGING_VERIFY",
+    "done": "GATE_DONE",
 }
 _PHASE_ORDER: dict[str, int] = {
     "SCOUT": 0,
@@ -139,11 +186,11 @@ _FORBIDDEN_EXTERNAL_WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def normalize_drive_until(until: str | None) -> str:
-    """Validate and normalize `--until`; strictly forbids merge/staging/done/closed."""
+    """Validate and normalize `--until`; forbids direct progression to `closed` or unknown targets."""
     value = str(until if until is not None else "verify").strip().lower()
     if value not in _UNTIL_TO_PHASE:
         raise ValueError(
-            f"Unsupported --until target {until!r}; allowed in batch-3 drive: {list(ALLOWED_DRIVE_UNTIL)}"
+            f"Unsupported --until target {until!r}; allowed in drive: {list(ALLOWED_DRIVE_UNTIL)}"
         )
     return value
 
@@ -295,9 +342,11 @@ def _state_fingerprint(run: dict[str, Any]) -> tuple[Any, ...]:
         str(run.get("status") or ""),
         int(run.get("round") or 0),
         run.get("active_candidate_id"),
+        run.get("external_pr_number"),
         int(run.get("pre_handoff_retries") or 0),
         int(run.get("owner_epoch") or 0),
         phase_results.get("HIGH_RISK_GATE"),
+        phase_results.get("STAGING_VERIFY"),
     )
 
 
@@ -659,12 +708,35 @@ def drive_run_pipeline(
     waiver_reason: str | None = None,
     coder_adapter_override: Any = None,
     reviewer_adapter_override: Any = None,
+    verifier: str = "none",
+    crossproof_trace_dir: Path | None = None,
+    crossproof_xray_targets: Sequence[str] = (),
+    crossproof_xray_invariants: Sequence[str] = (),
+    crossproof_bin: str = "crossproof",
+    crossproof_timeout: float = 120.0,
+    crossproof_runner: Callable[..., Any] | None = None,
+    base_branch: str | None = None,
+    pr_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    remote_state_fn: Callable[[], dict[str, Any]] | None = None,
+    merge_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    staging_verify_fn: Callable[..., Any] | None = None,
+    approval_receipt: dict[str, Any] | None = None,
+    legacy_guard: Any = None,
+    human_prod_approved: bool = False,
+    human_hotfix_approved: bool = False,
+    merge_lock_ttl_seconds: float = 30.0,
+    clock_fn: Callable[[], float] | None = None,
     scout_fn: Callable[..., dict[str, Any] | None] | None = None,
     pre_review_fn: Callable[..., dict[str, Any] | None] | None = None,
     implement_fn: Callable[..., dict[str, Any] | None] | None = None,
     verify_fn: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
-    """Continuously drive an existing run up to `--until` (max: `verify`), with zero external PR/merge writes."""
+    """Continuously drive an existing run up to `--until`.
+
+    External stages (`pr`, `merge`, `staging`, `done`) enforce strict WAL idempotency,
+    lock-free CI/approval reconciliation, in-lock live remote verification, and mandatory
+    human confirmation halt at `GATE_DONE` (never setting `human_confirmed=True`).
+    """
     norm_until = normalize_drive_until(until)
     target_phase = _UNTIL_TO_PHASE[norm_until]
     target_order = _PHASE_ORDER[target_phase]
@@ -692,9 +764,10 @@ def drive_run_pipeline(
         wal = ExternalWAL(ro_store)
         halt_reason = _check_halt_reason(run=run, owner_epoch=int(run["owner_epoch"]), wal=wal)
         cur_order = _PHASE_ORDER.get(str(run["phase"]), 99)
+        all_drive_phases = ("SCOUT", "ROUTE_PRE_REVIEW", "IMPLEMENT", "VERIFY", "MERGE", "STAGING_VERIFY", "GATE_DONE")
         planned = [
             p
-            for p in ("SCOUT", "ROUTE_PRE_REVIEW", "IMPLEMENT", "VERIFY")
+            for p in all_drive_phases
             if _PHASE_ORDER[p] >= cur_order and _PHASE_ORDER[p] <= target_order
         ]
         return {
@@ -711,6 +784,8 @@ def drive_run_pipeline(
             "halt_reason": halt_reason,
             "planned_phases": [] if (halt_reason or cur_order > target_order) else planned,
             "max_steps": max_steps,
+            "verifier": verifier,
+            "human_confirmed": False,
         }
 
     store = ControlPlaneStore(st_root / "state.db")
@@ -989,17 +1064,564 @@ def drive_run_pipeline(
                             expected_owner_epoch=owner_epoch,
                             expected_candidate_id=str(active_cid) if active_cid is not None else None,
                             extra_pre_commit_check=_make_lease_only_guard(lease_key=lease_key, driver_id=driver_id),
+                            verifier=verifier,
+                            crossproof_trace_dir=crossproof_trace_dir,
+                            crossproof_xray_targets=crossproof_xray_targets,
+                            crossproof_xray_invariants=crossproof_xray_invariants,
+                            crossproof_bin=crossproof_bin,
+                            crossproof_timeout=crossproof_timeout,
+                            crossproof_runner=crossproof_runner,
                         )
                         step_record["action"] = "verify"
                         step_record["detail"] = {
                             "tribunal_decision": ver_res.get("tribunal_decision"),
                             "verdict_id": ver_res.get("verdict_id"),
                             "bound_candidate_id": ver_res.get("bound_candidate_id"),
+                            **(
+                                {"crossproof_evidence": ver_res.get("crossproof_evidence")}
+                                if ver_res.get("crossproof_evidence") is not None
+                                else {}
+                            ),
                         }
+
+                elif current_phase == "MERGE":
+                    if profile is None:
+                        stop_reason = "PROFILE_REQUIRED"
+                        error_message = f"PROFILE_REQUIRED: cannot verify merge/branch policy ({profile_error or 'profile unavailable'})"
+                        break
+
+                    repo_id = str(run["repo_id"])
+                    head_branch = str(run.get("branch_name") or "")
+                    if not head_branch:
+                        stop_reason = "BRANCH_NAME_REQUIRED"
+                        error_message = f"Run {run_id} has no branch_name; cannot open PR or merge"
+                        break
+                    resolved_base = _resolve_base_branch(profile=profile, run=run, base_branch=base_branch)
+                    task_kind = str(run.get("task_kind") or "feature")
+
+                    # Enforce branch & production gate before any PR/merge side effect.
+                    try:
+                        check_branch_and_production_gate(
+                            profile=profile,
+                            base_branch=resolved_base,
+                            head_branch=head_branch,
+                            task_kind=task_kind,
+                            human_prod_approved=human_prod_approved,
+                            human_hotfix_approved=human_hotfix_approved,
+                        )
+                    except PolicyGateError as exc:
+                        stop_reason = "WAITING_HUMAN"
+                        error_message = redact_text(str(exc))
+                        break
+
+                    # Step A: open-pr (WAL idempotent) if PR not yet created.
+                    pr_key = f"pr_create:{repo_id}:{head_branch}"
+                    existing_pr_op = wal.get_op_by_key(pr_key)
+                    if existing_pr_op is not None and existing_pr_op["state"] == "MANUAL_REQUIRED":
+                        stop_reason = "BLOCKED_BY_MANUAL_WAL"
+                        error_message = f"WAL op {pr_key} is in MANUAL_REQUIRED"
+                        break
+                    if existing_pr_op is not None and existing_pr_op["state"] in {
+                        "INTENT_RECORDED",
+                        "DISPATCHED",
+                        "UNKNOWN",
+                        "RECONCILE",
+                        "FAILED_SAFE",
+                    }:
+                        stop_reason = "PENDING_WAL_RECONCILE"
+                        error_message = f"WAL op {pr_key} is in state {existing_pr_op['state']}; reconcile before retry"
+                        break
+
+                    pr_already_open = run.get("external_pr_number") is not None or (
+                        existing_pr_op is not None and existing_pr_op["state"] == "CONFIRMED"
+                    )
+                    if not pr_already_open:
+                        if pr_dispatch_fn is None:
+                            stop_reason = "PR_DISPATCHER_REQUIRED"
+                            error_message = "pr_dispatch_fn is required to open PR in MERGE phase"
+                            break
+                        pr_res = open_pr_with_wal(
+                            run_id=run_id,
+                            state_root=st_root,
+                            profile=profile,
+                            pr_dispatch_fn=pr_dispatch_fn,
+                            base_branch=resolved_base,
+                            legacy_guard=legacy_guard,
+                            human_prod_approved=human_prod_approved,
+                            human_hotfix_approved=human_hotfix_approved,
+                            expected_owner_epoch=owner_epoch,
+                            pre_dispatch_tx_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                        )
+                        after_pr = store.get_run(run_id)
+                        step_record.update(
+                            {
+                                "action": "open_pr",
+                                "phase_after": after_pr["phase"],
+                                "status_after": after_pr["status"],
+                                "detail": {
+                                    "pr_number": pr_res.get("pr_number"),
+                                    "base_branch": resolved_base,
+                                    "head_branch": head_branch,
+                                    "wal_state": pr_res.get("state"),
+                                },
+                            }
+                        )
+                        steps.append(step_record)
+                        if norm_until == "pr":
+                            stop_reason = "UNTIL_REACHED"
+                            break
+                        continue
+
+                    # B4(2): Crash recovery when pr_create WAL is CONFIRMED but runs.external_pr_number was not persisted yet.
+                    if run.get("external_pr_number") is None and existing_pr_op is not None and existing_pr_op["state"] == "CONFIRMED":
+                        recovered_pr_num = _extract_pr_number(existing_pr_op.get("result"))
+                        if recovered_pr_num is not None:
+                            run = store.update_run_cas(
+                                run_id,
+                                owner_epoch,
+                                expected_phase="MERGE",
+                                require_no_blocking_wal=True,
+                                pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                                external_pr_number=recovered_pr_num,
+                                event_type="PR_CREATED_RECOVERED",
+                                event_payload={
+                                    "pr_number": recovered_pr_num,
+                                    "wal_op_id": existing_pr_op.get("op_id"),
+                                },
+                            )
+
+                    if norm_until == "pr":
+                        step_record.update(
+                            {
+                                "action": "pr_already_open",
+                                "phase_after": run["phase"],
+                                "status_after": run["status"],
+                                "detail": {"pr_number": run.get("external_pr_number")},
+                            }
+                        )
+                        steps.append(step_record)
+                        stop_reason = "UNTIL_REACHED"
+                        break
+
+                    # W1: Enforce legacy ownership guard even when PR was already open before this drive call.
+                    if legacy_guard is not None:
+                        legacy_kwargs: dict[str, Any] = {"repo_id": repo_id, "branch_name": head_branch}
+                        if run.get("external_pr_number") is not None:
+                            legacy_kwargs["pr_number"] = run.get("external_pr_number")
+                        legacy_guard.assert_not_legacy_owned(**legacy_kwargs)
+
+                    # Step B: Lock-free CI & approval reconciliation (never hold merge lock while waiting).
+                    active_cid = str(run.get("active_candidate_id") or "")
+                    handoffs = store.get_contracts(run_id, "execution_handoff.v1")
+                    if not active_cid or not handoffs:
+                        stop_reason = "CANDIDATE_REQUIRED"
+                        error_message = f"Run {run_id} lacks active_candidate_id or execution_handoff.v1 for MERGE"
+                        break
+                    head_sha = str((handoffs[-1].get("candidate") or {}).get("head_sha") or "")
+                    if not head_sha:
+                        stop_reason = "CANDIDATE_REQUIRED"
+                        error_message = f"Run {run_id} handoff lacks candidate.head_sha"
+                        break
+
+                    merge_key = f"merge:{repo_id}:{run_id}:{active_cid}"
+                    existing_merge_op = wal.get_op_by_key(merge_key)
+                    if existing_merge_op is not None and existing_merge_op["state"] == "MANUAL_REQUIRED":
+                        stop_reason = "BLOCKED_BY_MANUAL_WAL"
+                        error_message = f"WAL op {merge_key} is in MANUAL_REQUIRED"
+                        break
+                    if existing_merge_op is not None and existing_merge_op["state"] in {
+                        "INTENT_RECORDED",
+                        "DISPATCHED",
+                        "UNKNOWN",
+                        "RECONCILE",
+                        "FAILED_SAFE",
+                    }:
+                        stop_reason = "PENDING_WAL_RECONCILE"
+                        error_message = f"WAL op {merge_key} is in state {existing_merge_op['state']}; reconcile before retry"
+                        break
+
+                    # B4(1): Crash recovery when pr_merge WAL is already CONFIRMED — do not re-query merged PR or re-lock.
+                    if existing_merge_op is not None and existing_merge_op["state"] == "CONFIRMED":
+                        existing_merge_receipts = [
+                            r
+                            for r in store.list_receipts(run_id, "merge_receipt")
+                            if r.get("candidate_id") == active_cid
+                        ]
+                        if not existing_merge_receipts:
+                            store.add_receipt(
+                                run_id,
+                                owner_epoch,
+                                "merge_receipt",
+                                existing_merge_op.get("result") or {},
+                                candidate_id=active_cid,
+                            )
+                        DomainClaimRegistry(store).release_all(run_id)
+                        merge_op = existing_merge_op
+                    else:
+                        if remote_state_fn is None:
+                            stop_reason = "REMOTE_STATE_REQUIRED"
+                            error_message = "remote_state_fn is required for CI/approval reconciliation and in-lock merge verification"
+                            break
+                        if merge_dispatch_fn is None:
+                            stop_reason = "MERGE_DISPATCHER_REQUIRED"
+                            error_message = "merge_dispatch_fn is required to execute merge"
+                            break
+
+                        phase_results = run.get("phase_results") or {}
+                        is_high_risk = (run.get("track") == "heavy") or (phase_results.get("HIGH_RISK_GATE") is not None)
+                        pre_remote = remote_state_fn()
+                        readiness = evaluate_remote_merge_readiness(
+                            profile=profile,
+                            base_branch=resolved_base,
+                            head_branch=head_branch,
+                            task_kind=task_kind,
+                            expected_head_sha=head_sha,
+                            remote_state=pre_remote,
+                            is_high_risk=is_high_risk,
+                            human_prod_approved=human_prod_approved,
+                            human_hotfix_approved=human_hotfix_approved,
+                        )
+                        if not readiness.ready:
+                            step_record.update(
+                                {
+                                    "action": "merge_precheck_wait",
+                                    "phase_after": run["phase"],
+                                    "status_after": run["status"],
+                                    "detail": {"stop_reason": readiness.stop_reason, "reason": redact_text(readiness.reason)},
+                                }
+                            )
+                            steps.append(step_record)
+                            stop_reason = readiness.stop_reason
+                            error_message = redact_text(readiness.reason)
+                            break
+
+                        # Step C: Acquire merge lock, re-verify live remote truth inside lock, and execute WAL merge.
+                        eff_approval = dict(approval_receipt) if isinstance(approval_receipt, dict) else None
+                        if eff_approval is None:
+                            stored_approvals = [
+                                r.get("payload")
+                                for r in store.list_receipts(run_id, "approval_receipt")
+                                if r.get("candidate_id") == active_cid and isinstance(r.get("payload"), dict)
+                            ]
+                            if stored_approvals:
+                                eff_approval = dict(stored_approvals[-1])
+                            else:
+                                eff_approval = {
+                                    "candidate_id": active_cid,
+                                    "commit_id": head_sha,
+                                    "approver": pre_remote.get("approver"),
+                                    "source": "remote_reconcile",
+                                }
+
+                        contracts = store.get_contracts(run_id, "task_contract.v1")
+                        domain_ids = list((contracts[-1].get("shared_domains") or [])) if contracts else []
+                        locks_mgr = OrderedLockManager(store, clock_fn=clock_fn or time.monotonic)
+                        claims_reg = DomainClaimRegistry(store)
+
+                        merge_op = execute_serial_merge(
+                            store=store,
+                            wal=wal,
+                            locks=locks_mgr,
+                            claims=claims_reg,
+                            profile=profile,
+                            run_id=run_id,
+                            owner_epoch=owner_epoch,
+                            repo_id=repo_id,
+                            domain_ids=domain_ids,
+                            base_branch=resolved_base,
+                            head_branch=head_branch,
+                            task_kind=task_kind,
+                            active_candidate_id=active_cid,
+                            head_sha=head_sha,
+                            approval_receipt=eff_approval,
+                            merge_dispatch_fn=merge_dispatch_fn,
+                            remote_state_fn=remote_state_fn,
+                            is_high_risk=is_high_risk,
+                            human_prod_approved=human_prod_approved,
+                            human_hotfix_approved=human_hotfix_approved,
+                            lock_ttl_seconds=merge_lock_ttl_seconds,
+                            extra_pre_dispatch_check=_make_pre_commit_guard(
+                                run_id, lease_key=lease_key, driver_id=driver_id
+                            ),
+                        )
+
+                    staging_applicable = bool(profile.get("environments")) or (staging_verify_fn is not None)
+                    if staging_applicable:
+                        fsm.transition(
+                            run_id,
+                            owner_epoch,
+                            phase="STAGING_VERIFY",
+                            status="READY",
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                            event_type="MERGE_COMPLETED",
+                            event_payload={"wal_op_id": merge_op.get("op_id"), "candidate_id": active_cid},
+                        )
+                    else:
+                        fsm.mark_staging_not_applicable(
+                            run_id,
+                            owner_epoch,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                        )
+
+                    after_merge = store.get_run(run_id)
+                    step_record.update(
+                        {
+                            "action": "merge",
+                            "phase_after": after_merge["phase"],
+                            "status_after": after_merge["status"],
+                            "detail": {
+                                "wal_state": merge_op.get("state"),
+                                "staging_applicable": staging_applicable,
+                                "merge_result": merge_op.get("result"),
+                            },
+                        }
+                    )
+                    steps.append(step_record)
+                    if norm_until == "merge":
+                        stop_reason = "UNTIL_REACHED"
+                        break
+                    if not staging_applicable and norm_until == "staging":
+                        stop_reason = "UNTIL_REACHED"
+                        break
+                    if not staging_applicable and norm_until == "done":
+                        stop_reason = str(after_merge["status"])
+                        break
+                    continue
+
+                elif current_phase == "STAGING_VERIFY":
+                    # B2: Fail closed when profile cannot be loaded and no explicit staging_verify_fn was supplied.
+                    if profile is None and staging_verify_fn is None:
+                        stop_reason = "PROFILE_REQUIRED"
+                        error_message = (
+                            f"PROFILE_REQUIRED: cannot determine staging environments ({profile_error or 'profile unavailable'})"
+                        )
+                        break
+
+                    staging_applicable = (bool(profile.get("environments")) if profile else False) or (
+                        staging_verify_fn is not None
+                    )
+                    if not staging_applicable:
+                        fsm.mark_staging_not_applicable(
+                            run_id,
+                            owner_epoch,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                        )
+                        after_st = store.get_run(run_id)
+                        step_record.update(
+                            {
+                                "action": "staging_not_applicable",
+                                "phase_after": after_st["phase"],
+                                "status_after": after_st["status"],
+                            }
+                        )
+                        steps.append(step_record)
+                        if norm_until == "staging":
+                            stop_reason = "UNTIL_REACHED"
+                            break
+                        if norm_until == "done":
+                            stop_reason = str(after_st["status"])
+                            break
+                        continue
+
+                    if staging_verify_fn is None:
+                        stop_reason = "STAGING_VERIFIER_REQUIRED"
+                        error_message = "staging_verify_fn is required when staging environments are configured"
+                        break
+
+                    active_cid = run.get("active_candidate_id")
+                    merge_receipts = store.list_receipts(run_id, "merge_receipt")
+                    latest_merge = merge_receipts[-1] if merge_receipts else None
+                    try:
+                        raw_outcome = staging_verify_fn(run=run, store=store, merge_receipt=latest_merge)
+                    except DeploymentMismatchError as exc:
+                        results = dict(run.get("phase_results") or {})
+                        results["STAGING_VERIFY"] = "FAILED"
+                        store.add_receipt(
+                            run_id,
+                            owner_epoch,
+                            "staging_verify_receipt",
+                            {"status": "FAILED", "reason": redact_text(str(exc))},
+                            candidate_id=str(active_cid) if active_cid else None,
+                        )
+                        fsm.transition(
+                            run_id,
+                            owner_epoch,
+                            phase="STAGING_VERIFY",
+                            status="BLOCKED",
+                            phase_results=results,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                            event_type="STAGING_VERIFY_MISMATCH",
+                            event_payload={"reason": redact_text(str(exc))},
+                        )
+                        after_st = store.get_run(run_id)
+                        step_record.update(
+                            {"action": "staging_verify", "phase_after": after_st["phase"], "status_after": after_st["status"]}
+                        )
+                        steps.append(step_record)
+                        stop_reason = "BLOCKED"
+                        error_message = redact_text(str(exc))
+                        break
+
+                    if isinstance(raw_outcome, StagingVerifyOutcome):
+                        st_status = raw_outcome.status.strip().upper()
+                        st_reason = raw_outcome.reason
+                        st_receipt = dict(raw_outcome.deployment_receipt)
+                    elif isinstance(raw_outcome, dict):
+                        st_status = str(raw_outcome.get("status") or "FAILED").strip().upper()
+                        st_reason = str(raw_outcome.get("reason") or "")
+                        st_receipt = dict(raw_outcome.get("deployment_receipt") or raw_outcome)
+                    else:
+                        stop_reason = "STAGING_VERIFY_INVALID_OUTCOME"
+                        error_message = "staging_verify_fn must return StagingVerifyOutcome or dict"
+                        break
+
+                    receipt_payload = redact_obj({"status": st_status, "reason": st_reason, **st_receipt})
+                    store.add_receipt(
+                        run_id,
+                        owner_epoch,
+                        "staging_verify_receipt",
+                        receipt_payload,
+                        candidate_id=str(active_cid) if active_cid else None,
+                    )
+
+                    results = dict(run.get("phase_results") or {})
+                    if st_status == "NOT_APPLICABLE":
+                        fsm.mark_staging_not_applicable(
+                            run_id,
+                            owner_epoch,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                        )
+                    elif st_status == "PASSED":
+                        results["STAGING_VERIFY"] = "PASSED"
+                        fsm.transition(
+                            run_id,
+                            owner_epoch,
+                            phase="GATE_DONE",
+                            status="WAITING_HUMAN",
+                            phase_results=results,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                            event_type="STAGING_VERIFY_PASSED",
+                            event_payload={"reason": redact_text(st_reason)},
+                        )
+                    elif st_status == "SUPERSEDED":
+                        results["STAGING_VERIFY"] = "SUPERSEDED"
+                        fsm.transition(
+                            run_id,
+                            owner_epoch,
+                            phase="STAGING_VERIFY",
+                            status="SUPERSEDED",
+                            phase_results=results,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                            event_type="STAGING_VERIFY_SUPERSEDED",
+                            event_payload={"reason": redact_text(st_reason)},
+                        )
+                    else:
+                        results["STAGING_VERIFY"] = "FAILED"
+                        fsm.transition(
+                            run_id,
+                            owner_epoch,
+                            phase="STAGING_VERIFY",
+                            status="BLOCKED",
+                            phase_results=results,
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                            event_type="STAGING_VERIFY_FAILED",
+                            event_payload={"reason": redact_text(st_reason)},
+                        )
+
+                    after_st = store.get_run(run_id)
+                    step_record.update(
+                        {
+                            "action": "staging_verify",
+                            "phase_after": after_st["phase"],
+                            "status_after": after_st["status"],
+                            "detail": {"staging_status": st_status, "reason": redact_text(st_reason)},
+                        }
+                    )
+                    steps.append(step_record)
+                    if st_status in {"PASSED", "NOT_APPLICABLE"}:
+                        if norm_until == "staging":
+                            stop_reason = "UNTIL_REACHED"
+                            break
+                        if norm_until == "done":
+                            stop_reason = str(after_st["status"])
+                            break
+                    else:
+                        stop_reason = str(after_st["status"])
+                        error_message = redact_text(st_reason) or f"staging verification {st_status}"
+                        break
+
+                elif current_phase == "GATE_DONE":
+                    # Iron rule: `--until done` NEVER sets human_confirmed=True and NEVER closes the run.
+                    ready_for_done, ready_reason = is_ready_for_human_done(
+                        store=store, wal=wal, run_id=run_id
+                    )
+                    if run["status"] not in {"WAITING_HUMAN", "PENDING_DONE"}:
+                        fsm.transition(
+                            run_id,
+                            owner_epoch,
+                            phase="GATE_DONE",
+                            status="WAITING_HUMAN",
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
+                            event_type="DRIVE_GATE_DONE_WAITING_HUMAN",
+                            event_payload={"ready_for_human_done": ready_for_done, "reason": redact_text(ready_reason)},
+                        )
+                    after_gd = store.get_run(run_id)
+                    step_record.update(
+                        {
+                            "action": "gate_done_wait_human",
+                            "phase_after": after_gd["phase"],
+                            "status_after": after_gd["status"],
+                            "detail": {
+                                "ready_for_human_done": ready_for_done,
+                                "reason": redact_text(ready_reason),
+                                "human_confirmed": False,
+                            },
+                        }
+                    )
+                    steps.append(step_record)
+                    stop_reason = str(after_gd["status"])
+                    break
                 else:
                     stop_reason = "ALREADY_PAST_UNTIL"
                     break
 
+            except WALManualRequiredError as exc:
+                stop_reason = "BLOCKED_BY_MANUAL_WAL"
+                error_message = redact_text(str(exc))
+                break
+            except (WALReconcileRequiredError, WALStateConflictError) as exc:
+                stop_reason = "PENDING_WAL_RECONCILE"
+                error_message = redact_text(str(exc))
+                break
+            except (PolicyGateError,) as exc:
+                stop_reason = "WAITING_HUMAN"
+                error_message = redact_text(str(exc))
+                break
+            except (ApprovalStaleError, MergeGateError) as exc:
+                stop_reason = "REMOTE_STATE_DRIFT"
+                error_message = redact_text(str(exc))
+                break
+            except LegacyOwnershipConflictError as exc:
+                stop_reason = "LEGACY_OWNERSHIP_CONFLICT"
+                error_message = redact_text(str(exc))
+                break
+            except CrossproofAdapterError as exc:
+                stop_reason = "CROSSPROOF_VERIFY_FAILED"
+                error_message = redact_text(str(exc))
+                break
+            except LockExpiredError as exc:
+                stop_reason = "LOCK_EXPIRED"
+                error_message = redact_text(str(exc))
+                break
             except LockContentionError as exc:
                 stop_reason = "CONCURRENT_DRIVER"
                 error_message = redact_text(str(exc))
@@ -1054,11 +1676,25 @@ def drive_run_pipeline(
 
     final_run = store.get_run(run_id)
     # Final gate check before declaring ok=True.
+    # Allow `UNTIL_REACHED` when `--until merge` or `--until staging` legitimately landed in GATE_DONE (WAITING_HUMAN)
+    # without any blocking WAL, epoch conflict, or pending HIGH_RISK_GATE.
     final_halt = _check_halt_reason(run=final_run, owner_epoch=owner_epoch, wal=wal)
-    if final_halt is not None and stop_reason in {"UNTIL_REACHED", "ALREADY_PAST_UNTIL"}:
+    expected_gate_done_halt = (
+        norm_until in {"merge", "staging"}
+        and final_run["phase"] == "GATE_DONE"
+        and final_run["status"] in {"WAITING_HUMAN", "PENDING_DONE"}
+        and (final_run.get("phase_results") or {}).get("HIGH_RISK_GATE") != "WAITING_HUMAN"
+        and not wal.list_manual_required(run_id)
+        and not wal.list_pending_reconcile(run_id)
+        and int(final_run["owner_epoch"]) == owner_epoch
+    )
+    if final_halt is not None and stop_reason in {"UNTIL_REACHED", "ALREADY_PAST_UNTIL"} and not expected_gate_done_halt:
         stop_reason = final_halt
 
     ok = stop_reason in {"UNTIL_REACHED", "ALREADY_PAST_UNTIL"}
+    awaiting_human_done = (
+        final_run["phase"] == "GATE_DONE" and final_run["status"] in {"WAITING_HUMAN", "PENDING_DONE"}
+    )
     return redact_obj(
         {
             "ok": ok,
@@ -1071,7 +1707,10 @@ def drive_run_pipeline(
             "owner_epoch": int(final_run["owner_epoch"]),
             "round": int(final_run.get("round") or 0),
             "active_candidate_id": final_run.get("active_candidate_id"),
+            "external_pr_number": final_run.get("external_pr_number"),
             "stop_reason": stop_reason,
+            "awaiting_human_confirmation": awaiting_human_done,
+            "human_confirmed": False,
             "steps_executed": len(steps),
             "max_steps": max_steps,
             "steps": steps,

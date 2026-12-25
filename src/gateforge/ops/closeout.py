@@ -167,6 +167,20 @@ def _validate_closeout_preconditions(
     return run
 
 
+def is_ready_for_human_done(
+    *,
+    store: ControlPlaneStore,
+    wal: ExternalWAL,
+    run_id: str,
+) -> tuple[bool, str]:
+    """Read-only check whether a run in GATE_DONE satisfies all closeout preconditions for human confirmation."""
+    try:
+        _validate_closeout_preconditions(store=store, wal=wal, run_id=run_id)
+    except CloseoutPreconditionError as exc:
+        return False, str(exc)
+    return True, "ready_for_human_confirmation"
+
+
 def confirm_done(
     *,
     store: ControlPlaneStore,

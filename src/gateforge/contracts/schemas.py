@@ -265,6 +265,19 @@ def validate_verification_verdict(data: dict[str, Any]) -> dict[str, Any]:
     if triage["category"] == "UNKNOWN" and decision == "UPHELD":
         raise ContractValidationError("ci_triage.category == UNKNOWN cannot produce tribunal_decision == UPHELD")
 
+    # Failed or unconfirmed explicit Crossproof post-verification evidence can never yield UPHELD (fail-closed).
+    cp_ev = data.get("crossproof_evidence")
+    if cp_ev is not None:
+        if not isinstance(cp_ev, dict):
+            raise ContractValidationError("crossproof_evidence must be an object when present")
+        cp_failed = (
+            cp_ev.get("ok") is False
+            or str(cp_ev.get("status") or "").strip().lower() == "failed"
+            or (str(cp_ev.get("mode") or "").strip().lower() == "crossproof" and cp_ev.get("ok") is not True)
+        )
+        if cp_failed and decision == "UPHELD":
+            raise ContractValidationError("Failed or unconfirmed crossproof_evidence cannot produce tribunal_decision == UPHELD")
+
     return data
 
 

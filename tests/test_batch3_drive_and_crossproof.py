@@ -188,9 +188,11 @@ class TestBatch3Drive(unittest.TestCase):
                 wal_count = conn.execute("SELECT COUNT(*) FROM wal_ops WHERE run_id = ?", ("run_full",)).fetchone()[0]
             self.assertEqual(wal_count, 0)
 
-    def test_drive_until_shortens_scope_and_rejects_external_phases(self) -> None:
-        with self.assertRaises(ValueError):
-            normalize_drive_until("merge")
+    def test_drive_until_shortens_scope_and_rejects_closed_or_unknown_phases(self) -> None:
+        self.assertEqual(normalize_drive_until("merge"), "merge")
+        self.assertEqual(normalize_drive_until("pr"), "pr")
+        self.assertEqual(normalize_drive_until("staging"), "staging")
+        self.assertEqual(normalize_drive_until("done"), "done")
         with self.assertRaises(ValueError):
             normalize_drive_until("staging_verify")
         with self.assertRaises(ValueError):
@@ -353,10 +355,10 @@ class TestBatch3Drive(unittest.TestCase):
             self.assertTrue(payload["dry_run"])
             self.assertEqual(payload["planned_phases"], ["SCOUT", "ROUTE_PRE_REVIEW", "IMPLEMENT", "VERIFY"])
 
-            # Passing --until merge must fail at CLI argparse boundary.
+            # Passing --until closed must fail at CLI argparse boundary.
             err = io.StringIO()
             with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
-                main(["--state-root", str(state_root), "drive", "run_cli", "--until", "merge"])
+                main(["--state-root", str(state_root), "drive", "run_cli", "--until", "closed"])
             self.assertEqual(cm.exception.code, 2)
 
     def test_drive_rejects_same_epoch_concurrent_driver_and_single_handoff(self) -> None:

@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from gateforge.core.fsm import PolicyGateError, check_branch_and_production_gate
+from gateforge.core.fsm import HALTING_STATUSES, PolicyGateError, check_branch_and_production_gate
 from gateforge.core.locks import DomainClaimRegistry, OrderedLockManager
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.wal import ExternalWAL
@@ -106,6 +106,111 @@ def _validate_approval_policy(
             )
 
 
+@dataclass(frozen=True)
+class RemoteMergeReadiness:
+    ready: bool
+    stop_reason: str  # READY | WAITING_CI | WAITING_HUMAN | POLICY_GATE_BLOCKED | REMOTE_STATE_DRIFT
+    reason: str
+    remote_state: dict[str, Any]
+
+
+def evaluate_remote_merge_readiness(
+    *,
+    profile: dict[str, Any],
+    base_branch: str,
+    head_branch: str,
+    task_kind: str,
+    expected_head_sha: str,
+    remote_state: dict[str, Any],
+    is_high_risk: bool,
+    human_prod_approved: bool = False,
+    human_hotfix_approved: bool = False,
+) -> RemoteMergeReadiness:
+    """Lock-free remote PR reconciliation before entering the merge lock.
+
+    Ensures callers never hold merge locks while waiting on CI or human approval.
+    """
+    if not isinstance(remote_state, dict):
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="REMOTE_STATE_DRIFT",
+            reason="remote_state_fn must return a dict of live remote PR facts",
+            remote_state={},
+        )
+
+    try:
+        check_branch_and_production_gate(
+            profile=profile,
+            base_branch=base_branch,
+            head_branch=head_branch,
+            task_kind=task_kind,
+            human_prod_approved=human_prod_approved,
+            human_hotfix_approved=human_hotfix_approved,
+        )
+    except PolicyGateError as exc:
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="WAITING_HUMAN",
+            reason=str(exc),
+            remote_state=dict(remote_state),
+        )
+
+    remote_head = str(remote_state.get("head_sha") or "")
+    if remote_head != expected_head_sha:
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="REMOTE_STATE_DRIFT",
+            reason=f"Remote head_sha {remote_head!r} != candidate head_sha {expected_head_sha!r}",
+            remote_state=dict(remote_state),
+        )
+
+    remote_base = str(remote_state.get("base_branch") or "")
+    if remote_base != base_branch:
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="REMOTE_STATE_DRIFT",
+            reason=f"Remote base_branch {remote_base!r} != expected base_branch {base_branch!r}",
+            remote_state=dict(remote_state),
+        )
+
+    if remote_state.get("required_ci_passed") is not True:
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="WAITING_CI",
+            reason=f"Required CI not passing (required_ci_passed={remote_state.get('required_ci_passed')!r})",
+            remote_state=dict(remote_state),
+        )
+
+    try:
+        _validate_approval_policy(
+            profile=profile,
+            approval_receipt={},
+            remote_state=remote_state,
+            is_high_risk=is_high_risk,
+        )
+    except PolicyGateError as exc:
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="WAITING_HUMAN",
+            reason=str(exc),
+            remote_state=dict(remote_state),
+        )
+    except MergeGateError as exc:
+        return RemoteMergeReadiness(
+            ready=False,
+            stop_reason="WAITING_HUMAN",
+            reason=str(exc),
+            remote_state=dict(remote_state),
+        )
+
+    return RemoteMergeReadiness(
+        ready=True,
+        stop_reason="READY",
+        reason="remote CI and approval policy satisfied",
+        remote_state=dict(remote_state),
+    )
+
+
 def execute_serial_merge(
     *,
     store: ControlPlaneStore,
@@ -129,6 +234,7 @@ def execute_serial_merge(
     human_prod_approved: bool = False,
     human_hotfix_approved: bool = False,
     lock_ttl_seconds: float = 30.0,
+    extra_pre_dispatch_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Perform pre-checks outside lock, then acquire short lock bundle and re-verify live remote truth inside lock."""
     if remote_state_fn is None:
@@ -157,6 +263,10 @@ def execute_serial_merge(
         )
     if run.get("status") == "WAITING_HUMAN":
         raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: cannot merge while run status is WAITING_HUMAN")
+    if run.get("status") in HALTING_STATUSES:
+        raise MergeGateError(
+            f"Cannot merge while run status is halting ({run.get('status')!r})"
+        )
     db_candidate_id = run.get("active_candidate_id")
     if db_candidate_id != active_candidate_id:
         raise ApprovalStaleError(
@@ -237,6 +347,10 @@ def execute_serial_merge(
                 )
             if row["status"] == "WAITING_HUMAN":
                 raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: run entered WAITING_HUMAN before merge dispatch")
+            if row["status"] in HALTING_STATUSES:
+                raise MergeGateError(
+                    f"In-tx merge gate rejected: run entered halting status {row['status']!r}"
+                )
             if row["active_candidate_id"] != active_candidate_id:
                 raise ApprovalStaleError(
                     f"In-tx candidate drift: requested {active_candidate_id!r} != live {row['active_candidate_id']!r}"
@@ -255,6 +369,8 @@ def execute_serial_merge(
                 remote_state=remote,
                 is_high_risk=live_high_risk,
             )
+            if extra_pre_dispatch_check is not None:
+                extra_pre_dispatch_check(conn)
 
         # Atomically verify lock validity, live candidate, phase, and high-risk policy
         # inside the WAL INTENT_RECORDED -> DISPATCHED transaction.

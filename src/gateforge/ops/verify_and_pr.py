@@ -18,17 +18,28 @@ import re
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from gateforge.adapters.base import EngineInvocationResult
+from gateforge.adapters.crossproof import (
+    CrossproofAdapterError,
+    CrossproofUnavailableError,
+    detect_crossproof,
+    resolve_latest_trace_dir,
+    run_crossproof_verify,
+    run_crossproof_xray,
+)
 from gateforge.core.fsm import RunStateMachine, check_branch_and_production_gate
-from gateforge.core.store import ControlPlaneStore
+from gateforge.core.redactor import redact_obj, redact_text
+from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.routing.policy import RoutingPolicyError, verify_actual_model
 from gateforge.verification.grounding import evaluate_finding_grounding
 from gateforge.verification.triage import classify_ci_failure
 from gateforge.verification.tribunal import build_verdict, detect_code_oscillation
+
+VALID_VERIFY_VERIFIERS = frozenset({"none", "auto", "crossproof"})
 
 
 class VerifyGitError(RuntimeError):
@@ -215,6 +226,169 @@ def _latest_contract(store: ControlPlaneStore, run_id: str, schema_version: str)
     return contracts[-1]
 
 
+def _normalize_verify_verifier(verifier: str | None) -> str:
+    mode = str(verifier if verifier is not None else "none").strip().lower()
+    if mode not in VALID_VERIFY_VERIFIERS:
+        raise ValueError(
+            f"Unsupported verifier mode {verifier!r}; allowed: {sorted(VALID_VERIFY_VERIFIERS)}"
+        )
+    return mode
+
+
+def _run_post_verify_crossproof(
+    *,
+    verifier: str,
+    repo_root: Path,
+    task_contract: dict[str, Any],
+    crossproof_trace_dir: Path | None = None,
+    crossproof_xray_targets: Sequence[str] = (),
+    crossproof_xray_invariants: Sequence[str] = (),
+    crossproof_bin: str = "crossproof",
+    crossproof_timeout: float = 120.0,
+    crossproof_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any] | None:
+    """Optional one-way Crossproof post-verification (`verify --offline` / `xray` + `.trace/` fingerprint).
+
+    - `none`: disabled (returns None).
+    - `auto`: skips gracefully with `status='skipped_unavailable'` when `crossproof` CLI is absent,
+      or `status='skipped_no_trace'` when neither trace_dir nor xray targets exist; fails closed on
+      execution/timeout/parse errors or failed verification when executed.
+    - `crossproof`: strictly fail-closed on missing CLI, missing trace/targets, timeout, abnormal exit,
+      parse errors, or verification failure.
+    """
+    mode = _normalize_verify_verifier(verifier)
+    if mode == "none":
+        return None
+
+    if crossproof_runner is None:
+        avail = detect_crossproof(crossproof_bin)
+        if not avail.available:
+            if mode == "auto":
+                return redact_obj(
+                    {
+                        "mode": "auto",
+                        "used": "none",
+                        "status": "skipped_unavailable",
+                        "ok": None,
+                        "reason": avail.reason,
+                    }
+                )
+            raise CrossproofUnavailableError(
+                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+            )
+
+    xray_targets = tuple(str(t).strip() for t in (crossproof_xray_targets or ()) if str(t).strip())
+    xray_invariants = tuple(str(i).strip() for i in (crossproof_xray_invariants or ()) if str(i).strip())
+
+    xray_result = None
+    if xray_targets:
+        xray_result = run_crossproof_xray(
+            targets=xray_targets,
+            cwd=repo_root,
+            invariants=xray_invariants,
+            timeout_seconds=crossproof_timeout,
+            executable=crossproof_bin,
+            runner=crossproof_runner,
+        )
+
+    # Resolve target `.trace/<run_id>` directory for offline hash-chain verification.
+    resolved_trace: Path | None = None
+    if crossproof_trace_dir is not None:
+        raw_t = Path(crossproof_trace_dir)
+        if raw_t.is_absolute():
+            resolved_trace = raw_t
+        elif raw_t.is_dir():
+            resolved_trace = raw_t.resolve()
+        else:
+            resolved_trace = (repo_root / raw_t).resolve()
+    elif xray_result is not None and xray_result.trace_dir:
+        raw_t = Path(xray_result.trace_dir)
+        resolved_trace = raw_t if raw_t.is_absolute() else (repo_root / raw_t)
+    else:
+        dec_ev = task_contract.get("decision_evidence")
+        if isinstance(dec_ev, dict) and dec_ev.get("trace_dir"):
+            raw_t = Path(str(dec_ev["trace_dir"]))
+            cand_t = raw_t if raw_t.is_absolute() else (repo_root / raw_t)
+            if cand_t.is_dir():
+                resolved_trace = cand_t
+        if resolved_trace is None:
+            resolved_trace = resolve_latest_trace_dir(repo_root)
+
+    if resolved_trace is None and xray_result is None:
+        if mode == "auto":
+            return redact_obj(
+                {
+                    "mode": "auto",
+                    "used": "none",
+                    "status": "skipped_no_trace",
+                    "ok": None,
+                    "reason": "no_trace_dir_or_xray_targets",
+                }
+            )
+        raise CrossproofAdapterError(
+            "CROSSPROOF_TRACE_REQUIRED: explicit --verifier crossproof requires --crossproof-trace-dir, "
+            "an existing .trace/<run_id>/ directory, or --crossproof-xray-target"
+        )
+
+    verify_result = None
+    if resolved_trace is not None:
+        if crossproof_runner is None and not resolved_trace.is_dir():
+            raise CrossproofAdapterError(
+                redact_text(f"CROSSPROOF_TRACE_NOT_FOUND: {resolved_trace}")
+            )
+        verify_result = run_crossproof_verify(
+            trace_dir=resolved_trace,
+            cwd=repo_root,
+            offline=True,
+            timeout_seconds=crossproof_timeout,
+            executable=crossproof_bin,
+            runner=crossproof_runner,
+        )
+
+    overall_ok = True
+    if xray_result is not None and not xray_result.ok:
+        overall_ok = False
+    if verify_result is not None and not verify_result.ok:
+        overall_ok = False
+
+    trace_fingerprint: dict[str, Any] = {}
+    if verify_result is not None:
+        trace_fingerprint = {
+            "run_id": verify_result.run_id,
+            "trace_dir": verify_result.trace_dir,
+            "log_sha256": verify_result.log_sha256,
+            "sanitization_attestation_sha256": verify_result.sanitization_attestation_sha256,
+            "manifest_sha256": verify_result.trace_summary.get("manifest_sha256", ""),
+            "events_sha256": verify_result.trace_summary.get("events_sha256", ""),
+            "events_tail_sha256": verify_result.trace_summary.get("events_tail_sha256", ""),
+            "events_count": verify_result.trace_summary.get("events_count", 0),
+            "cas_blob_count": verify_result.trace_summary.get("cas_blob_count", 0),
+        }
+    elif xray_result is not None:
+        trace_fingerprint = {
+            "run_id": xray_result.run_id,
+            "trace_dir": xray_result.trace_dir,
+            "manifest_sha256": xray_result.trace_summary.get("manifest_sha256", ""),
+            "events_sha256": xray_result.trace_summary.get("events_sha256", ""),
+            "events_tail_sha256": xray_result.trace_summary.get("events_tail_sha256", ""),
+            "events_count": xray_result.trace_summary.get("events_count", 0),
+            "cas_blob_count": xray_result.trace_summary.get("cas_blob_count", 0),
+        }
+
+    evidence: dict[str, Any] = {
+        "mode": mode,
+        "used": "crossproof",
+        "status": "passed" if overall_ok else "failed",
+        "ok": overall_ok,
+        "trace_fingerprint": trace_fingerprint,
+    }
+    if verify_result is not None:
+        evidence["verify"] = verify_result.to_dict()
+    if xray_result is not None:
+        evidence["xray"] = xray_result.to_dict()
+    return redact_obj(evidence)
+
+
 def run_independent_verify(
     *,
     run_id: str,
@@ -228,8 +402,16 @@ def run_independent_verify(
     expected_owner_epoch: int | None = None,
     expected_candidate_id: str | None = None,
     extra_pre_commit_check: Callable[[Any], None] | None = None,
+    verifier: str = "none",
+    crossproof_trace_dir: Path | None = None,
+    crossproof_xray_targets: Sequence[str] = (),
+    crossproof_xray_invariants: Sequence[str] = (),
+    crossproof_bin: str = "crossproof",
+    crossproof_timeout: float = 120.0,
+    crossproof_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
+    verifier_mode = _normalize_verify_verifier(verifier)
     if ci_exit_code is None or isinstance(ci_exit_code, bool):
         raise ValueError(
             "ci_exit_code must be explicitly provided from observed CI execution; optimistic default=0 is forbidden"
@@ -247,8 +429,6 @@ def run_independent_verify(
     run = store.get_run(run_id)
     live_epoch = int(run["owner_epoch"])
     if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
-        from gateforge.core.store import EpochConflictError
-
         raise EpochConflictError(
             f"Run {run_id} owner_epoch mismatch: expected {expected_owner_epoch}, live {live_epoch}"
         )
@@ -370,6 +550,18 @@ def run_independent_verify(
         triggered_by_infra_rerun=(triage.category == "INFRA_FLAKY"),
     )
 
+    crossproof_evidence = _run_post_verify_crossproof(
+        verifier=verifier_mode,
+        repo_root=repo_root,
+        task_contract=task_contract,
+        crossproof_trace_dir=crossproof_trace_dir,
+        crossproof_xray_targets=crossproof_xray_targets,
+        crossproof_xray_invariants=crossproof_xray_invariants,
+        crossproof_bin=crossproof_bin,
+        crossproof_timeout=crossproof_timeout,
+        crossproof_runner=crossproof_runner,
+    )
+
     round_num = int(handoff.get("round") or run.get("round") or 1)
     changed_files = list((handoff.get("control_plane_facts") or {}).get("changed_files") or [])
     verdict = build_verdict(
@@ -383,6 +575,7 @@ def run_independent_verify(
         total_files=len(changed_files),
         reviewed_files=len(changed_files),
         batched=False,
+        crossproof_evidence=crossproof_evidence,
     )
 
     fsm = RunStateMachine(store)
@@ -392,23 +585,26 @@ def run_independent_verify(
         verdict,
         extra_pre_commit_check=extra_pre_commit_check,
     )
-    return {
-        "ok": True,
-        "run_id": run_id,
-        "phase": updated_run["phase"],
-        "status": updated_run["status"],
-        "track": updated_run["track"],
-        "round": verdict["round"],
-        "bound_candidate_id": verdict["bound_candidate_id"],
-        "tribunal_decision": verdict["tribunal_decision"],
-        "verdict_id": verdict["verdict_id"],
-        "verdict": verdict,
-        "findings": verdict["findings"],
-        "ci_triage": verdict["ci_triage"],
-        "oscillation_detected": verdict["oscillation_detected"],
-        "model_verification": verification_payload,
-        "run": updated_run,
-    }
+    return redact_obj(
+        {
+            "ok": True,
+            "run_id": run_id,
+            "phase": updated_run["phase"],
+            "status": updated_run["status"],
+            "track": updated_run["track"],
+            "round": verdict["round"],
+            "bound_candidate_id": verdict["bound_candidate_id"],
+            "tribunal_decision": verdict["tribunal_decision"],
+            "verdict_id": verdict["verdict_id"],
+            "verdict": verdict,
+            "findings": verdict["findings"],
+            "ci_triage": verdict["ci_triage"],
+            "oscillation_detected": verdict["oscillation_detected"],
+            "crossproof_evidence": crossproof_evidence,
+            "model_verification": verification_payload,
+            "run": updated_run,
+        }
+    )
 
 
 def _resolve_base_branch(
@@ -464,13 +660,20 @@ def open_pr_with_wal(
     legacy_guard: Any = None,
     human_prod_approved: bool = False,
     human_hotfix_approved: bool = False,
+    expected_owner_epoch: int | None = None,
+    pre_dispatch_tx_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Create a PR through the external WAL with ownership and branch/prod gates."""
     st_root = Path(state_root)
     store = ControlPlaneStore(st_root / "state.db")
     wal = ExternalWAL(store)
     run = store.get_run(run_id)
-    epoch = int(run["owner_epoch"])
+    live_epoch = int(run["owner_epoch"])
+    if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
+        raise EpochConflictError(
+            f"Run {run_id} owner_epoch mismatch: expected {expected_owner_epoch}, live {live_epoch}"
+        )
+    epoch = int(expected_owner_epoch) if expected_owner_epoch is not None else live_epoch
 
     repo_id = str(run["repo_id"])
     branch_name = run.get("branch_name")
@@ -518,6 +721,7 @@ def open_pr_with_wal(
         idempotency_key=f"pr_create:{repo_id}:{branch_name}",
         request=request,
         dispatch_fn=pr_dispatch_fn,
+        pre_dispatch_tx_check=pre_dispatch_tx_check,
     )
 
     pr_number = _extract_pr_number(op.get("result"))
@@ -526,6 +730,7 @@ def open_pr_with_wal(
         updated_run = store.update_run_cas(
             run_id,
             epoch,
+            pre_commit_check=pre_dispatch_tx_check,
             external_pr_number=pr_number,
             event_type="PR_CREATED",
             event_payload={
