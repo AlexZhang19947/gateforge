@@ -170,10 +170,11 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
             parsed, end_idx = decoder.raw_decode(text, idx)
         except (json.JSONDecodeError, ValueError):
             if ch == "[":
-                # Distinguish prose bracket tags like "[review]" from truncated JSON arrays like "[{...":
-                rest = text[idx + 1 :].lstrip()
-                if not rest or rest[0] not in '{["':
-                    idx += 1
+                # Only skip an explicitly closed prose tag like "[review]" or "[INFO]"
+                # (contains no JSON delimiters ',', '{', '[', '"').
+                tag_match = re.match(r"^\[[A-Za-z0-9_.\- /:]+\]", text[idx:])
+                if tag_match is not None:
+                    idx += tag_match.end()
                     continue
             raise ReviewerOutputParseError(
                 "Reviewer output contains truncated or malformed JSON; failing closed"
