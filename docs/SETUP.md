@@ -10,7 +10,7 @@ Replace the 3 `<placeholders>` below and send this prompt to **Antigravity, Orca
 
 ```text
 Please install and configure GateForge for my project without adding any personal files to my repository:
-1. Install GateForge from https://github.com/AlexZhang19947/gateforge (Python >= 3.10, zero runtime deps).
+1. Install GateForge from `main` (`pip install git+https://github.com/AlexZhang19947/gateforge.git@main`; Python >= 3.10, zero runtime deps, includes post-v1.9.0 `drive`, `status --reconcile`, and `--verifier crossproof`).
 2. Run `gateforge init --project <my-project>` to auto-detect my installed CLIs/hosts.
 3. Update `~/.config/gateforge/models.json` to match my subscriptions:
    - My subscriptions / agents: <e.g., Codex + OpenCode / Claude Code only / Orca + Antigravity>
@@ -42,20 +42,19 @@ Copy and fill in the `<placeholders>` below when starting real work:
 Use GateForge for project `<my-project>` to implement Issue #<N> (<brief goal>):
 1. Run `gateforge run --project <my-project> --repo <repo-key> --gh-issue <N> --goal "<goal>" --dry-run` first and show me the track, target base branch (`target_base_branch`), issue claim status, model slots, and lock plan.
 2. Wait for my confirmation before running with `--execute` (passing `--gh-issue <N>` automatically claims the GitHub Assignee and posts an idempotent linkback comment).
-3. After implementation, run `gateforge verify` (independent evidence-only review) and `gateforge open-pr <run_id> --execute` (uses `default_base_branch` from profile, or pass `--base-branch <branch>`), then stop and report the PR URL + verdict to me (do not merge yet).
+3. After implementation, run `gateforge verify <run_id> --ci-exit-code <N> [--verifier none|auto|crossproof]` (independent evidence-only review) and `gateforge open-pr <run_id> --execute` (defaults to `--dry-run`; uses `default_base_branch` from profile, or pass `--base-branch <branch>`), or continuously advance via `gateforge drive <run_id> --until pr` (note: `--until done` halts at `GATE_DONE` awaiting explicit human confirmation), then stop and report the PR URL + verdict to me (do not merge yet).
 ```
 
 ### B. Start from a rough idea or architecture trade-off (Stage 0)
 ```text
-Before writing any code, run `gateforge discuss --project <my-project> --topic "<idea or RFC question>"` so multiple model families blind-review the design in isolation.
-Summarize the consensus, blockers, and blind spots for me. Once I approve, run `gateforge promote` to turn it into a task contract.
+Before writing any code, run `gateforge discuss --topic "<idea or RFC question>" --write-rfc [--verifier none|auto|crossproof]` so multiple model families blind-review the design in isolation (optionally backed by Crossproof `decide`).
+Summarize the consensus, blockers, and blind spots for me. Once I approve, run `gateforge promote <rfc_id> --project <my-project> --repo <repo-id>` to turn it into a task contract.
 ```
 
-### C. Pause for manual edits, resume after crash, or close out
-- **Take over manually**: *"Run `gateforge takeover <run_id>` so I can edit the worktree directly."*
-- **Hand back to GateForge**: *"I finished my edits — run `gateforge handback <run_id>` and continue verification."*
+### C. Inspect orphans, recover after crash, or hand off to human gates
+- **Read-only orphan reconciliation**: *"Run `gateforge status --reconcile` to inspect PIDs, worktrees, and WAL entries without mutating `state.db` or deleting worktrees."*
 - **Recover after interruption**: *"Run `gateforge resume <run_id>` to reconcile WAL state and continue."*
-- **Close out after merge/staging**: *"Run `gateforge confirm-done <run_id>` after verifying the deployment receipt."*
+- **Human takeover / handback / final closeout**: Control-plane state-machine operations (`takeover`, `handback`, `confirm_done`) preserve `owner_epoch` fencing and keep `GATE_DONE -> CLOSED` strictly human-confirmed (`drive --until done` stops at `WAITING_HUMAN`).
 
 ---
 

@@ -19,16 +19,17 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
   `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] --dry-run`
 - **Start live isolated-worktree delivery run** (only when explicitly authorized; `--gh-issue <N>` auto-claims Assignee + posts idempotent linkback via WAL):
   `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
-- **Independent verification & WAL PR creation**:
-  `gateforge verify <run_id> [--dry-run]`
-  `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)
-- **Inspect / recover / stop runs**:
-  `gateforge status [--project <project>]`
+- **Independent verification, continuous drive & WAL PR creation**:
+  `gateforge verify <run_id> --ci-exit-code <code> [--verifier none|auto|crossproof] [--dry-run]`
+  `gateforge drive <run_id> [--until scout|route_pre_review|implement|verify|pr|merge|staging|done] [--ci-exit-code <code>] [--verifier none|auto|crossproof] [--dry-run]` (`--until done` halts at `GATE_DONE` awaiting explicit human confirmation)
+  `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to `--dry-run` and profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)
+- **Inspect / reconcile / recover / stop runs**:
+  `gateforge status [--project <project>] [--reconcile]` (`--reconcile` is strictly read-only orphan inspection)
   `gateforge resume <run_id>`
   `gateforge abort <run_id> --reason "<reason>"`
   `gateforge supersede <run_id> --by <new_run_id>`
 - **Stage 0 blind RFC discussion & contract promotion**:
-  `gateforge discuss --topic "<topic>" [--write-rfc]`
+  `gateforge discuss --topic "<topic>" [--write-rfc] [--verifier none|auto|crossproof] [--must ...] [--forbid ...] [--anchor ...]`
   `gateforge promote <rfc_id> --project <project> --repo <repo>`
 - **Quota calibration**:
   `gateforge quota reset <pool>`

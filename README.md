@@ -86,25 +86,51 @@ Install [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) into your agent
 
 ### Option B: Terminal CLI (macOS / Linux / Windows)
 ```bash
-pip install git+https://github.com/AlexZhang19947/gateforge.git@v1.9.0
+# Install latest main (includes post-v1.9.0 Batch 1–4 commands & safety hardening)
+pip install git+https://github.com/AlexZhang19947/gateforge.git@main
+# Or pin the older v1.9.0 tag (does not include `drive`, `status --reconcile`, or `--verifier crossproof`):
+# pip install git+https://github.com/AlexZhang19947/gateforge.git@v1.9.0
+
 gateforge init --project my-app       # auto-detects local agents & prints Next Steps
 gateforge doctor --project my-app     # checks Python, CLIs, models.json & profile
 gateforge run --project my-app --goal "Fix validation" --dry-run
 gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
+> **Note on `main` vs `v1.9.0`**: The `v1.9.0` tag predates Batch 1–4. Install from `@main` to get `gateforge drive`, `gateforge status --reconcile`, optional Crossproof verification (`--verifier {none,auto,crossproof}` on `discuss` / `verify` / `drive`), and the hardened safety foundation.
+
+### CLI Command Reference (`cli.py`)
+
+| Command | Purpose & Safety Boundaries |
+| :--- | :--- |
+| `gateforge init --project <id>` / `doctor [--project <id>]` | Auto-detect local agents, write external `~/.config/gateforge/` templates (zero repo pollution), and verify Python/CLIs/config. |
+| `gateforge discuss --topic "<q>" [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...]` | Stage 0 blind RFC discussion. Optional Crossproof `decide` pre-check (`none` default; `auto` uses Crossproof if installed; `crossproof` fails closed on missing binary/timeout/contract error). |
+| `gateforge promote <rfc_id> --project <id> --repo <repo>` | Promote approved RFC items into `task_contract.v1` JSON. |
+| `gateforge run --project <id> --goal "<g>" [--repo <k>] [--gh-issue <N>] [--tier S\|M\|L] [--risk normal\|high] [--timeout <sec>] (--dry-run \| --execute)` | Zero-side-effect plan preview (`--dry-run`) or live isolated-worktree delivery run (`--execute`) with WAL-backed issue claim/linkback. |
+| `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | Continuously drive an existing run across local & external phases (default `--until verify`). **`--until done` halts at `GATE_DONE` (`WAITING_HUMAN` / `PENDING_DONE`)** — never auto-sets `human_confirmed=True` or enters `CLOSED`. Enforces exclusive SQLite driver lease (`drive:<run_id>`), never holds merge lock while waiting for CI/approval, and re-verifies live remote `head_sha`, `base_branch`, approver, Required CI, and lock TTL before merging. |
+| `gateforge verify <run_id> --ci-exit-code <N> [--ci-log-file <path>] [--verifier {none,auto,crossproof}] [--crossproof-trace-dir <dir>] [--crossproof-xray-target <path>] [--dry-run]` | Run independent prose-stripped `VERIFY` tribunal (live runs require explicit `--ci-exit-code`; no optimistic default). Optional Crossproof `verify --offline` / `xray` post-verification (`crossproof` fails closed). |
+| `gateforge open-pr <run_id> [--dry-run \| --execute] [--base-branch <br>] [--title ...] [--body ...] [--human-prod-approved] [--human-hotfix-approved]` | Defaults to `--dry-run` (zero remote writes or WAL mutations). `--execute` dispatches idempotent PR creation via External WAL and enforces branch/production gates. |
+| `gateforge status [--project <id>] [--reconcile]` | List runs in `state.db`. `--reconcile` runs **read-only orphan reconciliation** (inspects PIDs, worktrees, and WAL without mutating `state.db` or deleting worktrees). |
+| `gateforge resume <run_id>` / `abort <run_id>` / `supersede <run_id> --by <id>` | Reconcile pending external WAL entries on recovery, or terminate/replace an active run and release locks/claims. |
+| `gateforge shadow-eval --project <id> --repo <k> [--base <ref>] [--head HEAD]` | Read-only git diff audit (high-risk paths, test-tampering guard, secret redaction, CI triage). |
+| `gateforge quota reset <pool>` / `quota hint <pool>=<pct>` | Manage model pool cooldowns and quota hints. |
+
 > **Next step →** Agent setup prompt template, 4 subscription recipes, and Windows notes: **[`docs/SETUP.md`](docs/SETUP.md)**.
 
 ---
 
-## Failure-Path Acceptance Matrix (A01-A29)
+## Safety Foundation & Failure-Path Acceptance Matrix (A01-A29)
 
-Every core invariant is verified offline via fault-injection in [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) (**77 tests passing** across Python 3.10 / 3.11 / 3.12):
-- **WAL & Crash Recovery (A01, A02, A17)** · **Locks & `owner_epoch` Fencing (A03–A05, A26, A28)** · **Candidate & Deployment Integrity (A06–A09, A20, A25)** · **Adversarial Guardrails & Fail-Closed Checks (A10–A15, A19, A21, A22, A27, A29)**.
+Every core invariant is verified offline via fault-injection in `tests/` (**139 tests passing** across Python 3.10 / 3.11 / 3.12, including [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py)):
+- **Atomic Control Plane & WAL (A01, A02, A17)**: Single-transaction SQLite verdict/lease commits, `owner_epoch + expected_phase` CAS fencing, and strict External WAL idempotency (`DISPATCHED`/`UNKNOWN`/`MANUAL_REQUIRED` never blind-redispatch).
+- **Ordered Locks & Concurrency Safety (A03–A05, A26, A28)**: Exclusive per-run driver lease (`drive:<run_id>`), short-lease ordered locks, zero lock-holding during CI/approval waits, and `status --reconcile` read-only orphan inspection.
+- **Candidate, CI & Deployment Integrity (A06–A09, A20, A25)**: Per-`candidate_id` CI binding, live remote `head_sha`/approver/CI re-verification at merge entry, and hard-locked `production_gate: mandatory_human`.
+- **Adversarial Guardrails & Fail-Closed Checks (A10–A15, A19, A21, A22, A27, A29)**: Credential-stripped local checks, mandatory `Redactor` before CAS/disk writes, fail-closed `verify_actual_model`, and fail-closed Crossproof contract validation.
 
 ## Roadmap & Ecosystem
 
 - **v1.8 – v1.9 (Shipped)**: Zero-dep SQLite WAL core, dual-engine adapters, `shadow-eval`, `run --execute` / `verify` / `open-pr`, Stage 0 `discuss` / `promote`, and container-isolated counterexample sandbox.
+- **`main` (Post-v1.9.0, Batch 1–4 Hardening & Closure)**: Hardened safety foundation (atomic verdict/lease, track timeouts, `status --reconcile`, WAL/FSM/gate hardening), continuous `gateforge drive --until ...` with mandatory human `GATE_DONE` halt, and optional zero-awareness Crossproof adapter (`--verifier {none,auto,crossproof}` on `discuss`, `verify`, and `drive`).
 - **External Companion (Shipped)**: [**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) — read-only GitHub Issue triage + maintainer `gateforge:approved` delivery trigger.
 - **v2.0 (Next)**: Offline forensic HTML dashboard & empirical telemetry reviews.
 

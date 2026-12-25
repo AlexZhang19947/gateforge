@@ -86,25 +86,51 @@ flowchart LR
 
 ### 方式 B：终端 CLI（macOS / Linux / Windows）
 ```bash
-pip install git+https://github.com/AlexZhang19947/gateforge.git@v1.9.0
+# 安装最新 main（包含 v1.9.0 之后的 Batch 1–4 新增命令与安全底座加固）
+pip install git+https://github.com/AlexZhang19947/gateforge.git@main
+# 或固定安装旧版 v1.9.0 标签（不含 `drive`、`status --reconcile` 与 `--verifier crossproof`）：
+# pip install git+https://github.com/AlexZhang19947/gateforge.git@v1.9.0
+
 gateforge init --project my-app       # 自动探测本机智能体并打印 Next Steps
 gateforge doctor --project my-app     # 检查 Python、CLI、models.json 与 profile
 gateforge run --project my-app --goal "修复边界校验" --dry-run
 gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
+> **`main` 与 `v1.9.0` 差异说明**：`v1.9.0` 标签早于 Batch 1–4 演进。如需使用 `gateforge drive`、`gateforge status --reconcile`、`discuss` / `verify` / `drive` 的可选 Crossproof 校验（`--verifier {none,auto,crossproof}`）以及安全底座加固，请直接从 `@main` 安装。
+
+### CLI 核心命令速查（对齐 `cli.py`）
+
+| 命令 | 用途与安全边界 |
+| :--- | :--- |
+| `gateforge init --project <id>` / `doctor [--project <id>]` | 自动探测本机智能体，在外置 `~/.config/gateforge/` 生成配置（业务仓零污染），并自检 Python / CLI / 配置合法性。 |
+| `gateforge discuss --topic "<q>" [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...]` | Stage 0 跨家族盲审。支持可选 Crossproof `decide` 预审（默认 `none`；`auto` 探测可用时触发；`crossproof` 在缺失二进制/超时/契约异常时 fail-closed）。 |
+| `gateforge promote <rfc_id> --project <id> --repo <repo>` | 将拍板的 RFC 项转为 `task_contract.v1` JSON。 |
+| `gateforge run --project <id> --goal "<g>" [--repo <k>] [--gh-issue <N>] [--tier S\|M\|L] [--risk normal\|high] [--timeout <sec>] (--dry-run \| --execute)` | 零副作用预演（`--dry-run`）或在隔离 worktree 启动真实交付（`--execute`），支持 WAL 保护的 Issue 认领与幂等 linkback。 |
+| `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | 连续驱动已有 run 推进本地与外部阶段（默认 `--until verify`）。**`--until done` 仅推进至 `GATE_DONE` 并强制停在 `WAITING_HUMAN` / `PENDING_DONE`**，绝不自动置 `human_confirmed=True` 或直接进入 `CLOSED`。通过 SQLite 独占 lease（`drive:<run_id>`）防并发双驱动；等 CI/人工审批绝不持有 merge 锁；入锁前重新核验远端 live `head_sha`、`base_branch`、approver、Required CI 与锁 TTL。 |
+| `gateforge verify <run_id> --ci-exit-code <N> [--ci-log-file <path>] [--verifier {none,auto,crossproof}] [--crossproof-trace-dir <dir>] [--crossproof-xray-target <path>] [--dry-run]` | 独立纯证据 `VERIFY` 裁判（实时校验必须显式传 `--ci-exit-code`，不做乐观默认）。可选接 Crossproof `verify --offline` / `xray` 事后取证（`crossproof` 模式下 fail-closed）。 |
+| `gateforge open-pr <run_id> [--dry-run \| --execute] [--base-branch <br>] [--title ...] [--body ...] [--human-prod-approved] [--human-hotfix-approved]` | 默认 `--dry-run`（零远端写入、零 WAL 变更）；`--execute` 经外部 WAL 幂等创建 PR，并强制执行分支与生产门禁校验。 |
+| `gateforge status [--project <id>] [--reconcile]` | 查看 `state.db` 中的运行记录。`--reconcile` 执行**纯只读孤儿对账**（检查 PID、worktree 与 WAL 状态，绝不修改 `state.db` 或删除 worktree）。 |
+| `gateforge resume <run_id>` / `abort <run_id>` / `supersede <run_id> --by <id>` | 崩溃后回读远端对账待决 WAL 记录，或中止/替换活跃 run 并释放锁与声明。 |
+| `gateforge shadow-eval --project <id> --repo <k> [--base <ref>] [--head HEAD]` | 纯只读 git diff 审计（高危路径、测试防篡改、密钥脱敏与 CI 分诊）。 |
+| `gateforge quota reset <pool>` / `quota hint <pool>=<pct>` | 管理模型池冷却状态与额度水位提示。 |
+
 > **下一步 →** 智能体配置填空模板、4 套订阅抄作业配方与 Windows 说明见 **[`docs/SETUP.zh-CN.md`](docs/SETUP.zh-CN.md)**。
 
 ---
 
-## 失败路径验收矩阵 A01-A29
+## 安全底座与失败路径验收矩阵 A01-A29
 
-全部核心不变量均在 [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py) 中离线故障注入验证（Python 3.10 / 3.11 / 3.12 **77 项测试全绿**）：
-- **WAL 与崩溃恢复（A01, A02, A17）** · **全序锁与 `owner_epoch` 栅栏（A03–A05, A26, A28）** · **候选与部署完整性（A06–A09, A20, A25）** · **对抗护栏与 Fail-Closed 校验（A10–A15, A19, A21, A22, A27, A29）**。
+全部核心不变量均在 `tests/` 中离线故障注入验证（Python 3.10 / 3.11 / 3.12 **139 项测试全绿**，含 [`tests/test_acceptance_matrix.py`](tests/test_acceptance_matrix.py)）：
+- **原子控制面与外部 WAL（A01, A02, A17）**：裁决与租约单事务提交、`owner_epoch + expected_phase` CAS 栅栏，外部副作用 WAL 严格幂等（`DISPATCHED` / `UNKNOWN` / `MANUAL_REQUIRED` 绝不盲目重发）。
+- **全序短租约锁与并发隔离（A03–A05, A26, A28）**：单 run 独占驱动 lease（`drive:<run_id>`）、等待 CI/人工审批不持 merge 锁，以及 `status --reconcile` 纯只读孤儿对账。
+- **候选、CI 与部署完整性（A06–A09, A20, A25）**：CI 证据严格按 `candidate_id` 绑定、合入锁内重新校验远端实时 `head_sha` / approver / CI，生产门禁硬锁 `mandatory_human`。
+- **对抗护栏与 Fail-Closed 校验（A10–A15, A19, A21, A22, A27, A29）**：本地自检剥离外部凭据、落盘前强制 `Redactor` 脱敏、fail-closed `verify_actual_model` 与 Crossproof 契约严校验。
 
 ## 路线图与生态
 
 - **v1.8 – v1.9（已完成）**：零依赖 SQLite WAL 底座、双引擎适配器、`shadow-eval`、`run --execute` / `verify` / `open-pr`、Stage 0 `discuss` / `promote` 与容器隔离反例沙箱。
+- **`main`（v1.9.0 之后，Batch 1–4 安全加固与闭环）**：安全底座加固（原子 verdict/lease、轨道超时、`status --reconcile`、WAL/FSM/门禁校验）、连续驱动 `gateforge drive --until ...`（至 `GATE_DONE` 强制停等人工确认）以及零侵入可选 Crossproof 适配器（`discuss` / `verify` / `drive` 支持 `--verifier {none,auto,crossproof}`）。
 - **独立生态外挂（已发布）**：[**GateForge Intake**](https://github.com/AlexZhang19947/gateforge-intake) —— 全自动只读 GitHub Issue 侦察 + 维护者 `gateforge:approved` 标签授权触发交付。
 - **v2.0（下一阶段）**：单文件离线取证仪表盘与基于真实样本的能效复盘。
 

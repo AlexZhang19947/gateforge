@@ -10,7 +10,7 @@
 
 ```text
 请帮我安装并配置 GateForge，不要往我的业务仓库里添加任何个人配置文件：
-1. 从 https://github.com/AlexZhang19947/gateforge 安装 GateForge（Python >= 3.10，零第三方运行时依赖）。
+1. 从 `main` 安装 GateForge（`pip install git+https://github.com/AlexZhang19947/gateforge.git@main`；Python >= 3.10，零第三方运行时依赖，包含 v1.9.0 之后新增的 `drive`、`status --reconcile` 与 `--verifier crossproof`）。
 2. 运行 `gateforge init --project <你的项目名>` 自动探测我本机已安装的智能体与 CLI。
 3. 按我的实际订阅更新 `~/.config/gateforge/models.json`：
    - 我拥有的订阅/智能体：<例如：Codex + OpenCode / 仅 Claude Code / Orca + Antigravity + Codex>
@@ -42,20 +42,19 @@
 请用 GateForge 推进项目 `<你的项目名>` 的 Issue #<编号>（<一句话目标>）：
 1. 先执行 `gateforge run --project <你的项目名> --repo <仓库键名> --gh-issue <编号> --goal "<目标>" --dry-run`，把判定的轨道、PR 目标分支（`target_base_branch`）、Issue 认领防撞车状态、模型槽位和锁检查结果发给我看。
 2. 等我确认后再加 `--execute` 在隔离 worktree 中正式执行（带上 `--gh-issue <编号>` 会在开工时自动认领 GitHub Assignee 并发送幂等认领评论）。
-3. 编码完成后自动跑 `gateforge verify`（纯证据独立审查）和 `gateforge open-pr <run_id> --execute`（默认取 profile 里的 `default_base_branch`，也可显式传 `--base-branch <分支>`），把 PR 链接和审查裁决汇报给我（先不要合并）。
+3. 编码完成后跑 `gateforge verify <run_id> --ci-exit-code <N> [--verifier none|auto|crossproof]`（纯证据独立审查）和 `gateforge open-pr <run_id> --execute`（默认 `--dry-run`，`--execute` 取 profile 里的 `default_base_branch` 或 `--base-branch <分支>`），或用 `gateforge drive <run_id> --until pr` 连续推进（注意：`--until done` 停在 `GATE_DONE` 等待人工显式确认），把 PR 链接和审查裁决汇报给我（先不要合并）。
 ```
 
 ### B. 模糊想法 / 架构方案先跨家族盲审（Stage 0）
 ```text
-先不要写代码，请用 `gateforge discuss --project <你的项目名> --topic "<想法或技术方案>"` 让多个不同家族模型彼此隔离盲审。
-把共识点、阻塞反对意见和盲区整理给我；我拍板后再用 `gateforge promote` 转成正式任务契约。
+先不要写代码，请用 `gateforge discuss --topic "<想法或技术方案>" --write-rfc [--verifier none|auto|crossproof]` 让多个不同家族模型彼此隔离盲审（可选接 Crossproof `decide` 预审）。
+把共识点、阻塞反对意见和盲区整理给我；我拍板后再用 `gateforge promote <rfc_id> --project <你的项目名> --repo <repo-id>` 转成正式任务契约。
 ```
 
-### C. 人工接管、崩溃续跑与 Done 关单
-- **随时接管手改**：*“执行 `gateforge takeover <run_id>`，暂停流水线让我手改几行。”*
-- **无损交还继续**：*“我改完了，执行 `gateforge handback <run_id>` 交还给 GateForge 继续验证。”*
+### C. 孤儿对账、崩溃续跑与人工门禁交接
+- **纯只读孤儿对账**：*“执行 `gateforge status --reconcile`，检查 PID、worktree 与 WAL 状态（不改 `state.db`、不删 worktree）。”*
 - **断网/重启恢复**：*“执行 `gateforge resume <run_id>` 对账 WAL 状态并续跑。”*
-- **终审关单**：*“核对合并与部署回显无误后，执行 `gateforge confirm-done <run_id>`。”*
+- **人工接管、交还与终审关单**：控制面状态机提供 `takeover`、`handback` 与 `confirm_done` 原语，保持 `owner_epoch` 栅栏并将 `GATE_DONE -> CLOSED` 严格锁定为人工确认（`drive --until done` 到达 `GATE_DONE` 后自动停在 `WAITING_HUMAN`）。
 
 ---
 
