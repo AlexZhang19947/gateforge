@@ -285,8 +285,9 @@ def make_task_contract(
     depends_on: list[str] | None = None,
     issue_refs: dict[str, Any] | None = None,
     api_contract_diff: dict[str, Any] | None = None,
+    decision_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    doc = {
+    doc: dict[str, Any] = {
         "schema_version": "task_contract.v1",
         "run_id": run_id,
         "created_at": utc_now_iso(),
@@ -305,4 +306,6 @@ def make_task_contract(
         "issue_refs": issue_refs or {"closes": False},
         "api_contract_diff": api_contract_diff,
     }
+    if decision_evidence is not None:
+        doc["decision_evidence"] = decision_evidence
     return validate_task_contract(doc)

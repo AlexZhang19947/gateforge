@@ -10,15 +10,18 @@ from pathlib import Path
 from typing import Any
 
 from gateforge import __version__
+from gateforge.adapters.crossproof import CrossproofAdapterError
 from gateforge.adapters.integrations.github import GitHubClient, resolve_github_token
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.discuss import (
+    build_rfc_with_verifier,
     make_rfc_skeleton,
     promote_rfc_to_task_contracts,
     write_rfc_artifact,
 )
 from gateforge.ops.doctor import run_doctor
+from gateforge.ops.drive import ALLOWED_DRIVE_UNTIL, DEFAULT_MAX_STEPS, drive_run_pipeline
 from gateforge.ops.issue_sync import check_issue_claim_status
 from gateforge.ops.orchestrator import (
     resolve_executor_timeout_seconds,
@@ -342,6 +345,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_discuss = sub.add_parser("discuss", help="Stage 0 blind multi-family RFC discussion")
     p_discuss.add_argument("--topic", required=True)
     p_discuss.add_argument("--write-rfc", action="store_true", help="Persist RFC artifact under <state_root>/rfcs")
+    p_discuss.add_argument(
+        "--verifier",
+        default="none",
+        choices=["none", "auto", "crossproof"],
+        help="Optional pre-implementation decision verifier (default: none; crossproof fails closed if unavailable)",
+    )
+    p_discuss.add_argument("--tier", default="M", choices=["S", "M", "L"])
+    p_discuss.add_argument("--must", action="append", default=[], help="Hard MUST requirement for verifier (repeatable)")
+    p_discuss.add_argument("--forbid", action="append", default=[], help="Hard FORBID boundary for verifier (repeatable)")
+    p_discuss.add_argument("--anchor", action="append", default=[], help="Workspace path anchor for verifier (repeatable)")
+    p_discuss.add_argument("--repo-path", type=Path, default=None, help="Optional read-only repository path for verifier")
+    p_discuss.add_argument("--crossproof-bin", default="crossproof", help="Path or name of crossproof executable")
+    p_discuss.add_argument("--crossproof-timeout", type=float, default=300.0, help="Crossproof decide timeout in seconds")
+
+    p_drive = sub.add_parser(
+        "drive",
+        help="Continuously drive an existing run across local phases up to --until (max: verify, zero external PR/merge writes)",
+    )
+    p_drive.add_argument("run_id")
+    p_drive.add_argument(
+        "--until",
+        default="verify",
+        choices=list(ALLOWED_DRIVE_UNTIL),
+        help="Target stop phase (default: verify; strictly limited to local phases without external writes)",
+    )
+    p_drive.add_argument("--repo", type=Path, default=None, help="Override repository or worktree path")
+    p_drive.add_argument(
+        "--ci-exit-code",
+        type=int,
+        default=None,
+        help="Observed CI command exit code for VERIFY triage (required when driving through VERIFY)",
+    )
+    p_drive.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
+    p_drive.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
+    p_drive.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS, help="Safety cap on drive loop steps")
+    p_drive.add_argument("--timeout", type=float, default=None, help="Override executor timeout in seconds")
+    p_drive.add_argument("--dry-run", action="store_true", help="Preview drive plan with zero side effects")
 
     p_promote = sub.add_parser("promote", help="Promote approved RFC items into task_contract.v1 JSON")
     p_promote.add_argument("rfc_id")
@@ -552,15 +592,53 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "discuss":
         state_root = args.state_root or default_state_root()
         try:
-            artifact = make_rfc_skeleton(topic=args.topic)
-        except ValueError as exc:
+            artifact = build_rfc_with_verifier(
+                topic=args.topic,
+                verifier=args.verifier,
+                tier=args.tier,
+                repo_path=args.repo_path,
+                must=tuple(args.must or ()),
+                forbid=tuple(args.forbid or ()),
+                anchors=tuple(args.anchor or ()),
+                crossproof_bin=args.crossproof_bin,
+                crossproof_timeout=args.crossproof_timeout,
+            )
+        except (ValueError, CrossproofAdapterError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
-            return 2
+            return 2 if isinstance(exc, ValueError) else 1
         if args.write_rfc:
             path = write_rfc_artifact(artifact=artifact, state_root=state_root)
             artifact = {**artifact, "rfc_path": str(path)}
         print(json.dumps(artifact, indent=2, sort_keys=True))
         return 0
+
+    if args.command == "drive":
+        state_root = args.state_root or default_state_root()
+        ci_log_text = args.ci_log_text or ""
+        if args.ci_log_file is not None:
+            try:
+                ci_log_text = Path(args.ci_log_file).read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                print(json.dumps({"ok": False, "error": f"Cannot read CI log file: {exc}"}), file=sys.stderr)
+                return 1
+        try:
+            result = drive_run_pipeline(
+                run_id=args.run_id,
+                until=args.until,
+                state_root=state_root,
+                config_root=config_root,
+                repo_path=args.repo,
+                ci_exit_code=args.ci_exit_code,
+                ci_log_text=ci_log_text,
+                max_steps=args.max_steps,
+                dry_run=bool(args.dry_run),
+                timeout_seconds=args.timeout,
+            )
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result.get("ok") else 1
 
     if args.command == "promote":
         state_root = args.state_root or default_state_root()

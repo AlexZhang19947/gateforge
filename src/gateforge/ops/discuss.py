@@ -14,14 +14,22 @@ import json
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
+from gateforge.adapters.crossproof import (
+    CrossproofAdapterError,
+    CrossproofDecideResult,
+    CrossproofUnavailableError,
+    detect_crossproof,
+    run_crossproof_decide,
+)
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import utc_now_iso
 from gateforge.ops.orchestrator import select_adapter_for_slot
 
 APPROVED_STATUSES = frozenset({"approved", "accepted", "ready", "promote", "promoted"})
+VALID_VERIFIERS = frozenset({"none", "auto", "crossproof"})
 
 
 def _rfc_path(state_root: Path, rfc_id: str) -> Path:
@@ -265,6 +273,250 @@ def _dedupe_extend(target: list[Any], values: Any) -> None:
             target.append(item)
 
 
+def _normalize_verifier_mode(verifier: str | None) -> str:
+    mode = str(verifier if verifier is not None else "none").strip().lower()
+    if mode not in VALID_VERIFIERS:
+        raise ValueError(f"Unsupported verifier mode {verifier!r}; allowed: {sorted(VALID_VERIFIERS)}")
+    return mode
+
+
+def _build_acceptance_criteria_from_crossproof(
+    *,
+    obligations: Sequence[dict[str, Any]],
+    candidate: dict[str, Any],
+    fallback_topic: str,
+) -> list[dict[str, Any]]:
+    acs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    witnesses = candidate.get("witnesses") or {}
+
+    for idx, ob in enumerate(obligations):
+        oid = str(ob.get("oid") or f"AC-{idx + 1}").strip()
+        kind = str(ob.get("kind") or "").strip()
+        stmt = str(ob.get("statement") or ob.get("text") or "").strip()
+        if not stmt:
+            continue
+        desc = f"[{kind}] {stmt}" if kind else stmt
+        wit = witnesses.get(oid) if isinstance(witnesses, dict) else None
+        if isinstance(wit, dict):
+            falsifier = str(wit.get("falsifier") or "").strip()
+            if falsifier:
+                desc = f"{desc} (falsifier: {falsifier})"
+        ac_id = oid if oid not in seen_ids else f"{oid}-{idx + 1}"
+        seen_ids.add(ac_id)
+        acs.append({"id": ac_id, "desc": desc, "verify_type": "automated"})
+
+    probe = str(candidate.get("falsification_probe") or "").strip()
+    if probe:
+        acs.append(
+            {
+                "id": f"AC-PROBE-{candidate.get('cid') or 'WIN'}",
+                "desc": f"Falsification probe: {probe}",
+                "verify_type": "automated",
+            }
+        )
+
+    if not acs:
+        acs.append(
+            {
+                "id": "AC-1",
+                "desc": f"Deliver and verify: {candidate.get('title') or fallback_topic}",
+                "verify_type": "automated",
+            }
+        )
+    return acs
+
+
+def _format_rejected_counterexamples(result: CrossproofDecideResult) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for cand in result.rejected_candidates:
+        out.append(
+            {
+                "cid": cand.get("cid", ""),
+                "title": cand.get("title", ""),
+                "verdict": cand.get("verdict", "DROP"),
+                "flaw": cand.get("flaw", ""),
+                "veto_codes": list(cand.get("veto_codes") or []),
+                "fragile_assumption": cand.get("fragile_assumption", ""),
+                "falsification_probe": cand.get("falsification_probe", ""),
+                "repair_instruction": cand.get("repair_instruction", ""),
+                "prior_art_verdict": cand.get("prior_art_verdict", ""),
+            }
+        )
+    return out
+
+
+def apply_crossproof_decision_to_rfc(
+    artifact: dict[str, Any],
+    result: CrossproofDecideResult,
+    *,
+    verifier_mode: str = "crossproof",
+    tier: str = "M",
+) -> dict[str, Any]:
+    """Map Crossproof decide winner, rejected counterexamples, and obligations onto an RFC artifact."""
+    updated = dict(artifact)
+    topic = str(updated.get("topic") or result.question or "")
+    rejected_counterexamples = _format_rejected_counterexamples(result)
+
+    consensus = list(updated.get("consensus") or [])
+    disagreements = list(updated.get("disagreements") or [])
+    blind_spots = list(updated.get("blind_spots") or [])
+
+    if result.winner is not None and result.ok:
+        _dedupe_extend(
+            consensus,
+            [f"crossproof_winner:{result.winner['cid']} {result.winner.get('title') or ''}".strip()],
+        )
+
+    for rej in rejected_counterexamples:
+        summary_parts = [f"{rej['cid']} ({rej['verdict']}): {rej['title']}"]
+        if rej["flaw"]:
+            summary_parts.append(f"flaw={rej['flaw']}")
+        if rej["veto_codes"]:
+            summary_parts.append(f"vetos={','.join(rej['veto_codes'])}")
+        _dedupe_extend(disagreements, [" | ".join(summary_parts)])
+        if rej["fragile_assumption"]:
+            _dedupe_extend(blind_spots, [f"{rej['cid']} fragile_assumption: {rej['fragile_assumption']}"])
+
+    if not result.ok:
+        _dedupe_extend(
+            blind_spots,
+            [f"crossproof_decide_no_winner:{result.status} ({result.disposition})"],
+        )
+
+    decision_evidence_base: dict[str, Any] = {
+        "engine": "crossproof",
+        "run_id": result.run_id,
+        "trace_dir": result.trace_dir,
+        "status": result.status,
+        "disposition": result.disposition,
+        "diversity_tier": result.diversity_tier,
+        "obligation_set_sha256": result.obligation_set_sha256,
+        "winner_cid": result.winner_cid,
+        "dissent_cid": result.dissent_cid,
+        "trace_summary": dict(result.trace_summary),
+        "rejected_counterexamples": rejected_counterexamples,
+    }
+
+    proposed_items: list[dict[str, Any]] = []
+    if result.ok and result.adopted_candidates:
+        for idx, cand in enumerate(result.adopted_candidates):
+            is_winner = cand.get("cid") == result.winner_cid
+            title = str(cand.get("title") or topic or cand.get("cid") or f"item-{idx + 1}")
+            proposal = str(cand.get("proposal") or title)
+            root_cause = str(cand.get("baseline_residual_targeted") or f"Crossproof {result.run_id}: {title}")
+            acs = _build_acceptance_criteria_from_crossproof(
+                obligations=result.obligations,
+                candidate=cand,
+                fallback_topic=title,
+            )
+            scope_refs = [str(p) for p in (cand.get("scope_refs") or []) if str(p).strip()]
+            proposed_items.append(
+                {
+                    "item_id": str(cand.get("cid") or f"item-{idx + 1}").lower(),
+                    "title": title,
+                    "objective": proposal,
+                    "root_cause": root_cause,
+                    "status": "approved" if is_winner else "reserve",
+                    "tier": tier,
+                    "risk": "normal",
+                    "track": "heavy" if tier == "L" else ("fast" if tier == "S" else "standard"),
+                    "task_kind": "feature",
+                    "acceptance_criteria": acs,
+                    "expected_paths": scope_refs,
+                    "shared_domains": [],
+                    "depends_on": [],
+                    "issue_refs": {"closes": False},
+                    "decision_evidence": {
+                        **decision_evidence_base,
+                        "candidate_cid": cand.get("cid", ""),
+                        "is_winner": is_winner,
+                        "fragile_assumption": cand.get("fragile_assumption", ""),
+                        "falsification_probe": cand.get("falsification_probe", ""),
+                        "obligation_verdicts": dict(cand.get("obligation_verdicts") or {}),
+                    },
+                }
+            )
+    else:
+        # No ADOPT winner -> emit non-approved record so promote cannot silently approve an unsafe option.
+        for idx, rej in enumerate(rejected_counterexamples):
+            proposed_items.append(
+                {
+                    "item_id": str(rej.get("cid") or f"rejected-{idx + 1}").lower(),
+                    "title": str(rej.get("title") or topic),
+                    "objective": str(rej.get("title") or topic),
+                    "root_cause": str(rej.get("flaw") or f"Rejected by Crossproof ({result.status})"),
+                    "status": "rejected",
+                    "tier": tier,
+                    "risk": "normal",
+                    "track": "standard",
+                    "task_kind": "feature",
+                    "acceptance_criteria": _normalize_acceptance_criteria([], fallback=topic),
+                    "expected_paths": [],
+                    "shared_domains": [],
+                    "depends_on": [],
+                    "issue_refs": {"closes": False},
+                    "decision_evidence": {
+                        **decision_evidence_base,
+                        "candidate_cid": rej.get("cid", ""),
+                        "is_winner": False,
+                    },
+                }
+            )
+
+    updated["consensus"] = consensus
+    updated["disagreements"] = disagreements
+    updated["blind_spots"] = blind_spots
+    updated["rejected_counterexamples"] = rejected_counterexamples
+    updated["proposed_items"] = proposed_items
+    updated["verifier"] = {
+        "mode": verifier_mode,
+        "used": "crossproof",
+        "ok": result.ok,
+        **decision_evidence_base,
+    }
+    return _redact_artifact(updated)
+
+
+def _run_optional_crossproof(
+    *,
+    topic: str,
+    verifier: str,
+    tier: str = "M",
+    repo_path: Path | None = None,
+    must: Sequence[str] = (),
+    forbid: Sequence[str] = (),
+    anchors: Sequence[str] = (),
+    crossproof_bin: str = "crossproof",
+    crossproof_timeout: float = 300.0,
+    crossproof_runner: Callable[..., Any] | None = None,
+) -> tuple[CrossproofDecideResult | None, dict[str, Any]]:
+    mode = _normalize_verifier_mode(verifier)
+    if mode == "none":
+        return None, {"mode": "none", "used": "none", "reason": "disabled"}
+
+    if mode == "auto" and str(tier or "M").strip().upper() == "S":
+        return None, {"mode": "auto", "used": "none", "reason": "skipped_for_tier_s"}
+
+    if mode == "auto" and crossproof_runner is None:
+        avail = detect_crossproof(crossproof_bin)
+        if not avail.available:
+            return None, {"mode": "auto", "used": "none", "reason": avail.reason}
+
+    # Explicit `--verifier crossproof` or available `auto` runs fail-closed.
+    result = run_crossproof_decide(
+        question=topic,
+        cwd=repo_path,
+        must=must,
+        forbid=forbid,
+        anchors=anchors,
+        timeout_seconds=crossproof_timeout,
+        executable=crossproof_bin,
+        runner=crossproof_runner,
+    )
+    return result, {"mode": mode, "used": "crossproof", "reason": "ok"}
+
+
 def run_discuss(
     *,
     topic: str,
@@ -272,10 +524,19 @@ def run_discuss(
     participants: list[dict],
     repo_path: Path | None = None,
     adapter_factory: Callable[..., Any] | None = None,
+    verifier: str = "none",
+    tier: str = "M",
+    must: Sequence[str] = (),
+    forbid: Sequence[str] = (),
+    anchors: Sequence[str] = (),
+    crossproof_bin: str = "crossproof",
+    crossproof_timeout: float = 300.0,
+    crossproof_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run a blind multi-family Stage 0 review and persist a redacted RFC artifact."""
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
+    verifier_mode = _normalize_verifier_mode(verifier)
     state = Path(state_root)
     state.mkdir(parents=True, exist_ok=True)
     cwd = Path(repo_path) if repo_path is not None else state
@@ -373,9 +634,66 @@ def run_discuss(
         "proposed_items": proposed_items,
         "promoted_contract_ids": [],
     }
+    cp_result, verifier_meta = _run_optional_crossproof(
+        topic=topic,
+        verifier=verifier_mode,
+        tier=tier,
+        repo_path=repo_path,
+        must=must,
+        forbid=forbid,
+        anchors=anchors,
+        crossproof_bin=crossproof_bin,
+        crossproof_timeout=crossproof_timeout,
+        crossproof_runner=crossproof_runner,
+    )
+    if cp_result is not None:
+        artifact = apply_crossproof_decision_to_rfc(
+            artifact, cp_result, verifier_mode=verifier_mode, tier=tier
+        )
+    elif verifier_mode != "none":
+        artifact["verifier"] = verifier_meta
+
     sanitized = _redact_artifact(artifact)
     path = write_rfc_artifact(artifact=sanitized, state_root=state)
     return {**sanitized, "rfc_path": str(path)}
+
+
+def build_rfc_with_verifier(
+    *,
+    topic: str,
+    rfc_id: str | None = None,
+    verifier: str = "none",
+    tier: str = "M",
+    repo_path: Path | None = None,
+    must: Sequence[str] = (),
+    forbid: Sequence[str] = (),
+    anchors: Sequence[str] = (),
+    crossproof_bin: str = "crossproof",
+    crossproof_timeout: float = 300.0,
+    crossproof_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
+    verifier_mode = _normalize_verifier_mode(verifier)
+    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id)
+    cp_result, verifier_meta = _run_optional_crossproof(
+        topic=topic,
+        verifier=verifier_mode,
+        tier=tier,
+        repo_path=repo_path,
+        must=must,
+        forbid=forbid,
+        anchors=anchors,
+        crossproof_bin=crossproof_bin,
+        crossproof_timeout=crossproof_timeout,
+        crossproof_runner=crossproof_runner,
+    )
+    if cp_result is not None:
+        return apply_crossproof_decision_to_rfc(
+            artifact, cp_result, verifier_mode=verifier_mode, tier=tier
+        )
+    if verifier_mode != "none":
+        artifact["verifier"] = verifier_meta
+    return _redact_artifact(artifact)
 
 
 def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None) -> dict[str, Any]:
@@ -500,6 +818,20 @@ def promote_rfc_to_task_contracts(
             item.get("acceptance_criteria", item.get("acceptance")),
             fallback=objective,
         )
+        decision_evidence = item.get("decision_evidence")
+        if decision_evidence is None and isinstance(artifact.get("verifier"), dict):
+            ver = artifact["verifier"]
+            if ver.get("used") == "crossproof":
+                decision_evidence = {
+                    "engine": "crossproof",
+                    "run_id": ver.get("run_id", ""),
+                    "trace_dir": ver.get("trace_dir", ""),
+                    "status": ver.get("status", ""),
+                    "disposition": ver.get("disposition", ""),
+                    "obligation_set_sha256": ver.get("obligation_set_sha256", ""),
+                    "winner_cid": ver.get("winner_cid", ""),
+                    "rejected_counterexamples": list(artifact.get("rejected_counterexamples") or []),
+                }
         run_id = str(item.get("run_id") or f"{rfc_id}-{item_id}")
         contract = make_task_contract(
             run_id=run_id,
@@ -517,6 +849,7 @@ def promote_rfc_to_task_contracts(
             depends_on=list(item.get("depends_on") or []),
             issue_refs=item.get("issue_refs") or {"closes": False},
             api_contract_diff=item.get("api_contract_diff"),
+            decision_evidence=decision_evidence if isinstance(decision_evidence, dict) else None,
         )
         contracts.append(contract)
 
