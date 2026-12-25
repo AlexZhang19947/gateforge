@@ -158,6 +158,30 @@ class OrderedLockManager:
             cur = conn.execute("DELETE FROM locks WHERE owner_run_id = ?", (run_id,))
             return cur.rowcount
 
+    def assert_locks_valid_in_tx(
+        self,
+        conn: Any,
+        *,
+        lock_keys: list[str],
+        run_id: str,
+        owner_epoch: int,
+    ) -> None:
+        """Verify all specified locks inside an existing SQLite transaction."""
+        now = self._clock()
+        for key in lock_keys:
+            row = conn.execute(
+                "SELECT owner_run_id, owner_epoch, expires_mono FROM locks WHERE lock_key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                raise LockExpiredError(f"Lock {key} is no longer held")
+            if row["owner_run_id"] != run_id or int(row["owner_epoch"]) != owner_epoch:
+                raise LockExpiredError(
+                    f"Lock {key} ownership changed to {row['owner_run_id']} (epoch {row['owner_epoch']})"
+                )
+            if float(row["expires_mono"]) <= now:
+                raise LockExpiredError(f"Lock {key} expired at {row['expires_mono']} (now={now})")
+
     def assert_locks_valid(
         self,
         *,
@@ -166,21 +190,13 @@ class OrderedLockManager:
         owner_epoch: int,
     ) -> None:
         """Verify all specified locks are still held by (run_id, owner_epoch) and not expired."""
-        now = self._clock()
         with closing(self.store._connect()) as conn:
-            for key in lock_keys:
-                row = conn.execute(
-                    "SELECT owner_run_id, owner_epoch, expires_mono FROM locks WHERE lock_key = ?",
-                    (key,),
-                ).fetchone()
-                if row is None:
-                    raise LockExpiredError(f"Lock {key} is no longer held")
-                if row["owner_run_id"] != run_id or int(row["owner_epoch"]) != owner_epoch:
-                    raise LockExpiredError(
-                        f"Lock {key} ownership changed to {row['owner_run_id']} (epoch {row['owner_epoch']})"
-                    )
-                if float(row["expires_mono"]) <= now:
-                    raise LockExpiredError(f"Lock {key} expired at {row['expires_mono']} (now={now})")
+            self.assert_locks_valid_in_tx(
+                conn,
+                lock_keys=lock_keys,
+                run_id=run_id,
+                owner_epoch=owner_epoch,
+            )
 
     def acquire_merge_bundle(
         self,

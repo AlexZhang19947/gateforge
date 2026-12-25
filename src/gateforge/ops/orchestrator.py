@@ -25,6 +25,7 @@ from gateforge.routing.config import (
     load_project_profile,
 )
 from gateforge.routing.policy import (
+    FORBIDDEN_SWITCH_REASONS,
     ModelVerificationResult,
     PoolSwitchDeniedError,
     RoutingPolicyError,
@@ -170,12 +171,12 @@ def _invoke_adapter(
     raise TypeError(f"Adapter {type(adapter).__name__} exposes neither invoke() nor launch_agent()")
 
 
-def _list_worktree_partial_changes(worktree_path: Path) -> list[str]:
-    """Return modified or untracked file paths in the worktree (best-effort)."""
+def _list_worktree_partial_changes(worktree_path: Path) -> list[str] | None:
+    """Return modified or untracked file paths in the worktree, or None if inspection fails."""
     try:
         status = _git_text(worktree_path, ["status", "--porcelain"])
     except Exception:
-        return []
+        return None
     files: list[str] = []
     seen: set[str] = set()
     for raw_line in status.splitlines():
@@ -288,14 +289,32 @@ def _summary(
     return out
 
 
-def _classify_switch_failure_reason(invocation: EngineInvocationResult) -> str:
-    if getattr(invocation, "timed_out", False) or getattr(invocation, "exit_reason", "") == "timeout":
-        return "timeout"
+def _classify_switch_failure_reason(
+    invocation: EngineInvocationResult,
+    *,
+    model_verification_blocked: bool = False,
+) -> str:
+    """Classify failure reason for pool switching; forbidden reasons ALWAYS take precedence."""
+    if model_verification_blocked:
+        return "model_mismatch"
+    structured_reason = str(getattr(invocation, "exit_reason", "") or "").strip().lower()
+    if structured_reason in FORBIDDEN_SWITCH_REASONS:
+        return structured_reason
+
     combined = f"{invocation.stderr}\n{invocation.stdout}".lower()
     if any(tok in combined for tok in ("401", "unauthorized", "invalid api key", "authentication failed", "auth failed")):
         return "auth_failed"
     if any(tok in combined for tok in ("403", "permission denied", "forbidden", "access denied")):
         return "permission_denied"
+    if any(tok in combined for tok in ("secret_scan_failed", "secret detected")):
+        return "secret_scan_failed"
+    if any(tok in combined for tok in ("unknown_external_side_effect", "unknown external side effect")):
+        return "unknown_external_side_effect"
+    if any(tok in combined for tok in ("test_failed", "assertionerror", "failed (failures=", "failed (errors=")):
+        return "test_failed"
+
+    if getattr(invocation, "timed_out", False) or structured_reason == "timeout":
+        return "timeout"
     if any(tok in combined for tok in ("quota_exhausted", "quota exceeded", "insufficient_quota")):
         return "quota_exhausted"
     if any(tok in combined for tok in ("429", "rate limit", "too many requests")):
@@ -576,7 +595,10 @@ def run_delivery_pipeline(
 
         if invocation.exit_code != 0 or inv_timed_out:
             partial_files = _list_worktree_partial_changes(worktree_path)
-            switch_reason = _classify_switch_failure_reason(invocation)
+            switch_reason = _classify_switch_failure_reason(
+                invocation,
+                model_verification_blocked=model_verification_blocked,
+            )
             stopped = _is_executor_confirmed_stopped(invocation)
             if slot_cfg.get("fallback_pools"):
                 try:
@@ -610,7 +632,7 @@ def run_delivery_pipeline(
             )
             suggestion = (
                 f"Executor stopped with {inv_exit_reason}. Inspect worktree {worktree_path} "
-                f"({len(partial_files)} partial file(s)) and resume in-place or raise --timeout."
+                f"({len(partial_files or [])} partial file(s)) and resume in-place or raise --timeout."
             )
             run = fsm.record_pre_handoff_failure(
                 resolved_run_id,

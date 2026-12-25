@@ -654,8 +654,14 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 human_confirmed=True,
             )
 
-        # Once merge_receipt is present, confirm_done succeeds and closes cleanly.
-        self.store.add_receipt(run["run_id"], ep, "merge_receipt", {"merged": True})
+        # Once candidate-bound successful merge_receipt is present, confirm_done succeeds and closes cleanly.
+        self.store.add_receipt(
+            run["run_id"],
+            ep,
+            "merge_receipt",
+            {"merged": True},
+            candidate_id=h["candidate"]["candidate_id"],
+        )
         res = confirm_done(
             store=self.store,
             wal=self.wal,
@@ -725,6 +731,7 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         ep = run["owner_epoch"]
         head_sha = "b" * 40
         cand_id = "cand_1234567890abcdef12345678"
+        self.store.update_run_cas(run["run_id"], ep, active_candidate_id=cand_id)
         approval = {"candidate_id": cand_id, "commit_id": head_sha, "approver": "alice", "approver_type": "human"}
         dispatched: list[dict[str, Any]] = []
 
@@ -840,6 +847,243 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         self.assertEqual(op["state"], "CONFIRMED")
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(len(self.store.list_receipts(run["run_id"], "merge_receipt")), 1)
+
+    def test_b1_b10_adversarial_regression_suite(self) -> None:
+        # B1: stale/failed merge_receipt and historical staging receipt cannot bypass closeout.
+        run_b1 = self._start_run("run_adv_b1")
+        ep1 = run_b1["owner_epoch"]
+        self.fsm.transition(run_b1["run_id"], ep1, phase="IMPLEMENT", status="RUNNING")
+        h1 = build_control_plane_handoff(
+            run_id=run_b1["run_id"],
+            round_num=1,
+            owner_epoch=ep1,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            merge_tree_sha="c" * 40,
+            diff_text="diff --git a/x.py b/x.py\n+1\n",
+            changed_files=["x.py"],
+            expected_paths=["x.py"],
+            high_risk_paths=[],
+            local_checks=[LocalCheckResult("pytest", 0, self.cas.put_text("ok"))],
+        )
+        self.fsm.submit_handoff(run_b1["run_id"], ep1, h1, high_risk_paths=[])
+        v1 = build_verdict(
+            verdict_id="v_adv_b1",
+            run_id=run_b1["run_id"],
+            round_num=1,
+            bound_candidate_id=h1["candidate"]["candidate_id"],
+            ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
+            findings=[],
+            oscillation_detected=False,
+        )
+        self.fsm.submit_verdict(run_b1["run_id"], ep1, v1)
+        self.fsm.transition(
+            run_b1["run_id"],
+            ep1,
+            phase="GATE_DONE",
+            status="WAITING_HUMAN",
+            phase_results={"STAGING_VERIFY": "FAILED"},
+        )
+        # Old candidate or merged=False receipt + historical PASSED staging receipt must be rejected.
+        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": False}, candidate_id=h1["candidate"]["candidate_id"])
+        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True}, candidate_id="cand_stale")
+        self.store.add_receipt(run_b1["run_id"], ep1, "staging_verify_receipt", {"status": "PASSED"})
+        with self.assertRaises(CloseoutPreconditionError):
+            confirm_done(store=self.store, wal=self.wal, run_id=run_b1["run_id"], owner_epoch=ep1, closes_issue=True, human_confirmed=True)
+        # Even with valid merge_receipt, STAGING_VERIFY=FAILED cannot be overridden by old receipt.
+        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True}, candidate_id=h1["candidate"]["candidate_id"])
+        with self.assertRaises(CloseoutPreconditionError):
+            confirm_done(store=self.store, wal=self.wal, run_id=run_b1["run_id"], owner_epoch=ep1, closes_issue=True, human_confirmed=True)
+
+        # B2: nested empty array in error JSON must fail closed, not return [].
+        with self.assertRaises(ReviewerOutputParseError):
+            _parse_findings_from_stdout('{"error": "review failed", "details": []}')
+        with self.assertRaises(ReviewerOutputParseError):
+            _parse_findings_from_stdout('Prefix {"error": "boom", "details": []} suffix')
+
+        # B3: reconcile_pending cannot preempt live DISPATCHED op in same owner_epoch.
+        run_b3 = self._start_run("run_adv_b3")
+        ep3 = run_b3["owner_epoch"]
+        op3 = self.wal.plan_and_record_intent(
+            run_id=run_b3["run_id"],
+            owner_epoch=ep3,
+            op_type="pr_create",
+            idempotency_key="adv_b3:live_dispatch",
+            request={"branch": "b3"},
+        )
+        self.wal._transition_state(op3["op_id"], run_b3["run_id"], ep3, "DISPATCHED", expected_state="INTENT_RECORDED")
+        with self.assertRaises(WALStateConflictError):
+            self.wal.reconcile_pending(
+                run_id=run_b3["run_id"],
+                owner_epoch=ep3,
+                probe_fn=lambda _: ReconcileOutcome("FAILED_SAFE"),
+            )
+
+        # B4 & B5: high-risk gate blocks submit_verdict until approved; direct CLOSED forbidden.
+        run_b4 = self._start_run("run_adv_b4", track="fast")
+        ep4 = run_b4["owner_epoch"]
+        self.fsm.transition(run_b4["run_id"], ep4, phase="IMPLEMENT", status="RUNNING")
+        h4 = build_control_plane_handoff(
+            run_id=run_b4["run_id"],
+            round_num=1,
+            owner_epoch=ep4,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            merge_tree_sha="c" * 40,
+            diff_text="diff --git a/.github/ci.yml b/.github/ci.yml\n+1\n",
+            changed_files=[".github/ci.yml"],
+            expected_paths=[".github/ci.yml"],
+            high_risk_paths=[".github/"],
+            local_checks=[LocalCheckResult("pytest", 0, self.cas.put_text("ok"))],
+        )
+        # Even if caller omits high_risk_paths, handoff's high_risk_paths_hit still triggers heavy + WAITING_HUMAN.
+        u4 = self.fsm.submit_handoff(run_b4["run_id"], ep4, h4)
+        self.assertEqual(u4["track"], "heavy")
+        self.assertEqual(u4["status"], "WAITING_HUMAN")
+        v4 = build_verdict(
+            verdict_id="v_adv_b4",
+            run_id=run_b4["run_id"],
+            round_num=1,
+            bound_candidate_id=h4["candidate"]["candidate_id"],
+            ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
+            findings=[],
+            oscillation_detected=False,
+        )
+        with self.assertRaises(TransitionError):
+            self.fsm.submit_verdict(run_b4["run_id"], ep4, v4)
+        self.fsm.approve_high_risk_gate(run_b4["run_id"], ep4, human_approved=True, approver="alex")
+        u4_after = self.fsm.submit_verdict(run_b4["run_id"], ep4, v4)
+        self.assertEqual(u4_after["phase"], "MERGE")
+        # Direct transition to CLOSED without confirm_done must fail.
+        self.fsm.mark_staging_not_applicable(run_b4["run_id"], ep4)
+        with self.assertRaises(TransitionError):
+            self.fsm.transition(run_b4["run_id"], ep4, phase="CLOSED", status="COMPLETED")
+
+        # B6 & B7: remote approver required (no fallback), is_high_risk=False cannot downgrade heavy,
+        # and lock expiring right before WAL DISPATCHED transition aborts merge.
+        run_b6 = self._start_run("run_adv_b6", track="heavy")
+        ep6 = run_b6["owner_epoch"]
+        cand6 = "cand_b6_00000000000000000000"
+        self.store.update_run_cas(run_b6["run_id"], ep6, active_candidate_id=cand6)
+        head6 = "d" * 40
+        approval6 = {"candidate_id": cand6, "commit_id": head6, "approver": "alice", "approver_type": "human"}
+        b6_dispatched: list[dict[str, Any]] = []
+        # Missing remote approver must NOT fall back to approval_receipt["approver"].
+        with self.assertRaises(MergeGateError):
+            execute_serial_merge(
+                store=self.store,
+                wal=self.wal,
+                locks=self.locks,
+                claims=self.claims,
+                profile=self.profile,
+                run_id=run_b6["run_id"],
+                owner_epoch=ep6,
+                repo_id="github:org/demo",
+                domain_ids=["core"],
+                base_branch="develop",
+                head_branch="gateforge/b6",
+                task_kind="feature",
+                active_candidate_id=cand6,
+                head_sha=head6,
+                approval_receipt=approval6,
+                merge_dispatch_fn=lambda req: (b6_dispatched.append(req) or {"merged": True}),
+                remote_state_fn=lambda: {"head_sha": head6, "base_branch": "develop", "required_ci_passed": True},
+            )
+        # Explicit is_high_risk=False cannot downgrade heavy run to accept bot approval.
+        bot_profile = dict(self.profile)
+        bot_profile["approval_policy"] = {"default": "bot_ok", "high_risk": "mandatory_human"}
+        with self.assertRaises(PolicyGateError):
+            execute_serial_merge(
+                store=self.store,
+                wal=self.wal,
+                locks=self.locks,
+                claims=self.claims,
+                profile=bot_profile,
+                run_id=run_b6["run_id"],
+                owner_epoch=ep6,
+                repo_id="github:org/demo",
+                domain_ids=["core"],
+                base_branch="develop",
+                head_branch="gateforge/b6",
+                task_kind="feature",
+                active_candidate_id=cand6,
+                head_sha=head6,
+                approval_receipt=approval6,
+                merge_dispatch_fn=lambda req: (b6_dispatched.append(req) or {"merged": True}),
+                remote_state_fn=lambda: {
+                    "head_sha": head6,
+                    "base_branch": "develop",
+                    "approver": "review[bot]",
+                    "approver_type": "bot",
+                    "pr_author": "bob",
+                    "required_ci_passed": True,
+                },
+                is_high_risk=False,
+            )
+        self.assertEqual(b6_dispatched, [])
+
+        # B8: forbidden reasons take precedence over timeout/429 in orchestrator classifier.
+        from gateforge.ops.orchestrator import _classify_switch_failure_reason
+
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "", "401 Unauthorized", "m", "m", timed_out=True, exit_reason="timeout")
+            ),
+            "auth_failed",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "", "403 Forbidden", "m", "m", timed_out=True, exit_reason="timeout")
+            ),
+            "permission_denied",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "429 rate limit", "", "m", "m", exit_reason="test_failed")
+            ),
+            "test_failed",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "429 rate limit", "", "m", "m", exit_reason="unknown_external_side_effect")
+            ),
+            "unknown_external_side_effect",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "429 rate limit", "", "m", "m"),
+                model_verification_blocked=True,
+            ),
+            "model_mismatch",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "429 rate limit", "", "m", "m", exit_reason="secret_scan_failed")
+            ),
+            "secret_scan_failed",
+        )
+
+        # B9: forged candidate_id / phase rejected by evaluate_and_record_pool_switch.
+        with self.assertRaises(PoolSwitchDeniedError):
+            evaluate_and_record_pool_switch(
+                store=self.store,
+                run_id=run_b6["run_id"],
+                owner_epoch=ep6,
+                slot_name="slot:coder",
+                phase="SCOUT",
+                candidate_id="forged_cand",
+                failure_reason="timeout",
+                original_executor_stopped=True,
+                partial_changed_files=[],
+            )
+
+        # B10: percent-encoded SQLite read-only URI works even with '?' and '#' in path.
+        special_dir = self.tmp / "dir?with#chars"
+        special_dir.mkdir(parents=True, exist_ok=True)
+        special_db = special_dir / "state.db"
+        ControlPlaneStore(special_db)
+        ro_store = ControlPlaneStore(special_db, read_only=True)
+        self.assertEqual(ro_store.list_runs(), [])
 
 
 if __name__ == "__main__":

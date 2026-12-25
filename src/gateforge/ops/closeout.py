@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from gateforge.core.fsm import RunStateMachine
 from gateforge.core.redactor import redact_obj
-from gateforge.core.store import ControlPlaneStore, utc_now_iso
+from gateforge.core.store import BlockingWALError, ControlPlaneStore, utc_now_iso
 from gateforge.core.wal import ExternalWAL
 
 
@@ -26,6 +26,19 @@ class CloseoutPreconditionError(RuntimeError):
 class CleanupCheckResult:
     safe: bool
     reasons: list[str]
+
+
+def _is_valid_merge_receipt(receipt: dict[str, Any], active_candidate_id: str | None) -> bool:
+    if active_candidate_id and receipt.get("candidate_id") != active_candidate_id:
+        return False
+    payload = receipt.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("merged") is False or payload.get("ok") is False:
+        return False
+    if str(payload.get("status") or "").strip().upper() in {"FAILED", "ERROR", "REJECTED"}:
+        return False
+    return bool(payload.get("merged") is True or payload.get("merge_sha") or payload.get("sha"))
 
 
 def _validate_closeout_preconditions(
@@ -54,21 +67,38 @@ def _validate_closeout_preconditions(
             f"confirm-done blocked: {len(manual_wal)} WAL op(s) in MANUAL_REQUIRED state"
         )
 
+    active_candidate_id = run.get("active_candidate_id")
     merge_receipts = store.list_receipts(run_id, "merge_receipt")
-    if not merge_receipts:
-        raise CloseoutPreconditionError("confirm-done requires a recorded merge_receipt")
+    if not any(_is_valid_merge_receipt(r, active_candidate_id) for r in merge_receipts):
+        raise CloseoutPreconditionError(
+            "confirm-done requires a valid successful merge_receipt bound to the active candidate"
+        )
 
     phase_results = run.get("phase_results") or {}
     staging_result = phase_results.get("STAGING_VERIFY")
-    staging_receipts = store.list_receipts(run_id, "staging_verify_receipt")
-    staging_receipt_passed = any(
-        isinstance(r.get("payload"), dict) and r["payload"].get("status") == "PASSED"
-        for r in staging_receipts
-    )
-    if staging_result not in {"PASSED", "NOT_APPLICABLE"} and not staging_receipt_passed:
-        raise CloseoutPreconditionError(
-            "confirm-done requires STAGING_VERIFY to be PASSED or NOT_APPLICABLE (or a PASSED staging_verify_receipt)"
+    if staging_result is not None:
+        if staging_result not in {"PASSED", "NOT_APPLICABLE"}:
+            raise CloseoutPreconditionError(
+                f"confirm-done blocked: STAGING_VERIFY phase result is {staging_result!r}, not PASSED/NOT_APPLICABLE"
+            )
+    else:
+        staging_receipts = store.list_receipts(run_id, "staging_verify_receipt")
+        if active_candidate_id:
+            candidate_receipts = [
+                r for r in staging_receipts if r.get("candidate_id") == active_candidate_id
+            ]
+        else:
+            candidate_receipts = staging_receipts
+        latest_staging = candidate_receipts[-1] if candidate_receipts else None
+        latest_passed = (
+            latest_staging is not None
+            and isinstance(latest_staging.get("payload"), dict)
+            and latest_staging["payload"].get("status") == "PASSED"
         )
+        if not latest_passed:
+            raise CloseoutPreconditionError(
+                "confirm-done requires STAGING_VERIFY to be PASSED or NOT_APPLICABLE (or latest candidate staging_verify_receipt PASSED)"
+            )
     return run
 
 
@@ -125,14 +155,19 @@ def confirm_done(
         )
 
     store.add_receipt(run_id, owner_epoch, "confirm_done_receipt", results)
-    RunStateMachine(store).transition(
-        run_id,
-        owner_epoch,
-        phase="CLOSED",
-        status="COMPLETED",
-        event_type="CONFIRMED_DONE",
-        event_payload={"closes_issue": closes_issue},
-    )
+    try:
+        RunStateMachine(store).transition(
+            run_id,
+            owner_epoch,
+            phase="CLOSED",
+            status="COMPLETED",
+            event_type="CONFIRMED_DONE",
+            event_payload={"closes_issue": closes_issue},
+            _via_closeout=True,
+            require_no_blocking_wal=True,
+        )
+    except BlockingWALError as exc:
+        raise CloseoutPreconditionError(f"confirm-done blocked atomically: {exc}") from exc
     return results
 
 

@@ -11,7 +11,12 @@ from gateforge.contracts.schemas import (
     validate_verification_verdict,
 )
 from gateforge.core.locks import DomainClaimRegistry, OrderedLockManager
-from gateforge.core.store import ControlPlaneStore, EpochConflictError
+from gateforge.core.store import (
+    BlockingWALError,
+    ControlPlaneStore,
+    EpochConflictError,
+    PhaseConflictError,
+)
 
 PHASES = (
     "SCOUT",
@@ -177,6 +182,8 @@ class RunStateMachine:
         status: str | None = None,
         event_type: str = "STATE_TRANSITION",
         event_payload: dict[str, Any] | None = None,
+        _via_closeout: bool = False,
+        require_no_blocking_wal: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
@@ -186,27 +193,36 @@ class RunStateMachine:
             raise TransitionError(f"Unknown phase: {phase!r}")
         if status is not None and status not in VALID_STATUSES:
             raise TransitionError(f"Unknown status: {status!r}")
+        current_phase = str(run["phase"])
+        expected_phase_guard: str | None = None
         if phase is not None:
-            current_phase = str(run["phase"])
+            if phase == "CLOSED" and not _via_closeout:
+                raise TransitionError("Direct transition to CLOSED is forbidden; use confirm_done()")
             allowed_targets = ALLOWED_PHASE_TRANSITIONS.get(current_phase, frozenset())
             if phase not in allowed_targets:
                 raise TransitionError(
                     f"Illegal phase transition for run {run_id}: {current_phase!r} -> {phase!r} "
                     f"(allowed: {sorted(allowed_targets)})"
                 )
+            expected_phase_guard = current_phase
 
         updates: dict[str, Any] = dict(extra)
         if phase is not None:
             updates["phase"] = phase
         if status is not None:
             updates["status"] = status
-        return self.store.update_run_cas(
-            run_id,
-            expected_epoch,
-            event_type=event_type,
-            event_payload=event_payload or updates,
-            **updates,
-        )
+        try:
+            return self.store.update_run_cas(
+                run_id,
+                expected_epoch,
+                expected_phase=expected_phase_guard,
+                require_no_blocking_wal=require_no_blocking_wal,
+                event_type=event_type,
+                event_payload=event_payload or updates,
+                **updates,
+            )
+        except PhaseConflictError as exc:
+            raise TransitionError(str(exc)) from exc
 
     def record_pre_handoff_failure(
         self,
@@ -271,8 +287,12 @@ class RunStateMachine:
         run = self.store.get_run(run_id)
         validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
         cid = handoff["candidate"]["candidate_id"]
-        changed = handoff["control_plane_facts"]["changed_files"]
-        hits = match_high_risk_paths(changed, high_risk_paths or [])
+        facts = handoff["control_plane_facts"]
+        changed = facts["changed_files"]
+        hits = list(match_high_risk_paths(changed, high_risk_paths or []))
+        for recorded_hit in facts.get("high_risk_paths_hit") or []:
+            if isinstance(recorded_hit, str) and recorded_hit and recorded_hit not in hits:
+                hits.append(recorded_hit)
 
         new_track = run["track"]
         upgraded = False
@@ -313,9 +333,36 @@ class RunStateMachine:
             },
         )
 
+    def approve_high_risk_gate(
+        self,
+        run_id: str,
+        expected_epoch: int,
+        *,
+        human_approved: bool = False,
+        approver: str = "",
+    ) -> dict[str, Any]:
+        """Explicitly clear HIGH_RISK_GATE after human review."""
+        if human_approved is not True:
+            raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: approve_high_risk_gate requires human_approved=True")
+        run = self.store.get_run(run_id)
+        results = dict(run.get("phase_results") or {})
+        results["HIGH_RISK_GATE"] = "APPROVED"
+        return self.transition(
+            run_id,
+            expected_epoch,
+            status="RUNNING",
+            phase_results=results,
+            event_type="HIGH_RISK_GATE_APPROVED",
+            event_payload={"approver": approver},
+        )
+
     def submit_verdict(self, run_id: str, expected_epoch: int, verdict: dict[str, Any]) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         validate_verification_verdict(verdict)
+        if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN" or run.get("status") == "WAITING_HUMAN":
+            raise TransitionError(
+                "HIGH_RISK_GATE_REQUIRED: run is WAITING_HUMAN; explicit human approval is required before verdict progression"
+            )
         if verdict["bound_candidate_id"] != run["active_candidate_id"]:
             raise TransitionError(
                 f"Stale verdict candidate {verdict['bound_candidate_id']} != active {run['active_candidate_id']}"

@@ -55,12 +55,13 @@ def inspect_worktree_readonly(worktree_path: str | None) -> dict[str, Any]:
 
     changed_files: list[str] = []
     status_proc = subprocess.run(
-        ["git", "-C", str(wt), "status", "--porcelain"],
+        ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if status_proc.returncode == 0:
+    git_status_ok = status_proc.returncode == 0
+    if git_status_ok:
         seen: set[str] = set()
         for raw_line in status_proc.stdout.splitlines():
             if len(raw_line) < 4:
@@ -74,13 +75,13 @@ def inspect_worktree_readonly(worktree_path: str | None) -> dict[str, Any]:
                 changed_files.append(entry)
 
     head_proc = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "HEAD"],
+        ["git", "--no-optional-locks", "-C", str(wt), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
         check=False,
     )
     branch_proc = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
+        ["git", "--no-optional-locks", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
         capture_output=True,
         text=True,
         check=False,
@@ -88,7 +89,8 @@ def inspect_worktree_readonly(worktree_path: str | None) -> dict[str, Any]:
     return {
         "path": str(wt),
         "exists": True,
-        "dirty": bool(changed_files),
+        "git_status_ok": git_status_ok,
+        "dirty": bool(changed_files) if git_status_ok else None,
         "changed_files": changed_files,
         "changed_files_count": len(changed_files),
         "head_sha": head_proc.stdout.strip() if head_proc.returncode == 0 else None,

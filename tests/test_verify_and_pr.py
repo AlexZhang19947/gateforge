@@ -355,6 +355,7 @@ class TestVerifyAndPr(unittest.TestCase):
                     "evidence_refs": [],
                 }
             ],
+            allow_findings_override=True,
         )
         self.assertEqual(result["tribunal_decision"], "UPHELD")
         self.assertEqual(result["phase"], "MERGE")

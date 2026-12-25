@@ -13,12 +13,21 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote
 
 from gateforge.core.redactor import redact_obj
 
 
 class EpochConflictError(RuntimeError):
     """Raised when a CAS write fails due to stale owner_epoch."""
+
+
+class PhaseConflictError(RuntimeError):
+    """Raised when a CAS write fails due to concurrent phase mutation."""
+
+
+class BlockingWALError(RuntimeError):
+    """Raised when an atomic closeout CAS sees pending or manual-required WAL operations."""
 
 
 def utc_now_iso() -> str:
@@ -139,7 +148,8 @@ class ControlPlaneStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
-            uri = f"file:{self.db_path.resolve()}?mode=ro"
+            encoded_path = quote(str(self.db_path.resolve()), safe="/")
+            uri = f"file:{encoded_path}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON;")
@@ -228,6 +238,8 @@ class ControlPlaneStore:
         expected_epoch: int,
         *,
         increment_epoch: bool = False,
+        expected_phase: str | None = None,
+        require_no_blocking_wal: bool = False,
         event_type: str | None = None,
         event_payload: dict[str, Any] | None = None,
         **fields: Any,
@@ -269,13 +281,37 @@ class ControlPlaneStore:
             set_clauses.append("owner_epoch = ?")
             params.append(new_epoch)
 
+        where_clauses = ["run_id = ?", "owner_epoch = ?"]
         params.extend([run_id, expected_epoch])
+        if expected_phase is not None:
+            where_clauses.append("phase = ?")
+            params.append(expected_phase)
+
         with self.transaction() as conn:
+            if require_no_blocking_wal:
+                blocking = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM wal_ops
+                    WHERE run_id = ? AND state IN ('INTENT_RECORDED', 'DISPATCHED', 'UNKNOWN', 'RECONCILE', 'MANUAL_REQUIRED')
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if blocking is not None and int(blocking["cnt"]) > 0:
+                    raise BlockingWALError(
+                        f"Run {run_id} has {int(blocking['cnt'])} pending or MANUAL_REQUIRED WAL op(s)"
+                    )
             cur = conn.execute(
-                f"UPDATE runs SET {', '.join(set_clauses)} WHERE run_id = ? AND owner_epoch = ?",
+                f"UPDATE runs SET {', '.join(set_clauses)} WHERE {' AND '.join(where_clauses)}",
                 params,
             )
             if cur.rowcount != 1:
+                current = conn.execute(
+                    "SELECT owner_epoch, phase FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if current is not None and int(current["owner_epoch"]) == expected_epoch and expected_phase is not None:
+                    raise PhaseConflictError(
+                        f"Concurrent phase change for run {run_id}: expected {expected_phase!r}, actual {current['phase']!r}"
+                    )
                 raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
             if event_type:
                 self._append_event_tx(conn, run_id, new_epoch, event_type, event_payload or {})

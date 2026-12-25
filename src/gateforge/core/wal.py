@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -135,6 +136,7 @@ class ExternalWAL:
         idempotency_key: str,
         request: dict[str, Any],
         dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]],
+        pre_dispatch_tx_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         """Record intent, enforce strict idempotency & state guards, claim dispatch right, and confirm."""
         op = self.plan_and_record_intent(
@@ -156,13 +158,14 @@ class ExternalWAL:
                 f"WAL op {idempotency_key!r} is in state {state!r}; reconcile remote truth before re-dispatching"
             )
 
-        # Atomically claim unique dispatch ownership from INTENT_RECORDED -> DISPATCHED.
+        # Atomically verify any caller-supplied in-tx guard (e.g. merge lock TTL) and claim dispatch ownership.
         self._transition_state(
             op["op_id"],
             run_id,
             owner_epoch,
             "DISPATCHED",
             expected_state="INTENT_RECORDED",
+            pre_commit_check=pre_dispatch_tx_check,
         )
         try:
             result = dispatch_fn(request)
@@ -215,28 +218,67 @@ class ExternalWAL:
         run_id: str,
         owner_epoch: int,
         probe_fn: Callable[[dict[str, Any]], ReconcileOutcome],
+        allow_reclaim_dispatched: bool = False,
+        reconcile_lease_seconds: float = 60.0,
     ) -> list[dict[str, Any]]:
-        """Reconcile all non-terminal WAL operations by probing remote truth."""
+        """Reconcile all non-terminal WAL operations by probing remote truth.
+
+        Protects in-flight DISPATCHED ops in the same owner_epoch from preemption and
+        serializes concurrent reconcile attempts per op via an exclusive lease lock.
+        """
         reconciled: list[dict[str, Any]] = []
         for op in self.list_pending_reconcile(run_id):
+            op_id = int(op["op_id"])
+            if op["state"] == "DISPATCHED" and int(op["owner_epoch"]) == owner_epoch and not allow_reclaim_dispatched:
+                raise WALStateConflictError(
+                    f"WAL op {op_id} is actively DISPATCHED under current owner_epoch={owner_epoch}; "
+                    "cannot preempt in-flight dispatch without epoch takeover or explicit allow_reclaim_dispatched=True"
+                )
+            lock_key = f"wal_reconcile:{run_id}:{op_id}"
+            now_mono = time.monotonic()
+            expires_mono = now_mono + reconcile_lease_seconds
+
+            def _claim_reconcile_lock(conn: Any) -> None:
+                conn.execute("DELETE FROM locks WHERE lock_key = ? AND expires_mono <= ?", (lock_key, now_mono))
+                existing = conn.execute("SELECT owner_run_id FROM locks WHERE lock_key = ?", (lock_key,)).fetchone()
+                if existing is not None:
+                    raise WALStateConflictError(
+                        f"WAL op {op_id} is already being reconciled (active lock {lock_key!r})"
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO locks (lock_key, lock_level, owner_run_id, owner_epoch, acquired_mono, expires_mono)
+                    VALUES (?, 99, ?, ?, ?, ?)
+                    """,
+                    (lock_key, run_id, owner_epoch, now_mono, expires_mono),
+                )
+
             self._transition_state(
-                op["op_id"],
+                op_id,
                 run_id,
                 owner_epoch,
                 "RECONCILE",
                 expected_state=op["state"],
+                pre_commit_check=_claim_reconcile_lock,
             )
-            outcome = probe_fn(op)
-            updated = self._transition_state(
-                op["op_id"],
-                run_id,
-                owner_epoch,
-                outcome.terminal_state,
-                expected_state="RECONCILE",
-                result=outcome.result,
-                error_text=outcome.error_text,
-            )
-            reconciled.append(updated)
+            try:
+                outcome = probe_fn(op)
+                updated = self._transition_state(
+                    op_id,
+                    run_id,
+                    owner_epoch,
+                    outcome.terminal_state,
+                    expected_state="RECONCILE",
+                    result=outcome.result,
+                    error_text=outcome.error_text,
+                )
+                reconciled.append(updated)
+            finally:
+                with self.store.transaction() as conn:
+                    conn.execute(
+                        "DELETE FROM locks WHERE lock_key = ? AND owner_run_id = ? AND owner_epoch = ?",
+                        (lock_key, run_id, owner_epoch),
+                    )
         return reconciled
 
     def _transition_state(
@@ -249,6 +291,7 @@ class ExternalWAL:
         expected_state: str | set[str] | frozenset[str] | None = None,
         result: dict[str, Any] | None = None,
         error_text: str | None = None,
+        pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         res_json = json.dumps(redact_obj(result), sort_keys=True) if result is not None else None
@@ -257,6 +300,9 @@ class ExternalWAL:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
+
+            if pre_commit_check is not None:
+                pre_commit_check(conn)
 
             params: list[Any] = [new_state, owner_epoch, res_json, err, now, op_id, run_id]
             where_sql = "WHERE op_id = ? AND run_id = ?"

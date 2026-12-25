@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import dataclass
 from typing import Any
 
-from gateforge.core.store import ControlPlaneStore, utc_now_iso
+from gateforge.core.redactor import redact_obj
+from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
 
 
 class RoutingPolicyError(RuntimeError):
@@ -190,71 +192,97 @@ def evaluate_and_record_pool_switch(
     if partial_changed_files is None:
         raise PoolSwitchDeniedError("Automatic pool switch requires inventoried partial_changed_files")
 
-    run = store.get_run(run_id)
-    snapshot = copy.deepcopy(run.get("routing_snapshot") or {})
-    switch_history = list(snapshot.get("switch_history") or [])
-    scope_key = switch_scope_key(run_id=run_id, candidate_id=candidate_id, phase=phase)
-    prior_switches = [
-        item for item in switch_history
-        if isinstance(item, dict) and item.get("scope_key") == scope_key
-    ]
-    if len(prior_switches) >= MAX_AUTO_SWITCHES_PER_SCOPE:
-        raise PoolSwitchDeniedError(
-            f"Automatic pool switch limit ({MAX_AUTO_SWITCHES_PER_SCOPE}) already exhausted for {scope_key}"
+    with store.transaction() as conn:
+        row = conn.execute(
+            "SELECT owner_epoch, phase, active_candidate_id, routing_snapshot_json FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Run not found: {run_id}")
+        if int(row["owner_epoch"]) != owner_epoch:
+            raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
+        db_phase = str(row["phase"])
+        db_candidate_id = row["active_candidate_id"]
+        if phase != db_phase:
+            raise PoolSwitchDeniedError(
+                f"Pool switch scope mismatch: phase={phase!r} != DB phase={db_phase!r}"
+            )
+        if candidate_id != db_candidate_id:
+            raise PoolSwitchDeniedError(
+                f"Pool switch scope mismatch: candidate_id={candidate_id!r} != DB active_candidate_id={db_candidate_id!r}"
+            )
+
+        snapshot = copy.deepcopy(json.loads(row["routing_snapshot_json"]) or {})
+        switch_history = list(snapshot.get("switch_history") or [])
+        scope_key = switch_scope_key(run_id=run_id, candidate_id=db_candidate_id, phase=db_phase)
+        prior_switches = [
+            item for item in switch_history
+            if isinstance(item, dict) and item.get("scope_key") == scope_key
+        ]
+        if len(prior_switches) >= MAX_AUTO_SWITCHES_PER_SCOPE:
+            raise PoolSwitchDeniedError(
+                f"Automatic pool switch limit ({MAX_AUTO_SWITCHES_PER_SCOPE}) already exhausted for {scope_key}"
+            )
+
+        frozen_slots = snapshot.get("frozen_slots") or {}
+        slot_cfg = frozen_slots.get(slot_name)
+        if not isinstance(slot_cfg, dict):
+            raise PoolSwitchDeniedError(f"Frozen routing snapshot missing slot {slot_name!r}")
+
+        fallbacks = list(slot_cfg.get("fallback_pools") or [])
+        used_pools = {slot_cfg.get("pool")} | {
+            item.get("from_pool") for item in switch_history if isinstance(item, dict)
+        } | {
+            item.get("to_pool") for item in switch_history if isinstance(item, dict)
+        }
+        chosen: dict[str, Any] | None = None
+        remaining_fallbacks: list[dict[str, Any]] = []
+        for fb in fallbacks:
+            if chosen is None and isinstance(fb, dict) and fb.get("pool") and fb.get("pool") not in used_pools:
+                chosen = dict(fb)
+            else:
+                remaining_fallbacks.append(fb)
+        if chosen is None:
+            raise PoolSwitchDeniedError(f"No frozen same-tier fallback pool available for slot {slot_name!r}")
+
+        from_pool = str(slot_cfg.get("pool") or "")
+        new_slot_cfg = dict(chosen)
+        if remaining_fallbacks:
+            new_slot_cfg["fallback_pools"] = remaining_fallbacks
+        frozen_slots[slot_name] = new_slot_cfg
+        snapshot["frozen_slots"] = frozen_slots
+
+        now = utc_now_iso()
+        record = {
+            "scope_key": scope_key,
+            "run_id": run_id,
+            "candidate_id": db_candidate_id,
+            "phase": db_phase,
+            "slot": slot_name,
+            "from_pool": from_pool,
+            "to_pool": str(chosen["pool"]),
+            "from_model": slot_cfg.get("model"),
+            "to_model": chosen.get("model"),
+            "reason": norm_reason,
+            "partial_changed_files": list(partial_changed_files),
+            "switched_at": now,
+        }
+        switch_history.append(record)
+        snapshot["switch_history"] = switch_history
+
+        cur = conn.execute(
+            """
+            UPDATE runs
+            SET routing_snapshot_json = ?, updated_at = ?
+            WHERE run_id = ? AND owner_epoch = ? AND phase = ?
+            """,
+            (json.dumps(redact_obj(snapshot), sort_keys=True), now, run_id, owner_epoch, db_phase),
         )
+        if cur.rowcount != 1:
+            raise EpochConflictError(f"Concurrent run modification for {run_id} during pool switch")
+        store._append_event_tx(conn, run_id, owner_epoch, "POOL_SWITCHED", record)
 
-    frozen_slots = snapshot.get("frozen_slots") or {}
-    slot_cfg = frozen_slots.get(slot_name)
-    if not isinstance(slot_cfg, dict):
-        raise PoolSwitchDeniedError(f"Frozen routing snapshot missing slot {slot_name!r}")
-
-    fallbacks = list(slot_cfg.get("fallback_pools") or [])
-    used_pools = {slot_cfg.get("pool")} | {
-        item.get("from_pool") for item in switch_history if isinstance(item, dict)
-    } | {
-        item.get("to_pool") for item in switch_history if isinstance(item, dict)
-    }
-    chosen: dict[str, Any] | None = None
-    remaining_fallbacks: list[dict[str, Any]] = []
-    for fb in fallbacks:
-        if chosen is None and isinstance(fb, dict) and fb.get("pool") and fb.get("pool") not in used_pools:
-            chosen = dict(fb)
-        else:
-            remaining_fallbacks.append(fb)
-    if chosen is None:
-        raise PoolSwitchDeniedError(f"No frozen same-tier fallback pool available for slot {slot_name!r}")
-
-    from_pool = str(slot_cfg.get("pool") or "")
-    new_slot_cfg = dict(chosen)
-    if remaining_fallbacks:
-        new_slot_cfg["fallback_pools"] = remaining_fallbacks
-    frozen_slots[slot_name] = new_slot_cfg
-    snapshot["frozen_slots"] = frozen_slots
-
-    record = {
-        "scope_key": scope_key,
-        "run_id": run_id,
-        "candidate_id": candidate_id,
-        "phase": phase,
-        "slot": slot_name,
-        "from_pool": from_pool,
-        "to_pool": str(chosen["pool"]),
-        "from_model": slot_cfg.get("model"),
-        "to_model": chosen.get("model"),
-        "reason": norm_reason,
-        "partial_changed_files": list(partial_changed_files),
-        "switched_at": utc_now_iso(),
-    }
-    switch_history.append(record)
-    snapshot["switch_history"] = switch_history
-
-    updated_run = store.update_run_cas(
-        run_id,
-        owner_epoch,
-        routing_snapshot=snapshot,
-        event_type="POOL_SWITCHED",
-        event_payload=record,
-    )
+    updated_run = store.get_run(run_id)
     return updated_run, new_slot_cfg, record
 
 

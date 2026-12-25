@@ -68,10 +68,19 @@ def _validate_approval_policy(
         or "human_peer_review"
     ).strip().lower()
 
-    approver = str(remote_state.get("approver") or approval_receipt.get("approver") or "").strip()
-    approver_type = remote_state.get("approver_type") or approval_receipt.get("approver_type")
+    if remote_state.get("approved") is False:
+        raise MergeGateError("In-lock remote state reports PR is not currently approved")
+    approval_state = remote_state.get("approval_state")
+    if approval_state is not None and str(approval_state).strip().upper() != "APPROVED":
+        raise MergeGateError(
+            f"In-lock remote approval_state is {approval_state!r}, expected 'APPROVED'"
+        )
+
+    # Strictly require live remote approver identity; never fall back to local historical receipt.
+    approver = str(remote_state.get("approver") or "").strip()
+    approver_type = remote_state.get("approver_type")
     if not approver:
-        raise MergeGateError("Missing approver identity in remote state / approval receipt")
+        raise MergeGateError("Missing live approver identity in remote state")
 
     if effective_policy in {"human_peer_review", "mandatory_human"}:
         if _is_bot_actor(approver, approver_type):
@@ -79,7 +88,11 @@ def _validate_approval_policy(
                 f"APPROVAL_POLICY_VIOLATION: policy={effective_policy!r} requires human approval, got bot {approver!r}"
             )
         pr_author = str(remote_state.get("pr_author") or "").strip()
-        if pr_author and pr_author.lower() == approver.lower():
+        if not pr_author:
+            raise MergeGateError(
+                f"Missing live pr_author in remote state; cannot verify non-self-approval under {effective_policy!r}"
+            )
+        if pr_author.lower() == approver.lower():
             raise PolicyGateError(
                 f"APPROVAL_POLICY_VIOLATION: PR author {pr_author!r} cannot self-approve under {effective_policy!r}"
             )
@@ -137,9 +150,17 @@ def execute_serial_merge(
     )
 
     run = store.get_run(run_id)
-    effective_high_risk = bool(is_high_risk) if is_high_risk is not None else (
-        run.get("track") == "heavy" or (run.get("phase_results") or {}).get("HIGH_RISK_GATE") is not None
-    )
+    db_candidate_id = run.get("active_candidate_id")
+    if db_candidate_id != active_candidate_id:
+        raise ApprovalStaleError(
+            f"Requested candidate_id {active_candidate_id!r} != DB active_candidate_id {db_candidate_id!r}"
+        )
+    phase_results = run.get("phase_results") or {}
+    if phase_results.get("HIGH_RISK_GATE") == "WAITING_HUMAN":
+        raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: cannot merge while HIGH_RISK_GATE is WAITING_HUMAN")
+    db_high_risk = (run.get("track") == "heavy") or (phase_results.get("HIGH_RISK_GATE") is not None)
+    # Caller may only escalate high-risk enforcement, never downgrade DB high-risk state.
+    effective_high_risk = db_high_risk or bool(is_high_risk)
 
     acquired = locks.acquire_merge_bundle(
         repo_id=repo_id,
@@ -190,9 +211,7 @@ def execute_serial_merge(
                 f"In-lock Required CI check not passing (required_ci_passed={remote.get('required_ci_passed')!r})"
             )
 
-        # Final lock-validity check immediately before external merge dispatch.
-        locks.assert_locks_valid(lock_keys=acquired, run_id=run_id, owner_epoch=owner_epoch)
-
+        # Atomically verify lock validity inside the WAL INTENT_RECORDED -> DISPATCHED transaction.
         op = wal.execute_with_wal(
             run_id=run_id,
             owner_epoch=owner_epoch,
@@ -206,6 +225,12 @@ def execute_serial_merge(
                 "candidate_id": active_candidate_id,
             },
             dispatch_fn=merge_dispatch_fn,
+            pre_dispatch_tx_check=lambda conn: locks.assert_locks_valid_in_tx(
+                conn,
+                lock_keys=acquired,
+                run_id=run_id,
+                owner_epoch=owner_epoch,
+            ),
         )
         store.add_receipt(run_id, owner_epoch, "merge_receipt", op["result"] or {}, candidate_id=active_candidate_id)
         claims.release_all(run_id)

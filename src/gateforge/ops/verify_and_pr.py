@@ -138,17 +138,27 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
             findings = _coerce_findings(parsed)
             if findings is not None:
                 return findings
+            # Candidate is valid JSON, but not a valid findings payload (e.g. {"error": ..., "details": []});
+            # never descend into nested arrays inside an unrelated JSON document.
+            continue
 
-        for idx, ch in enumerate(candidate):
+        idx = 0
+        length = len(candidate)
+        while idx < length:
+            ch = candidate[idx]
             if ch not in "[{":
+                idx += 1
                 continue
             try:
-                parsed, _ = decoder.raw_decode(candidate[idx:])
+                parsed, end_idx = decoder.raw_decode(candidate, idx)
             except (json.JSONDecodeError, ValueError):
+                idx += 1
                 continue
             findings = _coerce_findings(parsed)
             if findings is not None:
                 return findings
+            # Skip past the entire decoded JSON value so nested arrays are never mistaken for findings.
+            idx = max(end_idx, idx + 1)
     raise ReviewerOutputParseError(
         "Reviewer output could not be parsed as valid findings JSON; failing closed"
     )
@@ -188,12 +198,20 @@ def run_independent_verify(
     ci_log_text: str = "",
     reviewer_adapter_override: Any = None,
     findings_override: list[dict[str, Any]] | None = None,
+    allow_findings_override: bool = False,
 ) -> dict[str, Any]:
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
     if ci_exit_code is None or isinstance(ci_exit_code, bool):
         raise ValueError(
             "ci_exit_code must be explicitly provided from observed CI execution; optimistic default=0 is forbidden"
         )
+    if findings_override is not None:
+        if reviewer_adapter_override is not None:
+            raise ValueError("Cannot combine findings_override with reviewer_adapter_override")
+        if allow_findings_override is not True:
+            raise PermissionError(
+                "findings_override requires explicit allow_findings_override=True to bypass independent reviewer invocation"
+            )
     st_root = Path(state_root)
     repo_root = Path(repo_path)
     store = ControlPlaneStore(st_root / "state.db")
@@ -280,15 +298,16 @@ def run_independent_verify(
         if not verification.verified:
             raise RoutingPolicyError(f"MODEL_VERIFICATION_FAILED_CLOSED: {verification.reason}")
 
+        if getattr(invocation, "timed_out", False):
+            raise RuntimeError(
+                f"Independent reviewer timed out (exit_code={invocation.exit_code}); failing closed"
+            )
         if invocation.exit_code != 0:
             raise RuntimeError(
                 f"Independent reviewer exited with code {invocation.exit_code}: {invocation.stderr.strip()[:200]}"
             )
 
-        if findings_override is not None:
-            raw_findings = [dict(f) for f in findings_override]
-        else:
-            raw_findings = _parse_findings_from_stdout(invocation.stdout)
+        raw_findings = _parse_findings_from_stdout(invocation.stdout)
 
     normalized = [_normalize_finding(f, idx) for idx, f in enumerate(raw_findings)]
     grounded_findings = [
