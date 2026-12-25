@@ -140,7 +140,7 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
     # Check explicit line-anchored markdown fenced blocks first (must parse cleanly as complete JSON).
     # Anchoring to line boundaries prevents matching backticks embedded inside JSON strings.
     for match in re.finditer(
-        r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*$",
+        r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*\r?$",
         text,
         re.DOTALL | re.IGNORECASE | re.MULTILINE,
     ):
@@ -157,17 +157,24 @@ def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
 
     # Fallback for prose wrapping a top-level {"findings": [...]} object.
     # Respect both '[' and '{' top-level JSON boundaries so we never descend into arrays,
-    # truncated JSON documents, or unrelated objects.
+    # truncated JSON documents, or unrelated objects, while ignoring prose tags like "[review]".
     decoder = json.JSONDecoder()
     idx = 0
     length = len(text)
     while idx < length:
-        if text[idx] not in "{[":
+        ch = text[idx]
+        if ch not in "{[":
             idx += 1
             continue
         try:
             parsed, end_idx = decoder.raw_decode(text, idx)
         except (json.JSONDecodeError, ValueError):
+            if ch == "[":
+                # Distinguish prose bracket tags like "[review]" from truncated JSON arrays like "[{...":
+                rest = text[idx + 1 :].lstrip()
+                if not rest or rest[0] not in '{["':
+                    idx += 1
+                    continue
             raise ReviewerOutputParseError(
                 "Reviewer output contains truncated or malformed JSON; failing closed"
             )

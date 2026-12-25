@@ -911,6 +911,9 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             _parse_findings_from_stdout('Prefix [{"findings":[]},')
         with self.assertRaises(ReviewerOutputParseError):
             _parse_findings_from_stdout('Prefix {"error":"see ```json[]```"}')
+        # Legitimate CRLF fenced block and prose bracket tags must still parse cleanly.
+        self.assertEqual(_parse_findings_from_stdout("Prefix\r\n```json\r\n[]\r\n```\r\nDone"), [])
+        self.assertEqual(_parse_findings_from_stdout('Prefix [review] {"findings":[]} suffix'), [])
 
         # B3: reconcile_pending cannot preempt live DISPATCHED op in same owner_epoch.
         run_b3 = self._start_run("run_adv_b3")
