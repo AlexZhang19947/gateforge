@@ -225,6 +225,8 @@ def run_independent_verify(
     reviewer_adapter_override: Any = None,
     findings_override: list[dict[str, Any]] | None = None,
     allow_findings_override: bool = False,
+    expected_owner_epoch: int | None = None,
+    expected_candidate_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
     if ci_exit_code is None or isinstance(ci_exit_code, bool):
@@ -242,7 +244,14 @@ def run_independent_verify(
     repo_root = Path(repo_path)
     store = ControlPlaneStore(st_root / "state.db")
     run = store.get_run(run_id)
-    epoch = int(run["owner_epoch"])
+    live_epoch = int(run["owner_epoch"])
+    if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
+        from gateforge.core.store import EpochConflictError
+
+        raise EpochConflictError(
+            f"Run {run_id} owner_epoch mismatch: expected {expected_owner_epoch}, live {live_epoch}"
+        )
+    epoch = int(expected_owner_epoch) if expected_owner_epoch is not None else live_epoch
 
     handoff_contracts = store.get_contracts(run_id, "execution_handoff.v1")
     if not handoff_contracts:
@@ -256,6 +265,10 @@ def run_independent_verify(
     if not base_sha or not head_sha:
         raise ValueError(f"Latest execution_handoff.v1 for {run_id} lacks base/head SHAs")
     bound_candidate_id = str(candidate.get("candidate_id") or run.get("active_candidate_id") or "")
+    if expected_candidate_id is not None and bound_candidate_id != expected_candidate_id:
+        raise ValueError(
+            f"Run {run_id} candidate mismatch: expected {expected_candidate_id!r}, got {bound_candidate_id!r}"
+        )
     diff_text = _collect_base_to_head_diff(repo_root, base_sha, head_sha)
 
     acceptance_criteria = list(task_contract.get("acceptance_criteria") or [])

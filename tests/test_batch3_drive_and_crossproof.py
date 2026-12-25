@@ -313,7 +313,7 @@ class TestBatch3Drive(unittest.TestCase):
                 pre_review_fn=_hijack_epoch,
             )
             self.assertFalse(result["ok"])
-            self.assertEqual(result["stop_reason"], "CONCURRENT_MODIFICATION")
+            self.assertIn(result["stop_reason"], {"CONCURRENT_MODIFICATION", "EPOCH_CONFLICT"})
 
     def test_drive_verify_requires_explicit_ci_exit_code_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -358,6 +358,178 @@ class TestBatch3Drive(unittest.TestCase):
             with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                 main(["--state-root", str(state_root), "drive", "run_cli", "--until", "merge"])
             self.assertEqual(cm.exception.code, 2)
+
+    def test_drive_rejects_same_epoch_concurrent_driver_and_single_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_reent")
+            nested_results: list[dict[str, Any]] = []
+
+            class _ReentrantCoder(_StubCoderAdapter):
+                def invoke(self, **kwargs: Any) -> EngineInvocationResult:
+                    if not nested_results:
+                        nested_results.append(
+                            drive_run_pipeline(
+                                run_id="run_reent",
+                                until="implement",
+                                state_root=state_root,
+                                config_root=config_root,
+                                coder_adapter_override=_StubCoderAdapter(content="VALUE = 999\n"),
+                            )
+                        )
+                    return super().invoke(**kwargs)
+
+            res = drive_run_pipeline(
+                run_id="run_reent",
+                until="implement",
+                state_root=state_root,
+                config_root=config_root,
+                coder_adapter_override=_ReentrantCoder(),
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(nested_results), 1)
+            self.assertFalse(nested_results[0]["ok"])
+            self.assertEqual(nested_results[0]["stop_reason"], "CONCURRENT_DRIVER")
+            store = ControlPlaneStore(state_root / "state.db")
+            self.assertEqual(len(store.get_contracts("run_reent", "execution_handoff.v1")), 1)
+
+    def test_drive_halts_when_human_takeover_occurs_during_ci_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_takeover")
+            coder = _StubCoderAdapter()
+            reviewer = _StubReviewerAdapter([[]])
+
+            def _takeover_ci(_repo: Path) -> tuple[int, str]:
+                store = ControlPlaneStore(state_root / "state.db")
+                live = store.get_run("run_takeover")
+                store.update_run_cas("run_takeover", live["owner_epoch"], increment_epoch=True, status="TAKEN_OVER")
+                return 0, ""
+
+            res = drive_run_pipeline(
+                run_id="run_takeover",
+                until="verify",
+                state_root=state_root,
+                config_root=config_root,
+                ci_runner=_takeover_ci,
+                coder_adapter_override=coder,
+                reviewer_adapter_override=reviewer,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["stop_reason"], "EPOCH_CONFLICT")
+            self.assertEqual(res["phase"], "VERIFY")
+            self.assertEqual(res["status"], "TAKEN_OVER")
+            self.assertEqual(reviewer.calls, 0)
+
+    def test_drive_fails_closed_when_profile_missing_for_implement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(tmp_path, high_risk_paths=[".github/"])
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_noprof")
+            res = drive_run_pipeline(
+                run_id="run_noprof",
+                until="verify",
+                state_root=state_root,
+                config_root=tmp_path / "missing-config",
+                ci_exit_code=0,
+                coder_adapter_override=_StubCoderAdapter(filename=".github/workflows/ci.yml", content="name: ci\n"),
+                reviewer_adapter_override=_StubReviewerAdapter([[]]),
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["stop_reason"], "BLOCKED")
+            self.assertEqual(res["phase"], "IMPLEMENT")
+
+    def test_drive_until_implement_reports_waiting_human_on_high_risk_and_same_epoch_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp), high_risk_paths=[".github/"])
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_hr_impl")
+            res = drive_run_pipeline(
+                run_id="run_hr_impl",
+                until="implement",
+                state_root=state_root,
+                config_root=config_root,
+                coder_adapter_override=_StubCoderAdapter(filename=".github/workflows/ci.yml", content="name: ci\n"),
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["stop_reason"], "WAITING_HUMAN")
+
+            # Same-epoch external WAITING_HUMAN during pre_review must not be overwritten.
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_same_ep")
+
+            def _external_wait(*, run: dict[str, Any], store: ControlPlaneStore, owner_epoch: int, **_: Any) -> dict[str, Any]:
+                store.update_run_cas(run["run_id"], owner_epoch, status="WAITING_HUMAN")
+                return {}
+
+            res2 = drive_run_pipeline(
+                run_id="run_same_ep",
+                until="verify",
+                state_root=state_root,
+                config_root=config_root,
+                pre_review_fn=_external_wait,
+            )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["stop_reason"], "WAITING_HUMAN")
+            self.assertEqual(res2["phase"], "ROUTE_PRE_REVIEW")
+
+    def test_drive_refuses_reusing_static_ci_across_different_candidates_and_blocks_external_cmds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_stale_ci")
+            coder = _StubCoderAdapter(content="VALUE = {n}\n")
+
+            class _GroundedBlockingThenCleanReviewer:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def invoke(self, *, prompt: str, cwd: str, model: str, effort: str, read_only: bool = True) -> EngineInvocationResult:
+                    self.calls += 1
+                    if self.calls == 1:
+                        import hashlib
+
+                        line = (Path(cwd) / "app.py").read_text(encoding="utf-8").splitlines()[0]
+                        sha = hashlib.sha256(line.encode("utf-8")).hexdigest()
+                        findings = [{
+                            "finding_id": "F-1",
+                            "severity": "blocking",
+                            "summary": "Need second iteration",
+                            "evidence_refs": [{"path": "app.py", "lines": "1-1", "snippet_sha256": sha}],
+                        }]
+                    else:
+                        findings = []
+                    return EngineInvocationResult(
+                        exit_code=0,
+                        stdout=json.dumps({"findings": findings}),
+                        stderr="",
+                        declared_model=model,
+                        actual_model=model,
+                    )
+
+            reviewer = _GroundedBlockingThenCleanReviewer()
+            res = drive_run_pipeline(
+                run_id="run_stale_ci",
+                until="verify",
+                state_root=state_root,
+                config_root=config_root,
+                ci_exit_code=0,
+                coder_adapter_override=coder,
+                reviewer_adapter_override=reviewer,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["stop_reason"], "CI_EVIDENCE_STALE")
+            self.assertEqual(reviewer.calls, 1)
+
+            # Forbidden external write command in local checks must be blocked before execution.
+            _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_forb_cmd")
+            res_cmd = drive_run_pipeline(
+                run_id="run_forb_cmd",
+                until="implement",
+                state_root=state_root,
+                config_root=config_root,
+                local_check_commands=["gh pr create --fill"],
+                coder_adapter_override=_StubCoderAdapter(),
+            )
+            self.assertFalse(res_cmd["ok"])
+            self.assertEqual(res_cmd["stop_reason"], "BLOCKED")
 
 
 def _sample_crossproof_payload(trace_dir: Path, *, ok: bool = True) -> dict[str, Any]:
@@ -624,6 +796,70 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             payload = json.loads(err.getvalue())
             self.assertFalse(payload["ok"])
             self.assertIn("Crossproof CLI is unavailable", payload["error"])
+
+    def test_crossproof_rejects_contradictory_exit_code_and_non_adopt_winner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_dir = Path(tmp) / ".trace" / "dec-bad"
+            base = _sample_crossproof_payload(trace_dir, ok=True)
+
+            # 1. rc=2 with ok=True -> CrossproofParseError
+            with self.assertRaises(CrossproofParseError):
+                parse_crossproof_decide_output(json.dumps(base), exit_code=2)
+
+            # 2. rc=0 with ok=False -> CrossproofParseError
+            bad_rc0 = dict(base, ok=False, winner_cid="", status="NO_SAFE_CANDIDATE", disposition="NO_SAFE_CANDIDATE")
+            with self.assertRaises(CrossproofParseError):
+                parse_crossproof_decide_output(json.dumps(bad_rc0), exit_code=0)
+
+            # 3. winner_cid points to DROP candidate C-2 -> CrossproofParseError
+            bad_winner = dict(base, winner_cid="C-2")
+            with self.assertRaises(CrossproofParseError):
+                parse_crossproof_decide_output(json.dumps(bad_winner), exit_code=0)
+
+            # 4. ok=True with empty decisions -> CrossproofParseError
+            bad_empty_dec = dict(base, decisions=[])
+            with self.assertRaises(CrossproofParseError):
+                parse_crossproof_decide_output(json.dumps(bad_empty_dec), exit_code=0)
+
+    def test_crossproof_redacts_secrets_preserves_tier_and_obligations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trace_dir = tmp_path / ".trace" / "dec-sec"
+            payload = _sample_crossproof_payload(trace_dir, ok=False)
+            secret = "API_" + "KEY=" + "leakCanary123456"
+            seen_cmds: list[list[str]] = []
+
+            def _mock_runner(cmd: list[str], *, cwd: str | None = None, timeout_seconds: float = 300.0) -> ProcessResult:
+                seen_cmds.append(list(cmd))
+                return ProcessResult(exit_code=2, stdout=json.dumps(payload), stderr="")
+
+            artifact = build_rfc_with_verifier(
+                topic=f"Rotate credentials {secret}",
+                verifier="crossproof",
+                tier="L",
+                crossproof_runner=_mock_runner,
+            )
+            self.assertNotIn("leakCanary123456", " ".join(seen_cmds[0]))
+            self.assertEqual(len(artifact["obligations"]), 2)
+            self.assertEqual(artifact["verifier"]["exit_code"], 2)
+
+            # Auto verifier fallback preserves caller tier L -> heavy.
+            artifact_l = build_rfc_with_verifier(
+                topic="Large migration",
+                verifier="auto",
+                tier="L",
+                crossproof_bin="/nonexistent/crossproof-cli",
+            )
+            self.assertEqual(artifact_l["proposed_items"][0]["tier"], "L")
+            self.assertEqual(artifact_l["proposed_items"][0]["track"], "heavy")
+
+            # Error output redacts secrets from stderr.
+            with self.assertRaises(CrossproofExecutionError) as cm:
+                run_crossproof_decide(
+                    question="Test",
+                    runner=lambda cmd, **_: ProcessResult(exit_code=1, stdout="", stderr=f"failed with {secret}"),
+                )
+            self.assertNotIn("leakCanary123456", str(cm.exception))
 
 
 if __name__ == "__main__":

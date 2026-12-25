@@ -386,12 +386,15 @@ def apply_crossproof_decision_to_rfc(
 
     decision_evidence_base: dict[str, Any] = {
         "engine": "crossproof",
+        "ok": result.ok,
+        "exit_code": result.exit_code,
         "run_id": result.run_id,
         "trace_dir": result.trace_dir,
         "status": result.status,
         "disposition": result.disposition,
         "diversity_tier": result.diversity_tier,
         "obligation_set_sha256": result.obligation_set_sha256,
+        "obligations": [dict(o) for o in result.obligations],
         "winner_cid": result.winner_cid,
         "dissent_cid": result.dissent_cid,
         "trace_summary": dict(result.trace_summary),
@@ -467,12 +470,12 @@ def apply_crossproof_decision_to_rfc(
     updated["consensus"] = consensus
     updated["disagreements"] = disagreements
     updated["blind_spots"] = blind_spots
+    updated["obligations"] = [dict(o) for o in result.obligations]
     updated["rejected_counterexamples"] = rejected_counterexamples
     updated["proposed_items"] = proposed_items
     updated["verifier"] = {
         "mode": verifier_mode,
         "used": "crossproof",
-        "ok": result.ok,
         **decision_evidence_base,
     }
     return _redact_artifact(updated)
@@ -503,12 +506,17 @@ def _run_optional_crossproof(
         if not avail.available:
             return None, {"mode": "auto", "used": "none", "reason": avail.reason}
 
+    # Redact secrets before passing topic/constraints to external verifier CLI arguments.
+    safe_topic = redact_text(topic)
+    safe_must = tuple(redact_text(str(m)) for m in must)
+    safe_forbid = tuple(redact_text(str(f)) for f in forbid)
+
     # Explicit `--verifier crossproof` or available `auto` runs fail-closed.
     result = run_crossproof_decide(
-        question=topic,
+        question=safe_topic,
         cwd=repo_path,
-        must=must,
-        forbid=forbid,
+        must=safe_must,
+        forbid=safe_forbid,
         anchors=anchors,
         timeout_seconds=crossproof_timeout,
         executable=crossproof_bin,
@@ -674,7 +682,7 @@ def build_rfc_with_verifier(
 ) -> dict[str, Any]:
     """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
     verifier_mode = _normalize_verifier_mode(verifier)
-    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id)
+    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier)
     cp_result, verifier_meta = _run_optional_crossproof(
         topic=topic,
         verifier=verifier_mode,
@@ -696,10 +704,14 @@ def build_rfc_with_verifier(
     return _redact_artifact(artifact)
 
 
-def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None) -> dict[str, Any]:
+def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M") -> dict[str, Any]:
     """Create a structured, promotable RFC skeleton (zero model invocations)."""
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
+    norm_tier = str(tier or "M").strip().upper()
+    if norm_tier not in {"S", "M", "L"}:
+        raise ValueError(f"Unsupported tier {tier!r}; allowed: ['S', 'M', 'L']")
+    track = "heavy" if norm_tier == "L" else ("fast" if norm_tier == "S" else "standard")
     rid = rfc_id or ("rfc_" + uuid.uuid4().hex[:12])
     clean_topic = redact_text(topic)
     item = {
@@ -708,9 +720,9 @@ def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None) -> dict[str, Any
         "objective": clean_topic,
         "root_cause": f"Stage 0 discussion topic: {clean_topic}",
         "status": "approved",
-        "tier": "M",
+        "tier": norm_tier,
         "risk": "normal",
-        "track": "standard",
+        "track": track,
         "task_kind": "feature",
         "acceptance_criteria": [
             {
@@ -824,6 +836,8 @@ def promote_rfc_to_task_contracts(
             if ver.get("used") == "crossproof":
                 decision_evidence = {
                     "engine": "crossproof",
+                    "ok": ver.get("ok"),
+                    "exit_code": ver.get("exit_code"),
                     "run_id": ver.get("run_id", ""),
                     "trace_dir": ver.get("trace_dir", ""),
                     "status": ver.get("status", ""),
@@ -832,6 +846,16 @@ def promote_rfc_to_task_contracts(
                     "winner_cid": ver.get("winner_cid", ""),
                     "rejected_counterexamples": list(artifact.get("rejected_counterexamples") or []),
                 }
+        if isinstance(decision_evidence, dict) and decision_evidence.get("engine") == "crossproof":
+            if (
+                decision_evidence.get("ok") is not True
+                or str(decision_evidence.get("disposition") or "").upper() != "ADOPT"
+                or decision_evidence.get("exit_code") not in (0, None)
+                or not str(decision_evidence.get("winner_cid") or "").strip()
+            ):
+                raise ValueError(
+                    "Refusing to promote item with non-ADOPT or invalid Crossproof decision_evidence"
+                )
         run_id = str(item.get("run_id") or f"{rfc_id}-{item_id}")
         contract = make_task_contract(
             run_id=run_id,

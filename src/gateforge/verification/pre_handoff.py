@@ -28,6 +28,7 @@ def run_local_checks(
     cwd: Path,
     cas: RedactedCAS,
     timeout_seconds: float = 300.0,
+    env: dict[str, str] | None = None,
 ) -> list[LocalCheckResult]:
     results: list[LocalCheckResult] = []
     for cmd in commands:
@@ -35,6 +36,7 @@ def run_local_checks(
             cmd,
             shell=True,
             cwd=str(cwd),
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,

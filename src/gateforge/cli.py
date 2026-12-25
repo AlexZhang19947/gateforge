@@ -13,6 +13,7 @@ from gateforge import __version__
 from gateforge.adapters.crossproof import CrossproofAdapterError
 from gateforge.adapters.integrations.github import GitHubClient, resolve_github_token
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
+from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.discuss import (
     build_rfc_with_verifier,
@@ -604,12 +605,12 @@ def main(argv: list[str] | None = None) -> int:
                 crossproof_timeout=args.crossproof_timeout,
             )
         except (ValueError, CrossproofAdapterError) as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 2 if isinstance(exc, ValueError) else 1
         if args.write_rfc:
             path = write_rfc_artifact(artifact=artifact, state_root=state_root)
             artifact = {**artifact, "rfc_path": str(path)}
-        print(json.dumps(artifact, indent=2, sort_keys=True))
+        print(json.dumps(redact_obj(artifact), indent=2, sort_keys=True))
         return 0
 
     if args.command == "drive":
@@ -619,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 ci_log_text = Path(args.ci_log_file).read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
-                print(json.dumps({"ok": False, "error": f"Cannot read CI log file: {exc}"}), file=sys.stderr)
+                print(json.dumps({"ok": False, "error": redact_text(f"Cannot read CI log file: {exc}")}), file=sys.stderr)
                 return 1
         try:
             result = drive_run_pipeline(
@@ -635,9 +636,9 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_seconds=args.timeout,
             )
         except Exception as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 1
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(redact_obj(result), indent=2, sort_keys=True))
         return 0 if result.get("ok") else 1
 
     if args.command == "promote":

@@ -184,6 +184,7 @@ class RunStateMachine:
         event_type: str = "STATE_TRANSITION",
         event_payload: dict[str, Any] | None = None,
         pre_commit_check: Callable[[Any], None] | None = None,
+        require_no_blocking_wal: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
@@ -216,6 +217,7 @@ class RunStateMachine:
                 run_id,
                 expected_epoch,
                 expected_phase=expected_phase_guard,
+                require_no_blocking_wal=require_no_blocking_wal,
                 pre_commit_check=pre_commit_check,
                 event_type=event_type,
                 event_payload=event_payload or updates,
@@ -305,14 +307,30 @@ class RunStateMachine:
         if hits:
             results["HIGH_RISK_GATE"] = "WAITING_HUMAN"
 
-        self.store.save_contract(
-            run_id,
-            expected_epoch,
-            "execution_handoff.v1",
-            handoff,
-            candidate_id=cid,
-            round_num=handoff["round"],
-        )
+        def _save_handoff_in_tx(conn: Any) -> None:
+            row = conn.execute(
+                "SELECT phase, status, phase_results_json FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise TransitionError(f"Run not found: {run_id}")
+            if row["phase"] not in {"IMPLEMENT", "VERIFY"}:
+                raise TransitionError(
+                    f"Cannot submit handoff when run {run_id} is in phase {row['phase']!r}"
+                )
+            if row["status"] in {"WAITING_HUMAN", "BLOCKED", "UNKNOWN", "TAKEN_OVER", "CANCELLED", "SUPERSEDED", "COMPLETED", "FAILED"}:
+                raise TransitionError(
+                    f"Cannot submit handoff when run {run_id} is in halting status {row['status']!r}"
+                )
+            self.store._save_contract_tx(
+                conn,
+                run_id,
+                "execution_handoff.v1",
+                handoff,
+                candidate_id=cid,
+                round_num=handoff["round"],
+            )
+
         return self.transition(
             run_id,
             expected_epoch,
@@ -324,6 +342,7 @@ class RunStateMachine:
             active_candidate_id=cid,
             active_executor_pid=None,
             phase_results=results,
+            pre_commit_check=_save_handoff_in_tx,
             event_type="HANDOFF_ACCEPTED",
             event_payload={
                 "candidate_id": cid,
@@ -387,6 +406,10 @@ class RunStateMachine:
             if live_results.get("HIGH_RISK_GATE") == "WAITING_HUMAN" or row["status"] == "WAITING_HUMAN":
                 raise TransitionError(
                     "HIGH_RISK_GATE_REQUIRED: run entered WAITING_HUMAN before verdict commit"
+                )
+            if row["status"] in {"TAKEN_OVER", "BLOCKED", "UNKNOWN", "CANCELLED", "SUPERSEDED", "COMPLETED", "FAILED"}:
+                raise TransitionError(
+                    f"Run {run_id} is in halting status {row['status']!r}; verdict commit refused"
                 )
             if row["active_candidate_id"] != verdict["bound_candidate_id"]:
                 raise TransitionError(

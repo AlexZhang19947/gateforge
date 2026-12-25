@@ -371,6 +371,26 @@ class ControlPlaneStore:
             for r in rows
         ]
 
+    def _save_contract_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        schema_version: str,
+        payload: dict[str, Any],
+        *,
+        candidate_id: str | None = None,
+        round_num: int | None = None,
+    ) -> int:
+        sanitized = redact_obj(payload)
+        cur = conn.execute(
+            """
+            INSERT INTO contracts (run_id, schema_version, candidate_id, round, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, schema_version, candidate_id, round_num, json.dumps(sanitized, sort_keys=True), utc_now_iso()),
+        )
+        return int(cur.lastrowid)
+
     def save_contract(
         self,
         run_id: str,
@@ -381,19 +401,18 @@ class ControlPlaneStore:
         candidate_id: str | None = None,
         round_num: int | None = None,
     ) -> int:
-        sanitized = redact_obj(payload)
         with self.transaction() as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != expected_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
-            cur = conn.execute(
-                """
-                INSERT INTO contracts (run_id, schema_version, candidate_id, round, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (run_id, schema_version, candidate_id, round_num, json.dumps(sanitized, sort_keys=True), utc_now_iso()),
+            return self._save_contract_tx(
+                conn,
+                run_id,
+                schema_version,
+                payload,
+                candidate_id=candidate_id,
+                round_num=round_num,
             )
-            return int(cur.lastrowid)
 
     def get_contracts(self, run_id: str, schema_version: str | None = None) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:

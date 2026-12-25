@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from gateforge.adapters.process_utils import ProcessResult, run_in_process_group
+from gateforge.core.redactor import redact_text
 
 
 class CrossproofAdapterError(RuntimeError):
@@ -211,7 +212,13 @@ def build_crossproof_decide_command(
     return cmd
 
 
-def _summarize_trace_dir(trace_dir: str, *, memo_cas_sha256: str = "") -> dict[str, Any]:
+def _summarize_trace_dir(
+    trace_dir: str,
+    *,
+    memo_cas_sha256: str = "",
+    base_cwd: str | Path | None = None,
+    expected_run_id: str = "",
+) -> dict[str, Any]:
     """Read-only summary of a Crossproof `.trace/<run_id>/` directory."""
     summary: dict[str, Any] = {
         "trace_dir": trace_dir,
@@ -223,10 +230,17 @@ def _summarize_trace_dir(trace_dir: str, *, memo_cas_sha256: str = "") -> dict[s
     }
     if not trace_dir:
         return summary
-    tpath = Path(trace_dir)
+    raw_path = Path(trace_dir)
+    if not raw_path.is_absolute() and base_cwd is not None:
+        tpath = (Path(base_cwd) / raw_path).resolve()
+    else:
+        tpath = raw_path
+    summary["resolved_trace_dir"] = str(tpath)
     if not tpath.is_dir():
         return summary
     summary["exists"] = True
+    if expected_run_id:
+        summary["run_id_dir_match"] = tpath.name == expected_run_id
 
     manifest_path = tpath / "manifest.json"
     if manifest_path.is_file():
@@ -267,6 +281,7 @@ def parse_crossproof_decide_output(
     stdout: str,
     *,
     exit_code: int = 0,
+    base_cwd: str | Path | None = None,
 ) -> CrossproofDecideResult:
     """Strictly parse `crossproof decide --json` stdout into a structured result (fail-closed)."""
     text = (stdout or "").strip()
@@ -297,8 +312,19 @@ def parse_crossproof_decide_output(
         raise CrossproofParseError("Crossproof decide JSON 'obligations' must be a list of objects")
 
     ok = bool(payload["ok"])
+    # Native Crossproof contract: exit_code=0 iff ok=True; exit_code=2 iff ok=False.
+    if exit_code == 2 and ok:
+        raise CrossproofParseError("Contradictory Crossproof output: exit_code=2 cannot report ok=True")
+    if exit_code == 0 and not ok:
+        raise CrossproofParseError("Contradictory Crossproof output: exit_code=0 cannot report ok=False")
+
     status = str(payload["status"]).strip()
     disposition = str(payload.get("disposition") or status).strip()
+    if ok and disposition.upper() != "ADOPT":
+        raise CrossproofParseError(
+            f"Contradictory Crossproof output: ok=True requires disposition='ADOPT', got {disposition!r}"
+        )
+
     question = str(payload.get("question") or "").strip()
     run_id = str(payload.get("run_id") or "").strip()
     trace_dir = str(payload.get("trace_dir") or "").strip()
@@ -365,42 +391,50 @@ def parse_crossproof_decide_output(
                 seen_rejected.add(cid)
                 rejected.append(merged)
 
-    # Include any reserve_queue entries not already present in adopted_candidates.
+    # Include reserve_queue entries only when they have an explicit ADOPT decision.
     raw_reserve = payload.get("reserve_queue")
     if isinstance(raw_reserve, list):
         for entry in raw_reserve:
             if not isinstance(entry, dict):
                 continue
             cid = str(entry.get("cid") or "").strip()
-            if cid and cid not in seen_adopted:
+            if not cid or cid in seen_adopted:
+                continue
+            dec = latest_dec_by_cid.get(cid)
+            if dec is not None and _effective_verdict(dec) == "ADOPT":
                 cand = cand_by_cid.get(cid, entry)
-                dec = latest_dec_by_cid.get(cid, {"decision": "ADOPT", "effective_verdict": "ADOPT"})
                 seen_adopted.add(cid)
                 adopted.append(_merge_card(cid, cand, dec))
 
     winner: dict[str, Any] | None = None
-    if winner_cid:
-        if winner_cid in cand_by_cid or winner_cid in latest_dec_by_cid:
-            winner = _merge_card(
-                winner_cid,
-                cand_by_cid.get(winner_cid, {"cid": winner_cid}),
-                latest_dec_by_cid.get(winner_cid),
-            )
-            if winner_cid not in seen_adopted and ok:
-                seen_adopted.add(winner_cid)
-                adopted.insert(0, winner)
-        elif ok:
+    if ok:
+        if not winner_cid:
+            raise CrossproofParseError("Crossproof decide reported ok=True without a winner_cid")
+        if winner_cid not in cand_by_cid:
             raise CrossproofParseError(
-                f"Crossproof decide reported ok=True with winner_cid={winner_cid!r} not found in candidates/decisions"
+                f"Crossproof decide winner_cid={winner_cid!r} not found in candidates"
             )
-    elif ok:
-        raise CrossproofParseError("Crossproof decide reported ok=True without a winner_cid")
+        winner_dec = latest_dec_by_cid.get(winner_cid)
+        if winner_dec is None or _effective_verdict(winner_dec) != "ADOPT":
+            raise CrossproofParseError(
+                f"Contradictory Crossproof output: winner_cid={winner_cid!r} lacks final ADOPT verdict"
+            )
+        winner = _merge_card(winner_cid, cand_by_cid[winner_cid], winner_dec)
+    elif winner_cid:
+        raise CrossproofParseError(
+            f"Contradictory Crossproof output: ok=False cannot specify winner_cid={winner_cid!r}"
+        )
 
     # Place winner first in adopted_candidates for deterministic consumption.
     if winner is not None:
         adopted.sort(key=lambda item: (0 if item["cid"] == winner["cid"] else 1, item.get("upside_rank") or 99))
 
-    trace_summary = _summarize_trace_dir(trace_dir, memo_cas_sha256=memo_cas_sha256)
+    trace_summary = _summarize_trace_dir(
+        trace_dir,
+        memo_cas_sha256=memo_cas_sha256,
+        base_cwd=base_cwd,
+        expected_run_id=run_id,
+    )
 
     return CrossproofDecideResult(
         ok=ok,
@@ -496,9 +530,9 @@ def run_crossproof_decide(
 
     # Crossproof native contract: rc=0 (ADOPT winner) or rc=2 (lawful non-ADOPT exit with JSON).
     if proc.exit_code not in (0, 2):
-        err_excerpt = (proc.stderr or proc.stdout or "").strip()[:300]
+        err_excerpt = redact_text((proc.stderr or proc.stdout or "").strip())[:300]
         raise CrossproofExecutionError(
             f"Crossproof decide failed with exit_code={proc.exit_code}: {err_excerpt}"
         )
 
-    return parse_crossproof_decide_output(proc.stdout, exit_code=proc.exit_code)
+    return parse_crossproof_decide_output(proc.stdout, exit_code=proc.exit_code, base_cwd=cwd)
