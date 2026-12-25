@@ -251,6 +251,8 @@ class RunStateMachine:
         timed_out: bool = False,
         exit_reason: str | None = None,
         cleanup_receipt: dict[str, Any] | None = None,
+        pre_commit_check: Callable[[Any], None] | None = None,
+        require_no_blocking_wal: bool = False,
     ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         retries = int(run["pre_handoff_retries"]) + 1
@@ -279,6 +281,8 @@ class RunStateMachine:
                 status="BLOCKED",
                 pre_handoff_retries=retries,
                 active_executor_pid=None,
+                pre_commit_check=pre_commit_check,
+                require_no_blocking_wal=require_no_blocking_wal,
                 event_type=event_type,
                 event_payload=payload,
             )
@@ -288,6 +292,8 @@ class RunStateMachine:
             phase="IMPLEMENT",
             status="RUNNING",
             pre_handoff_retries=retries,
+            pre_commit_check=pre_commit_check,
+            require_no_blocking_wal=require_no_blocking_wal,
             event_type="PRE_HANDOFF_RETRY",
             event_payload=payload,
         )
@@ -551,6 +557,10 @@ class RunStateMachine:
         run = self.store.get_run(run_id)
         if run["status"] != "TAKEN_OVER":
             raise TransitionError(f"handback requires TAKEN_OVER status, got {run['status']}")
+        if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN":
+            raise TransitionError(
+                f"HIGH_RISK_GATE_REQUIRED: run {run_id} has pending HIGH_RISK_GATE; approve gate before handback"
+            )
         if not handoff.get("human_authored", False):
             raise ContractValidationError("handback execution_handoff must set human_authored=True")
         if handoff.get("round") != max(1, int(run["round"]) + 1 if int(run["round"]) > 0 else 1):

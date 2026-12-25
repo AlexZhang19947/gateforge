@@ -291,7 +291,7 @@ def parse_crossproof_decide_output(
     try:
         payload = json.loads(text)
     except (json.JSONDecodeError, ValueError) as exc:
-        raise CrossproofParseError(f"Crossproof decide stdout is not valid JSON: {exc}") from exc
+        raise CrossproofParseError(redact_text(f"Crossproof decide stdout is not valid JSON: {exc}")) from exc
 
     if not isinstance(payload, dict):
         raise CrossproofParseError("Crossproof decide JSON root must be an object")
@@ -323,7 +323,9 @@ def parse_crossproof_decide_output(
     if ok:
         if not isinstance(raw_disp, str) or raw_disp.strip().upper() != "ADOPT":
             raise CrossproofParseError(
-                f"Contradictory Crossproof output: ok=True requires explicit disposition='ADOPT', got {raw_disp!r}"
+                redact_text(
+                    f"Contradictory Crossproof output: ok=True requires explicit disposition='ADOPT', got {raw_disp!r}"
+                )
             )
         disposition = raw_disp.strip()
     else:
@@ -416,17 +418,17 @@ def parse_crossproof_decide_output(
             raise CrossproofParseError("Crossproof decide reported ok=True without a winner_cid")
         if winner_cid not in cand_by_cid:
             raise CrossproofParseError(
-                f"Crossproof decide winner_cid={winner_cid!r} not found in candidates"
+                redact_text(f"Crossproof decide winner_cid={winner_cid!r} not found in candidates")
             )
         winner_dec = latest_dec_by_cid.get(winner_cid)
         if winner_dec is None or _effective_verdict(winner_dec) != "ADOPT":
             raise CrossproofParseError(
-                f"Contradictory Crossproof output: winner_cid={winner_cid!r} lacks final ADOPT verdict"
+                redact_text(f"Contradictory Crossproof output: winner_cid={winner_cid!r} lacks final ADOPT verdict")
             )
         winner = _merge_card(winner_cid, cand_by_cid[winner_cid], winner_dec)
     elif winner_cid:
         raise CrossproofParseError(
-            f"Contradictory Crossproof output: ok=False cannot specify winner_cid={winner_cid!r}"
+            redact_text(f"Contradictory Crossproof output: ok=False cannot specify winner_cid={winner_cid!r}")
         )
 
     # Place winner first in adopted_candidates for deterministic consumption.
@@ -504,12 +506,12 @@ def run_crossproof_decide(
         must=tuple(redact_text(str(m)) for m in must),
         forbid=tuple(redact_text(str(f)) for f in forbid),
         anchors=tuple(redact_text(str(a)) for a in anchors),
-        attach_files=attach_files,
+        attach_files=tuple(redact_text(str(f)) for f in attach_files),
         candidates=candidates,
         max_repairs=max_repairs,
         prior_art_policy=prior_art_policy,
-        trace_root=trace_root,
-        config_path=config_path,
+        trace_root=redact_text(str(trace_root)) if trace_root is not None else None,
+        config_path=redact_text(str(config_path)) if config_path is not None else None,
         model_timeout_seconds=timeout_seconds,
         strict_cross_family=strict_cross_family,
         demo_scripted=demo_scripted,

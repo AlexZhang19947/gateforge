@@ -519,7 +519,13 @@ class TestBatch3Drive(unittest.TestCase):
             self.assertEqual(reviewer.calls, 1)
 
             # Forbidden external write command in local checks must be blocked before execution.
-            for bad_cmd in ("gh pr create --fill", "gh -R owner/repo pr create", "git -C . push origin main"):
+            for bad_cmd in (
+                "gh pr create --fill",
+                "gh -R owner/repo pr create",
+                "gh api repos/o/r/issues --method=POST",
+                "gh api repos/o/r/issues -f title=hi",
+                "git -C . push origin main",
+            ):
                 rid = f"run_forb_{abs(hash(bad_cmd)) % 10000}"
                 _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id=rid)
                 res_cmd = drive_run_pipeline(
@@ -975,6 +981,23 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             with self.assertRaises(ValueError):
                 promote_rfc_to_task_contracts(
                     rfc_id=tampered["rfc_id"],
+                    state_root=state_root,
+                    project_id="proj-1",
+                    repo_id="github:demo/repo",
+                )
+
+            # On a winner RFC, tampering a non-winner item to status='approved' + decision_evidence={} must also fail.
+            win_payload = _sample_crossproof_payload(trace_dir, ok=True)
+            win_artifact = build_rfc_with_verifier(
+                topic="Winner RFC",
+                verifier="crossproof",
+                crossproof_runner=lambda *a, **kw: ProcessResult(exit_code=0, stdout=json.dumps(win_payload), stderr=""),
+            )
+            win_artifact["proposed_items"].append({"item_id": "c-2", "title": "Reserve bypass", "status": "approved", "decision_evidence": {}})
+            write_rfc_artifact(artifact=win_artifact, state_root=state_root)
+            with self.assertRaises(ValueError):
+                promote_rfc_to_task_contracts(
+                    rfc_id=win_artifact["rfc_id"],
                     state_root=state_root,
                     project_id="proj-1",
                     repo_id="github:demo/repo",

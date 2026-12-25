@@ -132,7 +132,7 @@ _CREDENTIAL_KEY_RE = re.compile(r"(?i)(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY
 
 _FORBIDDEN_EXTERNAL_WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bgh\b[^;&|]*\b(pr|issue|release)\s+(create|merge|close|edit|comment)\b"),
-    re.compile(r"(?i)\bgh\b[^;&|]*\bapi\b[^;&|]*(-X|--method)\s*(POST|PUT|PATCH|DELETE)\b"),
+    re.compile(r"(?i)\bgh\b[^;&|]*\bapi\b[^;&|]*((-X|--method)[\s=]+(POST|PUT|PATCH|DELETE)\b|(\s|^)(-[fF]|--field|--raw-field|--input)\b)"),
     re.compile(r"(?i)\bgit\b[^;&|]*\bpush\b"),
     re.compile(r"(?i)\bgit\b[^;&|]*\bremote\s+set-url\b"),
 )
@@ -149,11 +149,13 @@ def normalize_drive_until(until: str | None) -> str:
 
 
 def _build_isolated_check_env(isolated_home: Path) -> dict[str, str]:
-    """Strip external-write credentials, redirect HOME/XDG, and disable auth prompts for local checks."""
+    """Strip external-write credentials, git config overrides, redirect HOME/XDG, and disable auth prompts."""
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in _EXTERNAL_CREDENTIAL_ENV_KEYS and not _CREDENTIAL_KEY_RE.search(k)
+        if k not in _EXTERNAL_CREDENTIAL_ENV_KEYS
+        and not _CREDENTIAL_KEY_RE.search(k)
+        and not k.upper().startswith("GIT_CONFIG_")
     }
     env["HOME"] = str(isolated_home)
     env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
@@ -378,51 +380,75 @@ def _execute_implement_step(
 ) -> dict[str, Any]:
     """Execute one IMPLEMENT step inside an isolated worktree and submit a handoff."""
     run_id = str(run["run_id"])
+    guard = _make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id)
+
+    def _fail_pre_handoff(reason_text: str, **extra_kwargs: Any) -> dict[str, Any]:
+        safe_reason = redact_text(reason_text)
+        updated = fsm.record_pre_handoff_failure(
+            run_id,
+            owner_epoch,
+            safe_reason,
+            has_continuing_executor=False,
+            pre_commit_check=guard,
+            require_no_blocking_wal=True,
+            **extra_kwargs,
+        )
+        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": safe_reason}
+
     # Fail closed if project security policy (high_risk_paths, protected_test_paths, l1_commands) cannot be verified.
     if profile is None:
-        reason = f"PROFILE_REQUIRED: cannot verify high_risk_paths policy ({profile_error or 'profile unavailable'})"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+        return _fail_pre_handoff(
+            f"PROFILE_REQUIRED: cannot verify high_risk_paths policy ({profile_error or 'profile unavailable'})"
+        )
 
     high_risk_paths, hr_err = _validate_string_list_policy(profile, "high_risk_paths")
     if hr_err is not None or high_risk_paths is None:
-        reason = hr_err or "INVALID_PROFILE_POLICY: high_risk_paths"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+        return _fail_pre_handoff(hr_err or "INVALID_PROFILE_POLICY: high_risk_paths")
 
     protected_test_paths, pt_err = _validate_string_list_policy(profile, "protected_test_paths")
     if pt_err is not None or protected_test_paths is None:
-        reason = pt_err or "INVALID_PROFILE_POLICY: protected_test_paths"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+        return _fail_pre_handoff(pt_err or "INVALID_PROFILE_POLICY: protected_test_paths")
+
+    profile_ver = profile.get("verification") or {}
+    if isinstance(profile_ver, dict):
+        pv_pt, pv_err = _validate_string_list_policy(profile_ver, "protected_test_paths")
+        if pv_err is not None or pv_pt is None:
+            return _fail_pre_handoff(pv_err or "INVALID_PROFILE_POLICY: verification.protected_test_paths")
+        for item in pv_pt:
+            if item not in protected_test_paths:
+                protected_test_paths.append(item)
 
     repo_cfg = _resolve_repo_cfg_strict(profile, str(run["repo_id"]))
     if repo_cfg is None:
-        reason = f"REPO_MISMATCH: repo_id {run['repo_id']!r} is not declared in profile {profile.get('project_id')!r}"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+        return _fail_pre_handoff(
+            f"REPO_MISMATCH: repo_id {run['repo_id']!r} is not declared in profile {profile.get('project_id')!r}"
+        )
+
+    repo_ver = repo_cfg.get("verification") or {}
+    if isinstance(repo_ver, dict):
+        rv_pt, rv_err = _validate_string_list_policy(repo_ver, "protected_test_paths")
+        if rv_err is not None or rv_pt is None:
+            return _fail_pre_handoff(rv_err or "INVALID_PROFILE_POLICY: repo.verification.protected_test_paths")
+        for item in rv_pt:
+            if item not in protected_test_paths:
+                protected_test_paths.append(item)
 
     contracts = store.get_contracts(run_id, "task_contract.v1")
     if not contracts:
-        reason = f"Run {run_id} is missing task_contract.v1"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+        return _fail_pre_handoff(f"Run {run_id} is missing task_contract.v1")
     task_contract = contracts[-1]
 
-    # Validate slot and timeout BEFORE transitioning to RUNNING so invalid inputs never wedge the run.
+    # Validate slot, adapter, and timeout BEFORE transitioning to RUNNING so invalid inputs never wedge the run.
     routing = run.get("routing_snapshot") or {}
     coder_slot = (routing.get("frozen_slots") or {}).get("slot:coder")
     if not isinstance(coder_slot, dict):
-        reason = "routing snapshot is missing slot:coder"
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        return _fail_pre_handoff("routing snapshot is missing slot:coder")
 
     try:
         effective_timeout = resolve_executor_timeout_seconds(str(run["track"]), timeout_seconds)
-    except ValueError as exc:
-        reason = redact_text(f"invalid_timeout: {exc}")
-        updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        adapter = coder_adapter_override if coder_adapter_override is not None else select_adapter_for_slot(coder_slot)
+    except Exception as exc:
+        return _fail_pre_handoff(f"invalid_executor_config: {exc}")
 
     base_branch = str(repo_cfg.get("default_base_branch") or "main")
     expected_paths = list(task_contract.get("expected_paths") or [])
@@ -432,15 +458,10 @@ def _execute_implement_step(
     if local_check_commands is not None:
         commands = list(local_check_commands)
     else:
-        profile_ver = profile.get("verification") or {}
-        repo_ver = repo_cfg.get("verification") or {}
         commands = list(repo_ver.get("l1_commands") or profile_ver.get("l1_commands") or [])
     forbidden_cmd_err = _validate_local_check_commands(commands)
     if forbidden_cmd_err is not None:
-        updated = fsm.record_pre_handoff_failure(
-            run_id, owner_epoch, forbidden_cmd_err, has_continuing_executor=False, exit_reason="forbidden_command"
-        )
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": forbidden_cmd_err}
+        return _fail_pre_handoff(forbidden_cmd_err, exit_reason="forbidden_command")
 
     branch_name = str(run.get("branch_name") or f"gateforge/{run_id}")
     wt_raw = run.get("worktree_path")
@@ -467,9 +488,7 @@ def _execute_implement_step(
     else:
         source_repo = repo_path_override or (Path(repo_cfg["local_path"]) if repo_cfg.get("local_path") else None)
         if source_repo is None or not Path(source_repo).exists():
-            reason = f"Cannot resolve repository path for run {run_id}; pass --repo or configure profile"
-            updated = fsm.record_pre_handoff_failure(run_id, owner_epoch, reason, has_continuing_executor=False)
-            return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": redact_text(reason)}
+            return _fail_pre_handoff(f"Cannot resolve repository path for run {run_id}; pass --repo or configure profile")
         worktree_path = Path(state_root) / "worktrees" / run_id
         run = store.update_run_cas(
             run_id,
@@ -493,13 +512,8 @@ def _execute_implement_step(
                 worktree_path=worktree_path,
             )
         except Exception as exc:
-            reason = redact_text(f"worktree_creation_failed: {exc}")
-            updated = fsm.record_pre_handoff_failure(
-                run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="worktree_error"
-            )
-            return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+            return _fail_pre_handoff(f"worktree_creation_failed: {exc}", exit_reason="worktree_error")
 
-    adapter = coder_adapter_override if coder_adapter_override is not None else select_adapter_for_slot(coder_slot)
     declared_model = str(coder_slot.get("model") or "")
     effort = str(coder_slot.get("effort") or "medium")
     prompt = (
@@ -518,11 +532,7 @@ def _execute_implement_step(
             timeout_seconds=effective_timeout,
         )
     except Exception as exc:
-        reason = redact_text(f"executor_error: {exc}")
-        updated = fsm.record_pre_handoff_failure(
-            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="executor_error"
-        )
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        return _fail_pre_handoff(f"executor_error: {exc}", exit_reason="executor_error")
 
     model_verification_blocked = False
     verification_reason = ""
@@ -556,35 +566,22 @@ def _execute_implement_step(
     if invocation.exit_code != 0 or getattr(invocation, "timed_out", False):
         partial_files = _list_worktree_partial_changes(worktree_path)
         redacted_err = redact_text(invocation.stderr.strip())[:200]
-        reason = f"executor exit_code={invocation.exit_code}: {redacted_err}"
-        updated = fsm.record_pre_handoff_failure(
-            run_id,
-            owner_epoch,
-            reason,
-            has_continuing_executor=False,
+        res = _fail_pre_handoff(
+            f"executor exit_code={invocation.exit_code}: {redacted_err}",
             timed_out=bool(getattr(invocation, "timed_out", False)),
             exit_reason=str(getattr(invocation, "exit_reason", None) or "nonzero_exit"),
             cleanup_receipt=getattr(invocation, "cleanup_receipt", None),
         )
-        return {
-            "ok": False,
-            "phase": updated["phase"],
-            "status": updated["status"],
-            "reason": reason,
-            "partial_changed_files": partial_files,
-        }
+        res["partial_changed_files"] = partial_files
+        return res
 
     if model_verification_blocked:
-        reason = redact_text(f"model verification failed: {verification_reason}")
-        updated = fsm.record_pre_handoff_failure(
-            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="model_mismatch"
-        )
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        return _fail_pre_handoff(f"model verification failed: {verification_reason}", exit_reason="model_mismatch")
 
-    _commit_worktree_changes(worktree_path, run_id)
-    facts = _collect_git_facts(worktree_path, base_sha)
-    cas = RedactedCAS(Path(state_root) / "cas")
     try:
+        _commit_worktree_changes(worktree_path, run_id)
+        facts = _collect_git_facts(worktree_path, base_sha)
+        cas = RedactedCAS(Path(state_root) / "cas")
         with tempfile.TemporaryDirectory(prefix="gf-check-home-") as iso_home:
             local_checks: list[LocalCheckResult] = run_local_checks(
                 commands=commands,
@@ -593,16 +590,9 @@ def _execute_implement_step(
                 env=_build_isolated_check_env(Path(iso_home)),
             )
     except Exception as exc:
-        reason = redact_text(f"local_checks_error: {exc}")
-        updated = fsm.record_pre_handoff_failure(
-            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="local_checks_error"
-        )
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        return _fail_pre_handoff(f"post_executor_error: {exc}", exit_reason="post_executor_error")
 
     round_num = max(1, int(run.get("round") or 0) + 1)
-    for item in (repo_cfg.get("verification") or {}).get("protected_test_paths") or []:
-        if isinstance(item, str) and item not in protected_test_paths:
-            protected_test_paths.append(item)
 
     # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
     effective_causal_repro = causal_repro
@@ -630,10 +620,7 @@ def _execute_implement_step(
     scan_clean = bool(handoff["control_plane_facts"].get("secret_scan_ok"))
     if failed_checks or not scan_clean:
         reason = "local_checks_failed" if failed_checks else "secret_scan_failed"
-        updated = fsm.record_pre_handoff_failure(
-            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason=reason
-        )
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        return _fail_pre_handoff(reason, exit_reason=reason)
 
     try:
         updated = fsm.submit_handoff(
@@ -644,11 +631,7 @@ def _execute_implement_step(
             extra_pre_commit_check=_make_lease_only_guard(lease_key=lease_key, driver_id=driver_id),
         )
     except ContractValidationError as exc:
-        reason = redact_text(f"handoff_contract_invalid: {exc}")
-        updated = fsm.record_pre_handoff_failure(
-            run_id, owner_epoch, reason, has_continuing_executor=False, exit_reason="contract_validation_failed"
-        )
-        return {"ok": False, "phase": updated["phase"], "status": updated["status"], "reason": reason}
+        return _fail_pre_handoff(f"handoff_contract_invalid: {exc}", exit_reason="contract_validation_failed")
     return {
         "ok": True,
         "phase": updated["phase"],
@@ -855,6 +838,8 @@ def drive_run_pipeline(
                             owner_epoch,
                             phase="ROUTE_PRE_REVIEW",
                             status="BLOCKED",
+                            require_no_blocking_wal=True,
+                            pre_commit_check=_make_pre_commit_guard(run_id, lease_key=lease_key, driver_id=driver_id),
                             event_type="DRIVE_PRE_REVIEW_BLOCKED",
                             event_payload={"reason": "routing_snapshot is missing frozen_slots"},
                         )

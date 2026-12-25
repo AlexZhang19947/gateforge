@@ -853,23 +853,28 @@ def promote_rfc_to_task_contracts(
         )
         decision_evidence = item.get("decision_evidence")
         if rfc_used_crossproof:
+            # Never synthesize or copy winner evidence onto an item whose decision_evidence was stripped/emptied.
             if not isinstance(decision_evidence, dict) or not decision_evidence:
-                decision_evidence = {
-                    "engine": "crossproof",
-                    "ok": top_verifier.get("ok"),
-                    "exit_code": top_verifier.get("exit_code"),
-                    "run_id": top_verifier.get("run_id", ""),
-                    "trace_dir": top_verifier.get("trace_dir", ""),
-                    "status": top_verifier.get("status", ""),
-                    "disposition": top_verifier.get("disposition", ""),
-                    "obligation_set_sha256": top_verifier.get("obligation_set_sha256", ""),
-                    "winner_cid": top_verifier.get("winner_cid", ""),
-                    "candidate_cid": top_verifier.get("winner_cid", ""),
-                    "rejected_counterexamples": list(artifact.get("rejected_counterexamples") or []),
-                }
+                raise ValueError(
+                    f"Refusing to promote item {item_id!r} from Crossproof RFC without explicit decision_evidence"
+                )
+            if decision_evidence.get("engine") != "crossproof":
+                raise ValueError(
+                    f"Refusing to promote item {item_id!r}: expected Crossproof decision_evidence"
+                )
+            top_winner = str(top_verifier.get("winner_cid") or "").strip()
+            ev_cid = str(decision_evidence.get("candidate_cid") or "").strip()
+            if not ev_cid or (ev_cid.lower() != item_id.lower() and ev_cid != top_winner):
+                raise ValueError(
+                    f"Refusing to promote item {item_id!r}: candidate_cid {ev_cid!r} does not match item"
+                )
+            if decision_evidence.get("is_winner") is not True or ev_cid != top_winner:
+                raise ValueError(
+                    f"Refusing to promote non-winner Crossproof candidate {ev_cid!r} (winner is {top_winner!r})"
+                )
         if isinstance(decision_evidence, dict) and decision_evidence.get("engine") == "crossproof":
             winner_cid = str(decision_evidence.get("winner_cid") or "").strip()
-            candidate_cid = str(decision_evidence.get("candidate_cid") or winner_cid).strip()
+            candidate_cid = str(decision_evidence.get("candidate_cid") or "").strip()
             if (
                 decision_evidence.get("ok") is not True
                 or decision_evidence.get("exit_code") != 0
