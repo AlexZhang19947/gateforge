@@ -112,53 +112,65 @@ def _coerce_findings(parsed: Any) -> list[dict[str, Any]] | None:
 
 
 def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
-    """Extract a findings list from pure JSON, fenced JSON, or JSON embedded in prose.
+    """Extract a findings list from pure JSON, fenced JSON, or a top-level findings object in prose.
 
-    Fails closed (raises ReviewerOutputParseError) on blank or unparseable output so
-    a crashed or malformed reviewer can never be mistaken for zero findings.
+    Fails closed (raises ReviewerOutputParseError) on blank, truncated, malformed, or
+    unrelated JSON output so a crashed or malformed reviewer can never be mistaken for zero findings.
     """
     text = (stdout or "").strip()
     if not text:
         raise ReviewerOutputParseError("Reviewer produced empty output; failing closed")
 
-    candidates: list[str] = []
+    # If the output begins as JSON, it must parse completely as a valid findings payload.
+    # Never descend into truncated JSON or fenced blocks embedded inside JSON strings.
+    if text[0] in "{[":
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ReviewerOutputParseError(
+                "Reviewer produced truncated or malformed JSON output; failing closed"
+            ) from exc
+        findings = _coerce_findings(parsed)
+        if findings is not None:
+            return findings
+        raise ReviewerOutputParseError(
+            "Reviewer JSON output is missing a valid findings list; failing closed"
+        )
+
+    # Check explicit markdown fenced blocks first (must parse cleanly as complete JSON).
     for match in re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE):
         block = match.group(1).strip()
-        if block:
-            candidates.append(block)
-    candidates.append(text)
-
-    decoder = json.JSONDecoder()
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, ValueError):
-            parsed = None
-        if parsed is not None:
-            findings = _coerce_findings(parsed)
-            if findings is not None:
-                return findings
-            # Candidate is valid JSON, but not a valid findings payload (e.g. {"error": ..., "details": []});
-            # never descend into nested arrays inside an unrelated JSON document.
+        if not block:
             continue
+        try:
+            parsed = json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        findings = _coerce_findings(parsed)
+        if findings is not None:
+            return findings
 
-        idx = 0
-        length = len(candidate)
-        while idx < length:
-            ch = candidate[idx]
-            if ch not in "[{":
-                idx += 1
-                continue
-            try:
-                parsed, end_idx = decoder.raw_decode(candidate, idx)
-            except (json.JSONDecodeError, ValueError):
-                idx += 1
-                continue
+    # Fallback for prose wrapping a top-level {"findings": [...]} object.
+    # Never accept bare arrays in prose or descend into nested fields of unrelated objects.
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] != "{":
+            idx += 1
+            continue
+        try:
+            parsed, end_idx = decoder.raw_decode(text, idx)
+        except (json.JSONDecodeError, ValueError):
+            raise ReviewerOutputParseError(
+                "Reviewer output contains truncated or malformed JSON object; failing closed"
+            )
+        if isinstance(parsed, dict) and "findings" in parsed:
             findings = _coerce_findings(parsed)
             if findings is not None:
                 return findings
-            # Skip past the entire decoded JSON value so nested arrays are never mistaken for findings.
-            idx = max(end_idx, idx + 1)
+        idx = max(end_idx, idx + 1)
+
     raise ReviewerOutputParseError(
         "Reviewer output could not be parsed as valid findings JSON; failing closed"
     )

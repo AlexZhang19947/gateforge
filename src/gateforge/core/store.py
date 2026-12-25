@@ -240,6 +240,7 @@ class ControlPlaneStore:
         increment_epoch: bool = False,
         expected_phase: str | None = None,
         require_no_blocking_wal: bool = False,
+        pre_commit_check: Any = None,
         event_type: str | None = None,
         event_payload: dict[str, Any] | None = None,
         **fields: Any,
@@ -287,8 +288,9 @@ class ControlPlaneStore:
             where_clauses.append("phase = ?")
             params.append(expected_phase)
 
+        enforce_wal_clean = bool(require_no_blocking_wal) or (fields.get("phase") == "CLOSED")
         with self.transaction() as conn:
-            if require_no_blocking_wal:
+            if enforce_wal_clean:
                 blocking = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM wal_ops
@@ -300,6 +302,8 @@ class ControlPlaneStore:
                     raise BlockingWALError(
                         f"Run {run_id} has {int(blocking['cnt'])} pending or MANUAL_REQUIRED WAL op(s)"
                     )
+            if pre_commit_check is not None:
+                pre_commit_check(conn)
             cur = conn.execute(
                 f"UPDATE runs SET {', '.join(set_clauses)} WHERE {' AND '.join(where_clauses)}",
                 params,

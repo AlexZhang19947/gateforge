@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Callable
 
 from gateforge.contracts.schemas import (
@@ -182,8 +183,7 @@ class RunStateMachine:
         status: str | None = None,
         event_type: str = "STATE_TRANSITION",
         event_payload: dict[str, Any] | None = None,
-        _via_closeout: bool = False,
-        require_no_blocking_wal: bool = False,
+        pre_commit_check: Callable[[Any], None] | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
@@ -196,7 +196,7 @@ class RunStateMachine:
         current_phase = str(run["phase"])
         expected_phase_guard: str | None = None
         if phase is not None:
-            if phase == "CLOSED" and not _via_closeout:
+            if phase == "CLOSED":
                 raise TransitionError("Direct transition to CLOSED is forbidden; use confirm_done()")
             allowed_targets = ALLOWED_PHASE_TRANSITIONS.get(current_phase, frozenset())
             if phase not in allowed_targets:
@@ -216,7 +216,7 @@ class RunStateMachine:
                 run_id,
                 expected_epoch,
                 expected_phase=expected_phase_guard,
-                require_no_blocking_wal=require_no_blocking_wal,
+                pre_commit_check=pre_commit_check,
                 event_type=event_type,
                 event_payload=event_payload or updates,
                 **updates,
@@ -375,20 +375,69 @@ class RunStateMachine:
             candidate_id=verdict["bound_candidate_id"],
             round_num=verdict["round"],
         )
+
+        def _check_verdict_preconditions_in_tx(conn: Any) -> None:
+            row = conn.execute(
+                "SELECT active_candidate_id, status, phase_results_json FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise TransitionError(f"Run not found: {run_id}")
+            live_results = json.loads(row["phase_results_json"] or "{}")
+            if live_results.get("HIGH_RISK_GATE") == "WAITING_HUMAN" or row["status"] == "WAITING_HUMAN":
+                raise TransitionError(
+                    "HIGH_RISK_GATE_REQUIRED: run entered WAITING_HUMAN before verdict commit"
+                )
+            if row["active_candidate_id"] != verdict["bound_candidate_id"]:
+                raise TransitionError(
+                    f"Stale verdict candidate {verdict['bound_candidate_id']} != live {row['active_candidate_id']}"
+                )
+
         decision = verdict["tribunal_decision"]
         if decision == "UPHELD":
-            return self.transition(run_id, expected_epoch, phase="MERGE", status="READY", event_type="VERDICT_UPHELD")
+            return self.transition(
+                run_id,
+                expected_epoch,
+                phase="MERGE",
+                status="READY",
+                event_type="VERDICT_UPHELD",
+                pre_commit_check=_check_verdict_preconditions_in_tx,
+            )
         if decision == "ARBITRATION_REQUIRED" or verdict["oscillation_detected"]:
             return self.transition(
-                run_id, expected_epoch, phase="VERIFY", status="WAITING_HUMAN", event_type="GATE_ARBITRATION"
+                run_id,
+                expected_epoch,
+                phase="VERIFY",
+                status="WAITING_HUMAN",
+                event_type="GATE_ARBITRATION",
+                pre_commit_check=_check_verdict_preconditions_in_tx,
             )
         if decision == "BLOCKED":
-            return self.transition(run_id, expected_epoch, phase="VERIFY", status="BLOCKED", event_type="VERDICT_BLOCKED")
+            return self.transition(
+                run_id,
+                expected_epoch,
+                phase="VERIFY",
+                status="BLOCKED",
+                event_type="VERDICT_BLOCKED",
+                pre_commit_check=_check_verdict_preconditions_in_tx,
+            )
         if verdict["round"] >= self.max_review_rounds:
             return self.transition(
-                run_id, expected_epoch, phase="VERIFY", status="WAITING_HUMAN", event_type="MAX_ROUNDS_ARBITRATION"
+                run_id,
+                expected_epoch,
+                phase="VERIFY",
+                status="WAITING_HUMAN",
+                event_type="MAX_ROUNDS_ARBITRATION",
+                pre_commit_check=_check_verdict_preconditions_in_tx,
             )
-        return self.transition(run_id, expected_epoch, phase="IMPLEMENT", status="READY", event_type="CHANGES_REQUESTED")
+        return self.transition(
+            run_id,
+            expected_epoch,
+            phase="IMPLEMENT",
+            status="READY",
+            event_type="CHANGES_REQUESTED",
+            pre_commit_check=_check_verdict_preconditions_in_tx,
+        )
 
     def mark_staging_not_applicable(self, run_id: str, expected_epoch: int) -> dict[str, Any]:
         run = self.store.get_run(run_id)

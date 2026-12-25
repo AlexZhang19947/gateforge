@@ -293,19 +293,28 @@ def _classify_switch_failure_reason(
     invocation: EngineInvocationResult,
     *,
     model_verification_blocked: bool = False,
+    model_verified: bool = True,
 ) -> str:
     """Classify failure reason for pool switching; forbidden reasons ALWAYS take precedence."""
-    if model_verification_blocked:
+    if model_verification_blocked or not model_verified:
         return "model_mismatch"
     structured_reason = str(getattr(invocation, "exit_reason", "") or "").strip().lower()
     if structured_reason in FORBIDDEN_SWITCH_REASONS:
         return structured_reason
 
     combined = f"{invocation.stderr}\n{invocation.stdout}".lower()
-    if any(tok in combined for tok in ("401", "unauthorized", "invalid api key", "authentication failed", "auth failed")):
+    if any(
+        tok in combined
+        for tok in ("auth_failed", "401", "unauthorized", "invalid api key", "authentication failed", "auth failed")
+    ):
         return "auth_failed"
-    if any(tok in combined for tok in ("403", "permission denied", "forbidden", "access denied")):
+    if any(
+        tok in combined
+        for tok in ("permission_denied", "403", "permission denied", "forbidden", "access denied")
+    ):
         return "permission_denied"
+    if any(tok in combined for tok in ("model_mismatch", "model mismatch", "actual_model mismatch")):
+        return "model_mismatch"
     if any(tok in combined for tok in ("secret_scan_failed", "secret detected")):
         return "secret_scan_failed"
     if any(tok in combined for tok in ("unknown_external_side_effect", "unknown external side effect")):
@@ -598,6 +607,7 @@ def run_delivery_pipeline(
             switch_reason = _classify_switch_failure_reason(
                 invocation,
                 model_verification_blocked=model_verification_blocked,
+                model_verified=model_verified,
             )
             stopped = _is_executor_confirmed_stopped(invocation)
             if slot_cfg.get("fallback_pools"):

@@ -8,9 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from gateforge.core.fsm import RunStateMachine
 from gateforge.core.redactor import redact_obj
-from gateforge.core.store import BlockingWALError, ControlPlaneStore, utc_now_iso
+from gateforge.core.store import BlockingWALError, ControlPlaneStore, PhaseConflictError, utc_now_iso
 from gateforge.core.wal import ExternalWAL
 
 
@@ -28,17 +27,83 @@ class CleanupCheckResult:
     reasons: list[str]
 
 
+_VALID_MERGE_STATUSES = frozenset({"MERGED", "PASSED", "SUCCESS", "COMPLETED", "OK"})
+
+
 def _is_valid_merge_receipt(receipt: dict[str, Any], active_candidate_id: str | None) -> bool:
-    if active_candidate_id and receipt.get("candidate_id") != active_candidate_id:
+    if not active_candidate_id:
+        return False
+    if receipt.get("candidate_id") != active_candidate_id:
         return False
     payload = receipt.get("payload")
     if not isinstance(payload, dict):
         return False
     if payload.get("merged") is False or payload.get("ok") is False:
         return False
-    if str(payload.get("status") or "").strip().upper() in {"FAILED", "ERROR", "REJECTED"}:
+    raw_status = payload.get("status")
+    if raw_status is not None and str(raw_status).strip().upper() not in _VALID_MERGE_STATUSES:
         return False
     return bool(payload.get("merged") is True or payload.get("merge_sha") or payload.get("sha"))
+
+
+def _validate_closeout_in_tx(conn: Any, run_id: str) -> None:
+    """Re-verify all closeout preconditions atomically inside the final CLOSED SQLite transaction."""
+    row = conn.execute(
+        "SELECT phase, status, active_candidate_id, phase_results_json FROM runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        raise CloseoutPreconditionError(f"Run not found: {run_id}")
+    if row["phase"] != "GATE_DONE":
+        raise CloseoutPreconditionError(
+            f"confirm-done requires phase='GATE_DONE', got phase={row['phase']!r}"
+        )
+    if row["status"] not in {"WAITING_HUMAN", "PENDING_DONE", "READY"}:
+        raise CloseoutPreconditionError(
+            f"confirm-done requires status in WAITING_HUMAN/PENDING_DONE/READY, got {row['status']!r}"
+        )
+
+    active_candidate_id = row["active_candidate_id"]
+    merge_rows = conn.execute(
+        "SELECT candidate_id, payload_json FROM receipts WHERE run_id = ? AND receipt_type = 'merge_receipt' ORDER BY receipt_id ASC",
+        (run_id,),
+    ).fetchall()
+    merge_receipts = [
+        {"candidate_id": r["candidate_id"], "payload": json.loads(r["payload_json"])}
+        for r in merge_rows
+    ]
+    if not any(_is_valid_merge_receipt(r, active_candidate_id) for r in merge_receipts):
+        raise CloseoutPreconditionError(
+            "confirm-done requires a valid successful merge_receipt bound to the active candidate"
+        )
+
+    phase_results = json.loads(row["phase_results_json"] or "{}")
+    staging_result = phase_results.get("STAGING_VERIFY")
+    if staging_result is not None:
+        if staging_result not in {"PASSED", "NOT_APPLICABLE"}:
+            raise CloseoutPreconditionError(
+                f"confirm-done blocked: STAGING_VERIFY phase result is {staging_result!r}, not PASSED/NOT_APPLICABLE"
+            )
+    else:
+        staging_rows = conn.execute(
+            "SELECT candidate_id, payload_json FROM receipts WHERE run_id = ? AND receipt_type = 'staging_verify_receipt' ORDER BY receipt_id ASC",
+            (run_id,),
+        ).fetchall()
+        candidate_receipts = [
+            {"candidate_id": r["candidate_id"], "payload": json.loads(r["payload_json"])}
+            for r in staging_rows
+            if r["candidate_id"] == active_candidate_id
+        ]
+        latest_staging = candidate_receipts[-1] if candidate_receipts else None
+        latest_passed = (
+            latest_staging is not None
+            and isinstance(latest_staging.get("payload"), dict)
+            and latest_staging["payload"].get("status") == "PASSED"
+        )
+        if not latest_passed:
+            raise CloseoutPreconditionError(
+                "confirm-done requires STAGING_VERIFY to be PASSED or NOT_APPLICABLE (or latest candidate staging_verify_receipt PASSED)"
+            )
 
 
 def _validate_closeout_preconditions(
@@ -156,17 +221,18 @@ def confirm_done(
 
     store.add_receipt(run_id, owner_epoch, "confirm_done_receipt", results)
     try:
-        RunStateMachine(store).transition(
+        store.update_run_cas(
             run_id,
             owner_epoch,
+            expected_phase="GATE_DONE",
+            require_no_blocking_wal=True,
+            pre_commit_check=lambda conn: _validate_closeout_in_tx(conn, run_id),
             phase="CLOSED",
             status="COMPLETED",
             event_type="CONFIRMED_DONE",
             event_payload={"closes_issue": closes_issue},
-            _via_closeout=True,
-            require_no_blocking_wal=True,
         )
-    except BlockingWALError as exc:
+    except (BlockingWALError, PhaseConflictError) as exc:
         raise CloseoutPreconditionError(f"confirm-done blocked atomically: {exc}") from exc
     return results
 

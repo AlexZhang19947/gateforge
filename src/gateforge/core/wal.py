@@ -218,28 +218,29 @@ class ExternalWAL:
         run_id: str,
         owner_epoch: int,
         probe_fn: Callable[[dict[str, Any]], ReconcileOutcome],
-        allow_reclaim_dispatched: bool = False,
         reconcile_lease_seconds: float = 60.0,
     ) -> list[dict[str, Any]]:
         """Reconcile all non-terminal WAL operations by probing remote truth.
 
-        Protects in-flight DISPATCHED ops in the same owner_epoch from preemption and
-        serializes concurrent reconcile attempts per op via an exclusive lease lock.
+        Never preempts an in-flight DISPATCHED op under the same owner_epoch, and
+        serializes concurrent reconcile attempts per op via an exclusive lease lock
+        re-verified before committing the terminal state.
         """
         reconciled: list[dict[str, Any]] = []
         for op in self.list_pending_reconcile(run_id):
             op_id = int(op["op_id"])
-            if op["state"] == "DISPATCHED" and int(op["owner_epoch"]) == owner_epoch and not allow_reclaim_dispatched:
+            if op["state"] == "DISPATCHED" and int(op["owner_epoch"]) == owner_epoch:
                 raise WALStateConflictError(
                     f"WAL op {op_id} is actively DISPATCHED under current owner_epoch={owner_epoch}; "
-                    "cannot preempt in-flight dispatch without epoch takeover or explicit allow_reclaim_dispatched=True"
+                    "cannot preempt in-flight dispatch without epoch takeover"
                 )
             lock_key = f"wal_reconcile:{run_id}:{op_id}"
-            now_mono = time.monotonic()
-            expires_mono = now_mono + reconcile_lease_seconds
+            lease_acquired_mono = time.monotonic()
+            lease_expires_mono = lease_acquired_mono + reconcile_lease_seconds
 
             def _claim_reconcile_lock(conn: Any) -> None:
-                conn.execute("DELETE FROM locks WHERE lock_key = ? AND expires_mono <= ?", (lock_key, now_mono))
+                now_m = time.monotonic()
+                conn.execute("DELETE FROM locks WHERE lock_key = ? AND expires_mono <= ?", (lock_key, now_m))
                 existing = conn.execute("SELECT owner_run_id FROM locks WHERE lock_key = ?", (lock_key,)).fetchone()
                 if existing is not None:
                     raise WALStateConflictError(
@@ -250,8 +251,25 @@ class ExternalWAL:
                     INSERT INTO locks (lock_key, lock_level, owner_run_id, owner_epoch, acquired_mono, expires_mono)
                     VALUES (?, 99, ?, ?, ?, ?)
                     """,
-                    (lock_key, run_id, owner_epoch, now_mono, expires_mono),
+                    (lock_key, run_id, owner_epoch, lease_acquired_mono, lease_expires_mono),
                 )
+
+            def _verify_reconcile_lock(conn: Any) -> None:
+                now_m = time.monotonic()
+                row = conn.execute(
+                    "SELECT owner_run_id, owner_epoch, acquired_mono, expires_mono FROM locks WHERE lock_key = ?",
+                    (lock_key,),
+                ).fetchone()
+                if row is None:
+                    raise WALStateConflictError(f"Reconcile lease {lock_key!r} lost before commit")
+                if (
+                    row["owner_run_id"] != run_id
+                    or int(row["owner_epoch"]) != owner_epoch
+                    or float(row["acquired_mono"]) != lease_acquired_mono
+                ):
+                    raise WALStateConflictError(f"Reconcile lease {lock_key!r} was superseded by another reconciler")
+                if float(row["expires_mono"]) <= now_m:
+                    raise WALStateConflictError(f"Reconcile lease {lock_key!r} expired before commit")
 
             self._transition_state(
                 op_id,
@@ -271,13 +289,17 @@ class ExternalWAL:
                     expected_state="RECONCILE",
                     result=outcome.result,
                     error_text=outcome.error_text,
+                    pre_commit_check=_verify_reconcile_lock,
                 )
                 reconciled.append(updated)
             finally:
                 with self.store.transaction() as conn:
                     conn.execute(
-                        "DELETE FROM locks WHERE lock_key = ? AND owner_run_id = ? AND owner_epoch = ?",
-                        (lock_key, run_id, owner_epoch),
+                        """
+                        DELETE FROM locks
+                        WHERE lock_key = ? AND owner_run_id = ? AND owner_epoch = ? AND acquired_mono = ?
+                        """,
+                        (lock_key, run_id, owner_epoch, lease_acquired_mono),
                     )
         return reconciled
 

@@ -731,7 +731,7 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         ep = run["owner_epoch"]
         head_sha = "b" * 40
         cand_id = "cand_1234567890abcdef12345678"
-        self.store.update_run_cas(run["run_id"], ep, active_candidate_id=cand_id)
+        self.store.update_run_cas(run["run_id"], ep, phase="MERGE", status="READY", active_candidate_id=cand_id)
         approval = {"candidate_id": cand_id, "commit_id": head_sha, "approver": "alice", "approver_type": "human"}
         dispatched: list[dict[str, Any]] = []
 
@@ -884,8 +884,9 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             status="WAITING_HUMAN",
             phase_results={"STAGING_VERIFY": "FAILED"},
         )
-        # Old candidate or merged=False receipt + historical PASSED staging receipt must be rejected.
+        # Old candidate, merged=False, or status=PENDING receipt + historical PASSED staging receipt must be rejected.
         self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": False}, candidate_id=h1["candidate"]["candidate_id"])
+        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"status": "PENDING", "sha": "e" * 40}, candidate_id=h1["candidate"]["candidate_id"])
         self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True}, candidate_id="cand_stale")
         self.store.add_receipt(run_b1["run_id"], ep1, "staging_verify_receipt", {"status": "PASSED"})
         with self.assertRaises(CloseoutPreconditionError):
@@ -895,9 +896,13 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         with self.assertRaises(CloseoutPreconditionError):
             confirm_done(store=self.store, wal=self.wal, run_id=run_b1["run_id"], owner_epoch=ep1, closes_issue=True, human_confirmed=True)
 
-        # B2: nested empty array in error JSON must fail closed, not return [].
+        # B2: nested empty array, truncated JSON, and fenced block inside JSON string must all fail closed.
         with self.assertRaises(ReviewerOutputParseError):
             _parse_findings_from_stdout('{"error": "review failed", "details": []}')
+        with self.assertRaises(ReviewerOutputParseError):
+            _parse_findings_from_stdout('{"error": "fail", "details": []')
+        with self.assertRaises(ReviewerOutputParseError):
+            _parse_findings_from_stdout('{"error": "see ```json\\n[]\\n```"}')
         with self.assertRaises(ReviewerOutputParseError):
             _parse_findings_from_stdout('Prefix {"error": "boom", "details": []} suffix')
 
@@ -964,7 +969,7 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         run_b6 = self._start_run("run_adv_b6", track="heavy")
         ep6 = run_b6["owner_epoch"]
         cand6 = "cand_b6_00000000000000000000"
-        self.store.update_run_cas(run_b6["run_id"], ep6, active_candidate_id=cand6)
+        self.store.update_run_cas(run_b6["run_id"], ep6, phase="MERGE", status="READY", active_candidate_id=cand6)
         head6 = "d" * 40
         approval6 = {"candidate_id": cand6, "commit_id": head6, "approver": "alice", "approver_type": "human"}
         b6_dispatched: list[dict[str, Any]] = []
@@ -1055,6 +1060,19 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 model_verification_blocked=True,
             ),
             "model_mismatch",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "", "", "m", "other-model", timed_out=True, exit_reason="timeout"),
+                model_verified=False,
+            ),
+            "model_mismatch",
+        )
+        self.assertEqual(
+            _classify_switch_failure_reason(
+                EngineInvocationResult(1, "", "auth_failed while connecting", "m", "m", timed_out=True, exit_reason="timeout"),
+            ),
+            "auth_failed",
         )
         self.assertEqual(
             _classify_switch_failure_reason(

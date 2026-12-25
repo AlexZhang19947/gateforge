@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -150,6 +151,12 @@ def execute_serial_merge(
     )
 
     run = store.get_run(run_id)
+    if run.get("phase") != "MERGE":
+        raise MergeGateError(
+            f"Merge requires run phase='MERGE', got phase={run.get('phase')!r}"
+        )
+    if run.get("status") == "WAITING_HUMAN":
+        raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: cannot merge while run status is WAITING_HUMAN")
     db_candidate_id = run.get("active_candidate_id")
     if db_candidate_id != active_candidate_id:
         raise ApprovalStaleError(
@@ -211,7 +218,47 @@ def execute_serial_merge(
                 f"In-lock Required CI check not passing (required_ci_passed={remote.get('required_ci_passed')!r})"
             )
 
-        # Atomically verify lock validity inside the WAL INTENT_RECORDED -> DISPATCHED transaction.
+        def _verify_merge_invariants_in_tx(conn: Any) -> None:
+            locks.assert_locks_valid_in_tx(
+                conn,
+                lock_keys=acquired,
+                run_id=run_id,
+                owner_epoch=owner_epoch,
+            )
+            row = conn.execute(
+                "SELECT phase, status, track, active_candidate_id, phase_results_json FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise MergeGateError(f"Run not found during merge dispatch: {run_id}")
+            if row["phase"] != "MERGE":
+                raise MergeGateError(
+                    f"In-tx merge gate rejected: phase={row['phase']!r}, expected 'MERGE'"
+                )
+            if row["status"] == "WAITING_HUMAN":
+                raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: run entered WAITING_HUMAN before merge dispatch")
+            if row["active_candidate_id"] != active_candidate_id:
+                raise ApprovalStaleError(
+                    f"In-tx candidate drift: requested {active_candidate_id!r} != live {row['active_candidate_id']!r}"
+                )
+            live_results = json.loads(row["phase_results_json"] or "{}")
+            if live_results.get("HIGH_RISK_GATE") == "WAITING_HUMAN":
+                raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: HIGH_RISK_GATE is WAITING_HUMAN")
+            live_high_risk = (
+                (row["track"] == "heavy")
+                or (live_results.get("HIGH_RISK_GATE") is not None)
+                or bool(is_high_risk)
+            )
+            if live_high_risk and not effective_high_risk:
+                _validate_approval_policy(
+                    profile=profile,
+                    approval_receipt=approval_receipt,
+                    remote_state=remote,
+                    is_high_risk=True,
+                )
+
+        # Atomically verify lock validity, live candidate, phase, and high-risk policy
+        # inside the WAL INTENT_RECORDED -> DISPATCHED transaction.
         op = wal.execute_with_wal(
             run_id=run_id,
             owner_epoch=owner_epoch,
@@ -225,12 +272,7 @@ def execute_serial_merge(
                 "candidate_id": active_candidate_id,
             },
             dispatch_fn=merge_dispatch_fn,
-            pre_dispatch_tx_check=lambda conn: locks.assert_locks_valid_in_tx(
-                conn,
-                lock_keys=acquired,
-                run_id=run_id,
-                owner_epoch=owner_epoch,
-            ),
+            pre_dispatch_tx_check=_verify_merge_invariants_in_tx,
         )
         store.add_receipt(run_id, owner_epoch, "merge_receipt", op["result"] or {}, candidate_id=active_candidate_id)
         claims.release_all(run_id)
