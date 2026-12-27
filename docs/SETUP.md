@@ -1,5 +1,8 @@
 # GateForge Setup & Configuration Guide
 
+> Live OpenCode is blocked in this build. The examples below describe configuration only. New automatic suggestions prefer detected Codex or Orca over OpenCode. Existing selections are preserved. Check each role’s availability before execution.
+
+
 Configure GateForge for your own AI subscriptions and repositories in under 2 minutes (macOS, Linux, and Windows).
 
 ---
@@ -274,6 +277,15 @@ Supply only amounts confirmed for that attempt. Omit any unavailable field. Gate
 validates the reference format, membership and uniqueness within the file. The operator
 is responsible for verifying the underlying receipt. Quota window percentages, including
 unchanged values, never establish allowance consumption or cash paid.
+
+Use an owner-controlled directory with no group or other write access.
+Rates and billing must be owned, stable regular files up to 1 MiB, with no
+links, extra fields or duplicate keys. Use 0644 or stricter for public rates
+and 0600 or stricter for private billing. Unsupported ownership checks fail
+closed. A normal attempt with a confirmed operator receipt can show
+`observed.incremental_cash_usd = "0"`. For a probe the same entry appears
+only in `attempts[].unverified_operator_amounts.incremental_cash_usd`.
+The amount in `observed` stays null. This is not independent proof of payment.
 
 [Offline acceptance index](acceptance.json) lists criteria 1–100 by delivery phase and
 unittest ID. Run `python -m unittest discover -s tests -v` from the repository root.

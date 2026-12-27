@@ -370,6 +370,15 @@ class GoRuntime:
         self._guard()
         require_quiescent_native(self.db)
         result = self._run(args, home, env, work, timeout)
+        if args[1] == "run":
+            # The primary stream can arrive before process, native and quota checks.
+            from gateforge.adapters.base import EngineInvocationResult
+            from gateforge.adapters.opencode_runtime import observed_events
+            from gateforge.core.metering import stream_meter
+            from gateforge.core.model_invocation import retain_observation
+            retain_observation(EngineInvocationResult(
+                1, "", "", self.slot["model"], None, meter=stream_meter(result.stdout),
+                observed_events=observed_events(result.stdout)), self.report.get("before_pct", {}))
         cleanup = result.cleanup_receipt or {}
         require(cleanup.get("reaped") is True and cleanup.get("process_group_terminated") is True,
                 "PROCESS_GROUP_UNRESOLVED")
@@ -446,7 +455,8 @@ class GoRuntime:
                         "PROJECT_CONFIG_FORBIDDEN")
             env = self._environment(home, work)
             binary = self._inspect(home, env, work)
-            before = self.report["used_pct"]
+            before = self.report.pop("used_pct")
+            self.report["before_pct"] = before
             def guarded(args, *, timeout_seconds, **kwargs):
                 current, proof, _, proof_hash = self._binding()
                 require(str(current) == binary and time.time() < proof["expires_at"]
@@ -465,6 +475,8 @@ class GoRuntime:
                 except StopIteration as done:
                     result = done.value
                     break
+            from gateforge.core.model_invocation import retain_observation
+            retain_observation(result, before)
             if "diagnostic" in self.report:
                 # Stop immediately. The preflight snapshot is not a post-call reading.
                 self.report.pop("used_pct", None)

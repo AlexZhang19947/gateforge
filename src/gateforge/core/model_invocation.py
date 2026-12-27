@@ -21,6 +21,24 @@ from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_
 _dispatch = ContextVar("model_dispatch", default=None)
 
 
+_observation = ContextVar("model_observation", default=None)
+
+
+def retain_observation(result, before):
+    """Retain a bounded fallback for this dispatch only, never an authorization."""
+    from gateforge.core.metering import WINDOWS, projection
+    pending = _observation.get()
+    attempt = active_dispatch()
+    if pending is None or attempt is None or pending[0] is not attempt:
+        return
+    windows = {k:v for k,v in before.items() if k in WINDOWS and type(v) in (int,float) and 0 <= v <= 100}
+    pending[1]["verification"] = {
+        "request_id":attempt.request_id, "invocation_id":attempt.attempt_id,
+        "completed":False, "verified":False, "identity_status":"UNVERIFIED",
+        "meter":projection(result), "runtime":{"before_pct":windows},
+    }
+
+
 def active_dispatch():
     return _dispatch.get()
 
@@ -233,13 +251,17 @@ class Attempt:
     def dispatch(self, fn):
         # BEGIN IMMEDIATE and the expected-state comparison select the sole caller.
         self.advance("PREPARED", "DISPATCHED")
+        observed = {}
+        token = _observation.set((self, observed))
         try:
             with self.dispatch_scope():
                 return fn()
         except Exception as exc:
             code = diagnostic(exc)
-            self.advance("DISPATCHED", "UNKNOWN", diagnostic=code)
+            self.advance("DISPATCHED", "UNKNOWN", diagnostic=code, **observed)
             raise TransitionError("Model dispatch outcome unknown: " + code) from None
+        finally:
+            _observation.reset(token)
 
     def check_return(self, result, check):
         """Preserve this response as uncertain when post-dispatch admission is lost."""

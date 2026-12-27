@@ -605,28 +605,106 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("private error body", json.dumps([report, item]))
 
     def test_ac32_73_74_76_85_runtime_changes_before_dispatch(self):
+        from gateforge.core.model_invocation import Attempt
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.core.fsm import TransitionError
+
         self.configure()
         self.runtime.preflight()
-        def blocked():
-            with self.assertRaises(RuntimeError):
-                self.runtime.invoke(prompt="private-input", cwd=self.repo, model=self.slot["model"], effort="high")
-            self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
-        self.auth[0]["connections"][0]["id"] = "changed"
-        blocked()
-        self.auth[0]["connections"][0]["id"] = "private-credential"
-        self.usage["data"]["go"]["weekly"]["limited"] = True
-        blocked()
-        self.usage["data"]["go"]["weekly"]["limited"] = False
-        self.profile["allowed_providers"].remove("opencode")
-        self.save()
-        blocked()
-        self.profile["allowed_providers"].append("opencode")
-        self.save()
-        self.binary.write_text("different")
-        blocked()
-        self.binary.write_text("offline")
-        (self.repo / "opencode.json").write_text("{}")
-        blocked()
+        before = self.runtime.identity
+        for key, code in (("account","ACCOUNT_MISMATCH"), ("quota","QUOTA_BLOCKED_WEEKLY"),
+                          ("policy","ROUTING_CHANGED"), ("binary","UNAPPROVED_EXECUTABLE"),
+                          ("project","PROJECT_CONFIG_FORBIDDEN"), ("unchanged",None)):
+            with self.subTest(change=key):
+                self.runtime.state_root = self.root / key
+                store = ControlPlaneStore(self.runtime.state_root / "state.db")
+                run = store.create_run(run_id=key, project_id="proj-drive", repo_id="local:test",
+                                       phase="IMPLEMENT", status="RUNNING", track="standard",
+                                       routing_snapshot=self.route)
+                attempt = Attempt.prepare(store, run, "slot:coder", {"runtime_binding":before}, lambda c: None)
+                self.calls.clear()
+                errors = []
+                def invoke():
+                    try:
+                        return self.runtime.invoke(prompt="test", cwd=self.repo, model=self.slot["model"], effort="high")
+                    except RoutingPolicyError as exc:
+                        errors.append(str(exc))
+                        raise
+                if key == "account":
+                    self.auth[0]["connections"][0]["id"] = "changed"
+                elif key == "quota":
+                    self.usage["data"]["go"]["weekly"]["limited"] = True
+                elif key == "policy":
+                    self.slot["subscription_policy"]["min_remaining_pct"] = 42
+                    self.save()
+                elif key == "binary":
+                    self.binary.write_text("different")
+                elif key == "project":
+                    (self.repo / "opencode.json").write_text("{}")
+                try:
+                    if code:
+                        with self.assertRaises(TransitionError):
+                            attempt.dispatch(invoke)
+                        self.assertEqual(errors, [code])
+                        self.assertEqual(attempt.read()[0], "UNKNOWN")
+                    else:
+                        self.assertEqual(attempt.dispatch(invoke).stdout, "OK")
+                    self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), int(not code))
+                finally:
+                    self.auth[0]["connections"][0]["id"] = "private-credential"
+                    self.usage["data"]["go"]["weekly"]["limited"] = False
+                    self.slot["subscription_policy"].pop("min_remaining_pct", None)
+                    self.save()
+                    self.binary.write_text("offline")
+                    if key == "project":
+                        (self.repo / "opencode.json").unlink()
+
+    def test_post_response_rejection_keeps_one_primary_observation(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.ops.doctor import runtime_report
+        from gateforge.ops.usage import usage_report
+        self.configure()
+        for mode, code in (("lookup","NATIVE_ACCOUNT_MISMATCH"), ("quota","QUOTA_BLOCKED_WEEKLY"),
+                           ("expiry","BILLING_UNVERIFIED"), ("normal",None)):
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                self.calls.clear()
+                seen = []
+                def recorded(runtime, args, home, env, cwd, timeout):
+                    raw = self.respond(runtime, args, home, env, cwd, timeout)
+                    if "session.message.list" in args:
+                        seen.append("lookup")
+                        if mode == "lookup":
+                            return _finished(0, raw.stdout.replace("private-credential","unrelated"), "")
+                        if mode == "quota":
+                            self.usage["data"]["go"]["weekly"]["limited"] = True
+                        if mode == "expiry":
+                            clock.return_value = self.proof["expires_at"]+1
+                    return raw
+                GoRuntime._run.side_effect = recorded
+                with patch("time.time",return_value=self.proof["checked_at"]+5) as clock:
+                    report = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=root,
+                                            slot_name="slot:coder", probe=True)
+                self.usage["data"]["go"]["weekly"]["limited"] = False
+                self.assertEqual(seen, ["lookup"])
+                self.assertEqual(sum(a[1]=="run" for a,_,_ in self.calls), 1)
+                result = usage_report(root,report["run_id"])
+                item, = result["attempts"]
+                self.assertEqual(item["tokens"]["input"],3)
+                self.assertEqual(result["observed"]["tokens"]["input"],3)
+                self.assertIsNone(result["observed"]["incremental_cash_usd"])
+                self.assertEqual(item["quota_used_pct"]["before"]["weekly"],23)
+                self.assertEqual(item["diagnostic"],code)
+                if code:
+                    self.assertEqual(report["inference"], "UNKNOWN")
+                    self.assertEqual(item["state"], "UNKNOWN")
+                    self.assertEqual(item["action"], "MANUAL_REQUIRED")
+                    self.assertEqual(item["quota_used_pct"]["after"],{})
+                    self.assertNotIn("used_pct", report["runtime"])
+                    self.assertNotIn("private-credential",json.dumps(result))
+                else:
+                    self.assertEqual(report["inference"],"VERIFIED")
+                    self.assertEqual(item["quota_used_pct"]["after"]["weekly"],23)
 
     def test_ac75_frozen_permission_billing_and_substitution(self):
         self.configure()
@@ -733,9 +811,9 @@ class PolicyTests(unittest.TestCase):
         from gateforge.ops.discuss import build_rfc_with_verifier
         from gateforge.adapters.crossproof import CrossproofExecutionError
         runner = Mock()
-        build_rfc_with_verifier(topic="test", verifier="none", crossproof_runner=runner)
+        build_rfc_with_verifier(state_root=self.state, topic="test", verifier="none", crossproof_runner=runner)
         with self.assertRaises(CrossproofExecutionError):
-            build_rfc_with_verifier(topic="test", verifier="crossproof", crossproof_runner=runner)
+            build_rfc_with_verifier(state_root=self.state, topic="test", verifier="crossproof", crossproof_runner=runner)
         runner.assert_not_called()
 
     def test_bound_coder_through_real_ledger(self):

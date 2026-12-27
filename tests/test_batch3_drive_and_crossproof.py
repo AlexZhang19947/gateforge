@@ -752,6 +752,11 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
     def setUp(self):
         from offline_adapters import allow_recorded_crossproof
         allow_recorded_crossproof(self)
+        from unittest.mock import patch
+        sentinel = patch("gateforge.routing.config.default_state_root",
+                         side_effect=AssertionError("test must supply a private state root"))
+        sentinel.start()
+        self.addCleanup(sentinel.stop)
 
     def test_command_builder_and_unavailable_detection(self) -> None:
         cmd = build_crossproof_decide_command(
@@ -786,6 +791,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                 return ProcessResult(exit_code=0, stdout=json.dumps(payload), stderr="")
 
             artifact = build_rfc_with_verifier(
+                state_root=Path(tmp) / "state",
                 external_authorization="offline-fixture",
                 topic="Choose idempotent WAL reconciliation design",
                 verifier="crossproof",
@@ -840,6 +846,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                 return ProcessResult(exit_code=2, stdout=json.dumps(payload), stderr="")
 
             artifact = build_rfc_with_verifier(
+                state_root=Path(tmp) / "state",
                 external_authorization="offline-fixture",
                 topic="Choose idempotent WAL reconciliation design",
                 verifier="crossproof",
@@ -895,6 +902,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             state_root = Path(tmp) / "state"
             # Missing binary under --verifier auto -> GateForge stays 100% standalone.
             artifact_auto = build_rfc_with_verifier(
+                state_root=Path(tmp) / "state",
                 external_authorization="offline-fixture",
                 topic="Refactor helper module",
                 verifier="auto",
@@ -972,6 +980,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                 return ProcessResult(exit_code=2, stdout=json.dumps(payload), stderr="")
 
             artifact = build_rfc_with_verifier(
+                state_root=Path(tmp) / "state",
                 external_authorization="offline-fixture",
                 topic=f"Rotate credentials {secret}",
                 verifier="crossproof",
@@ -984,6 +993,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
 
             # Auto verifier fallback preserves caller tier L -> heavy.
             artifact_l = build_rfc_with_verifier(
+                state_root=Path(tmp) / "state",
                 external_authorization="offline-fixture",
                 topic="Large migration",
                 verifier="auto",
@@ -1025,6 +1035,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             # On a winner RFC, tampering a non-winner item to status='approved' + decision_evidence={} must also fail.
             win_payload = _sample_crossproof_payload(trace_dir, ok=True)
             win_artifact = build_rfc_with_verifier(
+                state_root=Path(tmp) / "state",
                 external_authorization="offline-fixture",
                 topic="Winner RFC",
                 verifier="crossproof",

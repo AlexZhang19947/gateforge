@@ -203,6 +203,7 @@ class TestReport(unittest.TestCase):
         receipt = {"confirmed":True, "incremental_cash_usd":"0", "subscription_usd":"0.02", "receipt_sha256":"d"*64}
         doc = {"schema":"billing.v1", "currency":"USD", "run_ref":digest(self.rid),
                "source":"operator_receipt", "items":{attempt["attempt_ref"]:receipt}}
+        billing.touch(mode=0o600)
         billing.write_text(json.dumps(doc))
         amounts = self.report(rates=prices, billing=billing)["observed"]
         self.assertEqual(amounts["reference_usd"], "0.000148")

@@ -307,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, default=None, help="Override ~/.local/state/gateforge")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Incrementally initialize project config without overwriting models.json")
+    p_init = sub.add_parser("init", help="Initialize without overwriting models.json. Live OpenCode is blocked in this build.")
     p_init.add_argument("--project", required=True)
 
     invocation = sub.add_parser("invocation", help="Read invocation evidence offline")
@@ -327,8 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     usage = sub.add_parser("usage", help="Read redacted model accounting for one run")
     usage.add_argument("run_id")
-    usage.add_argument("--rates", type=Path)
-    usage.add_argument("--billing", type=Path)
+    usage.add_argument("--rates", type=Path, help="USD rates.v1, regular file up to 1 MiB")
+    usage.add_argument("--billing", type=Path, help="Private billing.v1 (0600, up to 1 MiB). Probe amounts remain unverified.")
 
     p_doc = sub.add_parser("doctor", help="Run environment and configuration self-check")
     p_doc.add_argument("--project", default=None)

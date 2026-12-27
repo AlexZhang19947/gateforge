@@ -261,6 +261,31 @@ def _business_facts(db, run):
     return pending, manual, receipts, pending_summary(row, run)
 
 
+def probe_view(db, rid, status, seals, conflicts):
+    """One projection for the selected run in the caller's pinned snapshot."""
+    from gateforge.core.fsm import VALID_STATUSES
+    calls = db.execute("SELECT attempt_id,state FROM model_invocations WHERE run_id=? LIMIT 2",
+                       (rid,)).fetchall()
+    single = len(calls) == 1
+    state = calls[0][1] if single and calls[0][1] in _STATES else "UNVERIFIED"
+    closed = state in TERMINAL and rid not in conflicts
+    view = {
+        "run_ref": digest(rid), "attempt_ref": digest(calls[0][0]) if single else None,
+        "execution_state": state, "may_redispatch": False,
+        "status": status if status in VALID_STATUSES else "UNKNOWN",
+        "action": "CLOSED" if closed else "MANUAL_REQUIRED",
+        "capacity_held": not closed, "hold_reason": None if closed else "UNRESOLVED",
+    }
+    if rid in seals:
+        view.update(seals[rid])
+        if seals[rid].get("run_state") == "SEALED":
+            view["status"] = "SEALED"
+        elif not single and seals[rid].get("probe_stage") == "REGISTERED":
+            view["execution_state"] = "REGISTERED"
+    view["registered"] = True
+    return view
+
+
 def inventory(state_root: Path, project_id=None, run_id=None, *, details=False, index_only=False):
     """Classify and collect every row in one view, then close it before callbacks."""
     from gateforge.core.fsm import TransitionError, VALID_STATUSES
@@ -290,22 +315,7 @@ def inventory(state_root: Path, project_id=None, run_id=None, *, details=False, 
                     result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",
                                    "status": status if status in VALID_STATUSES else "UNKNOWN"}
                     continue
-                calls = db.execute("SELECT attempt_id,state FROM model_invocations WHERE run_id=? LIMIT 2",
-                                   (rid,)).fetchall()
-                single = len(calls) == 1
-                state = calls[0][1] if single and calls[0][1] in _STATES else "UNVERIFIED"
-                result[rid] = {"run_ref": digest(rid), "attempt_ref": digest(calls[0][0]) if single else None,
-                               "execution_state": state, "may_redispatch": False,
-                               "status": status if status in VALID_STATUSES else "UNKNOWN",
-                               "action": "CLOSED" if state in TERMINAL and rid not in conflicts else "MANUAL_REQUIRED",
-                               "capacity_held": state not in TERMINAL or rid in conflicts,
-                               "hold_reason": None if state in TERMINAL and rid not in conflicts else "UNRESOLVED"}
-                if rid in seals:
-                    result[rid].update(seals[rid])
-                    if seals[rid].get("run_state") == "SEALED":
-                        result[rid]["status"] = "SEALED"
-                    elif not single and seals[rid].get("probe_stage") == "REGISTERED":
-                        result[rid]["execution_state"] = "REGISTERED"
+                result[rid] = probe_view(db, rid, status, seals, conflicts)
         return result, list(result.values()), {}
     except _ERRORS:
         raise TransitionError("EVIDENCE_UNSTABLE") from None

@@ -115,7 +115,10 @@ def runtime_report(*, project_id, config_root, state_root, slot_name, probe=Fals
         report["runtime"] = runtime.preflight()
         check_capacity(state_root, slot["subscription_policy"])
         if probe:
-            _probe(runtime, state_root, route, report)
+            try:
+                _probe(runtime, state_root, route, report)
+            finally:
+                report["runtime"] = runtime.report
         report["ok"] = True
     except (RoutingPolicyError, IsolationError, TransitionError) as exc:
         report["reason"] = str(exc)

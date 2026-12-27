@@ -119,27 +119,53 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds,
             env=None,
         )
+        from gateforge.core.metering import unique_fields
         try:
-            envelope = json.loads(read.stdout)
+            envelope = json.loads(read.stdout, object_pairs_hook=unique_fields)
         except ValueError:
             envelope = {}
         if not isinstance(envelope, dict) or envelope.get("ok") is False:
             envelope = {}
         result = envelope.get("result", envelope)
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or result.get("ok") is False:
             result = {}
-        read_session = result.get("session_id") or result.get("orcaSessionId")
-        actual_model = result.get("model") if read_session == session_id else None
+        # A result from another session cannot supply even a usage snapshot.
+        # A verified session may still provide counters without a verified model.
         usage = result.get("usage")
+        sources = [result, envelope]
+        # Explicit identifiers on the preceding acknowledgements must agree
+        # too. Their generic envelope id need not be the message request id.
+        for response in (send, wait):
+            if not response.stdout.lstrip().startswith("{"):
+                continue
+            try:
+                ack = json.loads(response.stdout, object_pairs_hook=unique_fields)
+            except ValueError:
+                ack = None
+            if not isinstance(ack, dict) or ack.get("ok") is False:
+                result = {}
+                break
+            sources.append(ack)
+            if isinstance(ack.get("result"), dict):
+                sources.append(ack["result"])
+        if isinstance(usage, dict):
+            sources.append(usage)
+        session_keys = ("session_id", "sessionId", "sessionID", "orcaSessionId")
+        request_keys = ("request_id", "requestId", "requestID")
+        matches = (read.exit_code == 0 and not any(r.timed_out for r in (launch,send,wait,read))
+                   and any(k in result for k in session_keys)
+                   and all(obj[k] == session_id for obj in sources for k in session_keys if k in obj)
+                   and all(obj[k] == request_id for obj in sources for k in request_keys if k in obj))
+        actual_model = result.get("model") if matches else None
         return EngineInvocationResult(
             exit_code=read.exit_code,
             evidence_source="orca_read" if actual_model else "unknown",
-            stdout=read.stdout,
+            stdout=read.stdout if matches else "",
             stderr=read.stderr,
             declared_model=model,
             actual_model=actual_model,
-            session_id=read_session or session_id,
-            usage=usage,
+            session_id=session_id,
+            usage=usage if matches and isinstance(usage, dict) else None,
         )
 
 

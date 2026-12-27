@@ -51,13 +51,18 @@ class TestSmartInit(unittest.TestCase):
             fallback_template=fallback,
             which_fn=lambda name: f"/usr/bin/{name}" if name in {"opencode", "codex"} else None,
         )
+        self.assertEqual(cross_cfg["slots"]["slot:coder"]["pool"],"codex")
+        self.assertIn("opencode", cross_cfg["pools"])
+        cross_cfg["slots"]["slot:coder"] = dict(pool="opencode",model="opencode-go/demo",effort="high")
         cross_exp = explain_model_assignments(
             models_cfg=cross_cfg,
             detected_tools=cross_detected,
             config_root=Path("/tmp/gf-cfg"),
         )
         self.assertEqual(cross_exp["diversity_tier"], "cross_family")
-        self.assertIn("slot:coder", cross_exp["slot_rationale"])
+        self.assertEqual(cross_exp["slot_rationale"]["slot:coder"]["availability"],"BLOCKED")
+        self.assertEqual(cross_exp["slot_rationale"]["slot:coder"]["restriction"],"GO_HOST_CUSTODY_UNAVAILABLE")
+        self.assertEqual(cross_cfg["slots"]["slot:coder"]["pool"],"opencode")
         self.assertIn("slot:auditor", cross_exp["slot_rationale"])
         self.assertEqual(cross_exp["footprint"]["repo_files_added"], 0)
         self.assertIn("claude", cross_exp["undetected_tools"])

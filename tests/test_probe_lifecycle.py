@@ -477,6 +477,7 @@ class ProbeTests(unittest.TestCase):
     def test_r49_operator_billing_cannot_prove_zero(self):
         self.seal()
         path = self.root/"billing.json"
+        path.touch(mode=0o600)
         path.write_text(json.dumps({"schema":"billing.v1","currency":"USD","run_ref":digest(self.rid),
                                     "source":"operator_receipt","items":{digest(self.old.attempt_id):{
                                         "confirmed":True,"receipt_sha256":"c"*64,"incremental_cash_usd":"0"}}}))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import os
 import re
 import sqlite3
 from decimal import Decimal, localcontext
@@ -25,9 +26,29 @@ def _object(value):
     return value if isinstance(value, dict) else {}
 
 
+MAX_DOCUMENT_BYTES = 1 << 20
+
+
 def _document(path, schema):
-    doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
-    if doc["schema"] != schema or doc["currency"] != "USD" or not isinstance(doc["items"], dict):
+    from gateforge.core.snapshot import _stamp, local_file
+
+    private = schema == "billing.v1"
+    path = local_file(path, private=private)
+    before = path.lstat()
+    if not 0 < before.st_size <= MAX_DOCUMENT_BYTES:
+        raise ValueError
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if _stamp(before) != _stamp(os.fstat(fd)):
+            raise ValueError
+        payload = stream.read(MAX_DOCUMENT_BYTES+1)
+        if (len(payload) != before.st_size or _stamp(before) != _stamp(os.fstat(fd))
+                or _stamp(before) != _stamp(local_file(path, private=private).lstat())):
+            raise ValueError
+    doc = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+    extra = {"source", "run_ref"} if private else {"unit", "source_sha256"}
+    if (not isinstance(doc, dict) or set(doc) != {"schema", "currency", "items"} | extra
+            or doc["schema"] != schema or doc["currency"] != "USD" or not isinstance(doc["items"], dict)):
         raise ValueError
     return doc
 
@@ -44,7 +65,9 @@ def _rates(path):
     doc = _document(path, "rates.v1")
     if doc["unit"] != "per_million" or not re.fullmatch(r"[0-9a-f]{64}", doc["source_sha256"]):
         raise ValueError
-    for row in doc["items"].values():
+    for label, row in doc["items"].items():
+        if not re.fullmatch(r"[^#\s]{1,256}#(?:low|medium|high|max|xhigh)", label):
+            raise ValueError
         if not isinstance(row, dict) or set(row) != set(FIELDS):
             raise ValueError
         for price in row.values():
@@ -150,16 +173,16 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
     try:
         store = ControlPlaneStore(state_root / "state.db", read_only=True)
         from gateforge.core.invocation_facts import conflicting_runs
-        from gateforge.ops.inspection import ledger_snapshot
+        from gateforge.ops.inspection import ledger_snapshot, probe_view
         probe = run_id.startswith("probe_")
-        conflict = False
         seal = None
         if probe:
             with ledger_snapshot(store.db_path) as (conn, seals):
-                if not conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                run = conn.execute("SELECT owner_epoch,repo_id,status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if not run:
                     return {"ok": False, "reason": "RUN_NOT_FOUND"}
-                conflict = run_id in conflicting_runs(conn)
-                seal = seals.get(run_id)
+                conflicts = conflicting_runs(conn)
+                seal = probe_view(conn, run_id, run[2], seals, conflicts)
                 rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=?", (run_id,)).fetchall()
         else:
             # Ordinary attempts may be live. Keep their consistent transaction
@@ -174,6 +197,9 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
                     return {"ok": False, "reason": "NO_INVOCATION_LEDGER"}
                 rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        return {"ok": False, "reason": "EVIDENCE_UNSTABLE"}
+    try:
         prices = _rates(rates)
         refs = {digest(r["attempt_id"]) for r in rows if r["state"] != "PREPARED"}
         bills = _billing(billing, digest(run_id), refs)
@@ -185,8 +211,8 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
                     item["unverified_operator_amounts"] = bills[item["attempt_ref"]]
         for row, item in zip(rows, items):
             if seal:
-                item.update(seal)
-            elif conflict or ((probe or row["owner_epoch"] != run[0]) and item["state"] not in TERMINAL):
+                item.update({k:v for k,v in seal.items() if k not in ("run_ref","attempt_ref","status")})
+            elif row["owner_epoch"] != run[0] and item["state"] not in TERMINAL:
                 item["action"] = "MANUAL_REQUIRED"
         sent = [item for item in items if item["state"] != "PREPARED"]
         return {"ok": True, "schema": "usage.v1", "run_ref": digest(run_id),
