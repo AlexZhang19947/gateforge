@@ -283,7 +283,7 @@ def detect_local_models_config(
             "opencode",
             ("opencode",),
             "opencode",
-            {"engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--auto", "--format", "json"], "allowed_data_tiers": ["public", "private"]},
+            {"engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--standalone", "--format", "json"], "allowed_data_tiers": ["public", "private"]},
             "opencode-go/deepseek-v4.1-flash",
             "high",
         ),

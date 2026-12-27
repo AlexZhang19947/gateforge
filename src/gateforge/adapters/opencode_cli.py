@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
-from gateforge.adapters.process_utils import (
-    call_runner,
-    extract_metadata_from_events,
-    extract_metadata_from_text,
-    parse_json_events,
-)
+from gateforge.adapters.process_utils import call_runner
+from gateforge.adapters.opencode_runtime import observed_events, parse_stream, read_steps, selector
 
 
 class OpenCodeCliAdapter:
@@ -29,99 +26,43 @@ class OpenCodeCliAdapter:
         self._runner = runner
         self._binary = opencode_bin or executable or binary
 
-    def build_command(self, *, prompt: str, model: str) -> list[str]:
-        return [
-            self._binary,
-            "run",
-            "--auto",
-            "--format",
-            "json",
-            "-m",
-            model,
-            prompt,
-        ]
+    def build_command(self, *, prompt: str, model: str, effort: str, read_only: bool = False) -> list[str]:
+        if read_only:
+            raise RuntimeError("UNSUPPORTED: OpenCode read-only isolation is not established")
+        name, variant = selector(model, effort)
+        return [self._binary, "run", "--standalone", "--format", "json",
+                "--model", f"{name}#{variant}", "--", prompt]
 
     def invoke(
-        self,
-        *,
-        prompt: str,
-        cwd: str,
-        model: str,
-        effort: str,
-        read_only: bool = False,
-        timeout_seconds: float = 600.0,
+        self, *, prompt: str, cwd: str, model: str, effort: str,
+        read_only: bool = False, timeout_seconds: float = 600.0,
     ) -> EngineInvocationResult:
-        del effort, read_only
-        cmd = self.build_command(prompt=prompt, model=model)
-        raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=None)
-        events = parse_json_events(raw.stdout)
-        if events:
-            actual_model, session_id, usage = extract_metadata_from_events(events)
-            aggregated = _aggregate_event_text(events)
-            stdout = aggregated if aggregated else raw.stdout
-        else:
-            actual_model, session_id, usage = extract_metadata_from_text(raw.stdout)
-            stdout = raw.stdout
+        cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
+        deadline = time.monotonic() + timeout_seconds
+        raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
+        session = actual = usage = None
+        text, steps = "", ()
+        if not raw.timed_out and raw.exit_code == 0:
+            try:
+                session, ids, text, usage = parse_stream(raw.stdout)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                lookup = [self._binary, "api", "--standalone", "--log-level", "none",
+                          "session.message.list", "--param", "sessionID=" + session,
+                          "--param", "type=assistant", "--param", "order=asc"]
+                page = call_runner(self._runner, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
+                if page.exit_code or page.timed_out:
+                    raise ValueError("native lookup incomplete")
+                steps = read_steps(page.stdout, session, ids)
+                actual = steps[-1]["provider"] + "/" + steps[-1]["model"]
+            except (ValueError, TypeError, KeyError, AttributeError, OSError):
+                # Never upgrade stdout, tool input or selected defaults to identity proof.
+                steps, text = (), ""
         return EngineInvocationResult(
-            exit_code=raw.exit_code,
-            stdout=stdout,
-            stderr=raw.stderr,
-            declared_model=model,
-            actual_model=actual_model,
-            session_id=session_id,
-            usage=usage,
-            timed_out=raw.timed_out,
-            exit_reason=raw.exit_reason,
-            cleanup_receipt=raw.cleanup_receipt,
+            exit_code=raw.exit_code, stdout=text, stderr=raw.stderr,
+            declared_model=model, actual_model=actual, session_id=session, usage=usage,
+            timed_out=raw.timed_out, exit_reason=raw.exit_reason, cleanup_receipt=raw.cleanup_receipt,
+            observed_events=observed_events(raw.stdout),
+            native_steps=steps, evidence_source="native_assistant_message" if steps else "unknown",
         )
-
-
-def _event_text_fragment(event: dict[str, Any]) -> str:
-    event_type = str(event.get("type", "")).lower()
-    part = event.get("part")
-    if isinstance(part, dict):
-        part_type = str(part.get("type", "")).lower()
-        if event_type in {"text", "delta", "output_text"} or part_type in {"text", "output_text", "delta"}:
-            for key in ("text", "delta", "content"):
-                value = part.get(key)
-                if isinstance(value, str):
-                    return value
-            return ""
-
-    if event_type in {"text", "delta", "output_text"}:
-        for key in ("text", "delta", "content"):
-            value = event.get(key)
-            if isinstance(value, str):
-                return value
-
-    if event_type in {"message", "assistant", "response"}:
-        for key in ("text", "content", "delta"):
-            value = event.get(key)
-            if isinstance(value, str):
-                return value
-
-    item = event.get("item")
-    if isinstance(item, dict):
-        item_type = str(item.get("type", "")).lower()
-        if item_type in {"agent_message", "assistant_message", "message", "text"}:
-            for key in ("text", "content"):
-                value = item.get(key)
-                if isinstance(value, str):
-                    return value
-
-    if event_type in {"result", "final"}:
-        for key in ("result", "text", "output", "content"):
-            value = event.get(key)
-            if isinstance(value, str):
-                return value
-
-    return ""
-
-
-def _aggregate_event_text(events: list[dict[str, Any]]) -> str:
-    pieces: list[str] = []
-    for event in events:
-        fragment = _event_text_fragment(event)
-        if fragment:
-            pieces.append(fragment)
-    return "".join(pieces)

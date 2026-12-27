@@ -115,47 +115,12 @@ class TestCodexCliAdapter(unittest.TestCase):
 
 
 class TestOpenCodeCliAdapter(unittest.TestCase):
-    def test_forced_command_flags_and_jsonl_event_parsing(self) -> None:
-        event_lines = [
-            {"type": "step_start", "sessionID": "ses_abc", "modelID": "vendor/model-a"},
-            {"type": "text", "sessionID": "ses_abc", "part": {"type": "text", "text": "Hello "}},
-            {"type": "text", "sessionID": "ses_abc", "part": {"type": "text", "text": "world"}},
-            {
-                "type": "step_finish",
-                "sessionID": "ses_abc",
-                "part": {"type": "step-finish", "tokens": {"input": 10, "output": 4}},
-            },
-        ]
-        stdout = "\n".join(json.dumps(event) for event in event_lines)
-        runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
+    def test_read_only_unsupported_before_launch(self) -> None:
+        runner = RecordingRunner([])
         adapter = OpenCodeCliAdapter(runner=runner)
-
-        result = adapter.invoke(
-            prompt="summarize this",
-            cwd="/tmp/project",
-            model="vendor/model-a",
-            effort="high",
-            read_only=True,
-        )
-
-        self.assertEqual(adapter.engine_name, "opencode_cli")
-        expected_cmd = [
-            "opencode",
-            "run",
-            "--auto",
-            "--format",
-            "json",
-            "-m",
-            "vendor/model-a",
-            "summarize this",
-        ]
-        self.assertEqual(runner.calls[0]["cmd"], expected_cmd)
-        self.assertEqual(result.exit_code, 0)
-        self.assertEqual(result.stdout, "Hello world")
-        self.assertEqual(result.declared_model, "vendor/model-a")
-        self.assertEqual(result.actual_model, "vendor/model-a")
-        self.assertEqual(result.session_id, "ses_abc")
-        self.assertEqual(result.usage, {"input": 10, "output": 4})
+        with self.assertRaisesRegex(RuntimeError, "UNSUPPORTED"):
+            adapter.invoke(prompt="check", cwd=".", model="vendor/model-a", effort="high", read_only=True)
+        self.assertFalse(runner.calls)
 
     def test_custom_binary_path_and_missing_model_yield_none(self) -> None:
         stdout = json.dumps({"type": "text", "part": {"type": "text", "text": "only text"}})
@@ -169,15 +134,17 @@ class TestOpenCodeCliAdapter(unittest.TestCase):
             [
                 "/opt/tools/opencode",
                 "run",
-                "--auto",
+                "--standalone",
                 "--format",
                 "json",
-                "-m",
-                "vendor/model-b",
+                "--model",
+                "vendor/model-b#low",
+                "--",
                 "hi",
             ],
         )
-        self.assertEqual(result.stdout, "only text")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.evidence_source, "unknown")
         self.assertIsNone(result.actual_model)
         self.assertIsNone(result.session_id)
 
@@ -303,7 +270,7 @@ class TestAdapterVerificationLinkage(unittest.TestCase):
             }
         )
         runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
-        adapter = OpenCodeCliAdapter(runner=runner)
+        adapter = CodexCliAdapter(runner=runner)
 
         result = adapter.invoke(prompt="check", cwd="/tmp/project", model="gpt-5-codex", effort="high")
         verification = verify_actual_model(

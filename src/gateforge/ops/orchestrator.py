@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import os
+import tempfile
 import subprocess
 import uuid
 from pathlib import Path
@@ -17,6 +19,7 @@ from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.wal import ExternalWAL
+from gateforge.ops import execution
 from gateforge.ops.issue_sync import claim_github_issue
 from gateforge.routing.config import (
     default_config_root,
@@ -24,14 +27,14 @@ from gateforge.routing.config import (
     load_models_config,
     load_project_profile,
 )
+from gateforge.routing.identity import resolve_adapter, verify_invocation
 from gateforge.routing.policy import (
+    RoutingPolicyError,
     FORBIDDEN_SWITCH_REASONS,
-    ModelVerificationResult,
     PoolSwitchDeniedError,
     RoutingPolicyError,
     build_frozen_routing_snapshot,
     evaluate_and_record_pool_switch,
-    verify_actual_model,
 )
 from gateforge.verification.pre_handoff import (
     LocalCheckResult,
@@ -84,30 +87,10 @@ def create_isolated_worktree(
 
 def select_adapter_for_slot(slot_cfg: dict[str, Any]) -> Any:
     """Select an execution adapter from a frozen slot config (engine / pool / provider)."""
-    override = slot_cfg.get("adapter_override")
-    if override is not None:
-        return override
-    engine = str(slot_cfg.get("engine", "")).strip().lower()
-    pool = str(slot_cfg.get("pool", "")).strip().lower()
-    provider = str(slot_cfg.get("provider", "")).strip().lower()
-
-    if engine in {"host", "orca", "orca_host"} or "host" in pool or provider in {"host_runtime", "orca"}:
-        return OrcaHostAdapter()
-    if (
-        engine in {"opencode", "opencode_cli"}
-        or provider in {"opencode", "deepseek"}
-        or "opencode" in pool
-        or "secondary" in pool
-    ):
-        return OpenCodeCliAdapter()
-    if (
-        engine in {"cli", "codex", "codex_cli", ""}
-        or provider in {"openai", "codex"}
-        or "codex" in pool
-        or "primary" in pool
-    ):
-        return CodexCliAdapter()
-    raise ValueError(f"Unsupported adapter slot configuration: engine={engine!r}, pool={pool!r}, provider={provider!r}")
+    adapter = resolve_adapter(slot_cfg)
+    if any(slot_cfg.get(k) for k in ("subscription_policy", "billing_policy", "permission_profile", "execution_policy")):
+        raise RoutingPolicyError("UNSUPPORTED: runtime policy enforcement is not available")
+    return {"codex_cli": CodexCliAdapter, "opencode_cli": OpenCodeCliAdapter, "orca_host": OrcaHostAdapter}[adapter]()
 
 
 DEFAULT_TRACK_TIMEOUT_SECONDS: dict[str, float] = {
@@ -192,23 +175,51 @@ def _list_worktree_partial_changes(worktree_path: Path) -> list[str] | None:
     return files
 
 
-def _commit_worktree_changes(worktree_path: Path, run_id: str) -> None:
-    status = _git_text(worktree_path, ["status", "--porcelain"])
-    if not status.strip():
+def _check_tree(path: Path, branch: str, head: str) -> None:
+    if (_git_text(path, ["rev-parse", "HEAD"]).strip() != head
+            or _git_text(path, ["branch", "--show-current"]).strip() != branch
+            or _git_text(path, ["status", "--porcelain"])):
+        raise OrchestratorGitError("Candidate worktree drift or unowned changes")
+
+
+def _freeze_output(path: Path, head: str) -> tuple[str, list[str]]:
+    """Snapshot the exact content without mutating the worktree index."""
+    if (_git_text(path, ["rev-parse", "HEAD"]).strip() != head
+            or _git_text(path, ["diff", "--cached", "--name-only"])):
+        raise OrchestratorGitError("Executor changed HEAD or index")
+    names = _run_git(path, ["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"]).stdout
+    paths = sorted({os.fsdecode(x) for x in names.split(b"\0") if x})
+    with tempfile.TemporaryDirectory(prefix="gf-index-") as tmp:
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "--literal-pathspecs", *args], cwd=path, capture_output=True,
+                                  check=True, env={**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+                                  ).stdout.decode().strip()
+        git("read-tree", head)
+        if paths:
+            git("add", "--", *paths)
+        return git("write-tree"), paths
+
+
+def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branch, check):
+    check()
+    if (_git_text(worktree_path, ["branch", "--show-current"]).strip() != branch
+            or _freeze_output(worktree_path, input_head) != frozen):
+        raise OrchestratorGitError("Output drift before staging")
+    tree, paths = frozen
+    if not paths:
         return
-    _run_git(worktree_path, ["add", "-A"])
-    _run_git(
-        worktree_path,
-        [
-            "-c",
-            "user.name=gateforge",
-            "-c",
-            "user.email=gateforge@localhost",
-            "commit",
-            "-m",
-            f"gateforge: deliver {run_id}",
-        ],
-    )
+    _run_git(worktree_path, ["--literal-pathspecs", "add", "--", *paths])
+    if (_git_text(worktree_path, ["write-tree"]).strip() != tree
+            or _git_text(worktree_path, ["diff", "--name-only"])
+            or _git_text(worktree_path, ["ls-files", "-o", "--exclude-standard"])
+            or _git_text(worktree_path, ["rev-parse", "HEAD"]).strip() != input_head):
+        raise OrchestratorGitError("Staged tree differs from frozen output")
+    check()
+    _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
+                             "commit", "-m", f"gateforge: deliver {run_id}"])
+    if (_git_text(worktree_path, ["rev-parse", "HEAD^{tree}"]).strip() != tree
+            or _git_text(worktree_path, ["rev-parse", "HEAD^"]).strip() != input_head):
+        raise OrchestratorGitError("Commit differs from frozen output")
 
 
 def _collect_git_facts(worktree_path: Path, base_sha: str) -> dict[str, Any]:
@@ -216,8 +227,8 @@ def _collect_git_facts(worktree_path: Path, base_sha: str) -> dict[str, Any]:
     merge_tree_sha = _git_text(worktree_path, ["rev-parse", "HEAD^{tree}"]).strip()
     diff_range = f"{base_sha}..{head_sha}"
     diff_text = _git_text(worktree_path, ["diff", diff_range])
-    names_out = _git_text(worktree_path, ["diff", "--name-only", diff_range])
-    changed_files = [line.strip() for line in names_out.splitlines() if line.strip()]
+    names_out = _git_text(worktree_path, ["diff", "--no-renames", "-z", "--name-only", diff_range])
+    changed_files = [name for name in names_out.split("\0") if name]
     return {
         "head_sha": head_sha,
         "merge_tree_sha": merge_tree_sha,
@@ -387,6 +398,9 @@ def run_delivery_pipeline(
     )
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
 
+    if adapter_override is None:
+        select_adapter_for_slot(routing["frozen_slots"].get("slot:coder", {}))
+
     resolved_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
     branch_name = f"gateforge/{resolved_run_id}"
     worktree_path = st_root / "worktrees" / resolved_run_id
@@ -438,6 +452,7 @@ def run_delivery_pipeline(
 
     issue_claim_receipt: dict[str, Any] | None = None
     if gh_issue is not None:
+        execution.guard(store, run, "IMPLEMENT")
         issue_claim_receipt = claim_github_issue(
             store=store,
             run_id=resolved_run_id,
@@ -487,7 +502,10 @@ def run_delivery_pipeline(
     effective_timeout = resolve_executor_timeout_seconds(track, timeout_seconds)
     pool_switch_record: dict[str, Any] | None = None
 
+    _check_tree(worktree_path, branch_name, base_sha)
     while True:
+        invocation_id = uuid.uuid4().hex
+        execution.guard(store, run, "IMPLEMENT")
         invocation_error: str | None = None
         try:
             invocation = _invoke_adapter(
@@ -502,37 +520,18 @@ def run_delivery_pipeline(
             invocation = None
             invocation_error = f"executor_error: {exc}"
 
+        execution.guard(store, run, "IMPLEMENT")
+        if invocation and not invocation.exit_code and not invocation.timed_out:
+            frozen = _freeze_output(worktree_path, base_sha)
         model_verified = False
         model_verification_blocked = False
         verification_payload: dict[str, Any]
         verification_reason = ""
         if invocation is not None:
-            try:
-                verification: ModelVerificationResult = verify_actual_model(
-                    declared_model=declared_model,
-                    actual_model=invocation.actual_model,
-                    track=str(run["track"]),
-                )
-                model_verified = bool(verification.verified)
-                verification_reason = verification.reason
-                verification_payload = {
-                    "declared_model": verification.declared_model,
-                    "actual_model": verification.actual_model,
-                    "verified": model_verified,
-                    "reason": verification_reason,
-                    "track": run["track"],
-                }
-            except RoutingPolicyError as exc:
-                model_verified = False
-                model_verification_blocked = True
-                verification_reason = str(exc)
-                verification_payload = {
-                    "declared_model": declared_model,
-                    "actual_model": invocation.actual_model,
-                    "verified": False,
-                    "reason": verification_reason,
-                    "track": run["track"],
-                }
+            verification_payload = verify_invocation(slot_cfg, invocation, role="slot:coder", track=track)
+            model_verified = verification_payload["verified"]
+            model_verification_blocked = not model_verified
+            verification_reason = verification_payload["reason"]
         else:
             verification_reason = invocation_error or "executor invocation failed"
             verification_payload = {
@@ -543,6 +542,8 @@ def run_delivery_pipeline(
                 "track": run["track"],
             }
 
+        verification_payload.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
+                                    input_head=base_sha, round=int(run["round"]) + 1)
         store.add_receipt(resolved_run_id, epoch, "model_verification", verification_payload)
 
         if invocation is None:
@@ -698,15 +699,8 @@ def run_delivery_pipeline(
             recovery_suggestion=suggestion,
             pool_switch=pool_switch_record,
         )
-    if not model_verified:
-        store.append_event(
-            resolved_run_id,
-            epoch,
-            "MODEL_UNVERIFIED_WARNING",
-            {"declared_model": declared_model, "reason": verification_reason, "track": run["track"]},
-        )
-
-    _commit_worktree_changes(worktree_path, resolved_run_id)
+    _commit_worktree_changes(worktree_path, resolved_run_id, frozen=frozen, input_head=base_sha,
+                             branch=branch_name, check=lambda: execution.guard(store, run, "IMPLEMENT"))
     facts = _collect_git_facts(worktree_path, base_sha)
     head_sha = facts["head_sha"]
     merge_tree_sha = facts["merge_tree_sha"]
@@ -797,11 +791,14 @@ def run_delivery_pipeline(
             pool_switch=pool_switch_record,
         )
 
+    _check_tree(worktree_path, branch_name, head_sha)
+    execution.bind_execution(store, run, handoff, verification_payload, base_sha, invocation_id)
     run = fsm.submit_handoff(
         resolved_run_id,
         epoch,
         handoff,
         high_risk_paths=high_risk_paths,
+        extra_pre_commit_check=lambda conn: execution.guard_tx(conn, run, "IMPLEMENT"),
     )
     return _summary(
         run=run,

@@ -10,6 +10,7 @@ from gateforge.core.fsm import HALTING_STATUSES, PolicyGateError, check_branch_a
 from gateforge.core.locks import DomainClaimRegistry, OrderedLockManager
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.wal import ExternalWAL
+from gateforge.ops.execution import require_release
 
 
 class ApprovalStaleError(RuntimeError):
@@ -369,6 +370,7 @@ def execute_serial_merge(
                 remote_state=remote,
                 is_high_risk=live_high_risk,
             )
+            require_release(conn, run, head=head_sha)
             if extra_pre_dispatch_check is not None:
                 extra_pre_dispatch_check(conn)
 

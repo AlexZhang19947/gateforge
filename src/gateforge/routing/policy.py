@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from gateforge.routing.identity import resolve_adapter
 from gateforge.core.redactor import redact_obj
 from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
 
@@ -75,7 +76,7 @@ def _resolve_pool_slot(
         raise RoutingPolicyError(
             f"Pool {pool_name!r} does not allow data_tier={data_tier!r} for project {project_id!r}"
         )
-    return {
+    slot = {
         "pool": pool_name,
         "engine": pool.get("engine", "cli"),
         "provider": provider,
@@ -83,6 +84,17 @@ def _resolve_pool_slot(
         "model": model,
         "effort": effort,
     }
+    if "adapter" in pool:
+        slot["adapter"] = pool["adapter"]
+    if provider in {"openai", "opencode", "opencode-go", "deepseek", "host_runtime"} or "adapter" in slot:
+        try:
+            slot["adapter"] = resolve_adapter(slot)
+        except ValueError as exc:
+            raise RoutingPolicyError(str(exc)) from exc
+    for field in ("subscription_policy", "billing_policy", "permission_profile", "execution_policy"):
+        if field in pool:
+            slot[field] = copy.deepcopy(pool[field])
+    return slot
 
 
 def build_frozen_routing_snapshot(
@@ -300,9 +312,9 @@ def verify_actual_model(
             raise RoutingPolicyError(f"MODEL_VERIFICATION_FAILED_CLOSED: {msg}")
         return ModelVerificationResult(False, declared_model, None, msg)
 
-    norm_decl = declared_model.strip().lower()
-    norm_act = actual_model.strip().lower()
-    if norm_act != norm_decl and not norm_act.endswith("/" + norm_decl) and not norm_decl.endswith("/" + norm_act):
+    norm_decl = declared_model.strip()
+    norm_act = actual_model.strip()
+    if norm_act != norm_decl:
         msg = f"actual_model mismatch: declared={declared_model!r}, actual={actual_model!r}"
         if track == "heavy" or require_cross_family:
             raise RoutingPolicyError(f"MODEL_VERIFICATION_FAILED_CLOSED: {msg}")

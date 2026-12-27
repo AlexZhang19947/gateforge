@@ -631,8 +631,8 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             verify_actual_model(declared_model="gpt-6.3-astra", actual_model="gpt-5-mini", track="standard", require_cross_family=True)
         res = verify_actual_model(declared_model="gpt-6.3-astra", actual_model="gpt-5-mini", track="fast")
         self.assertFalse(res.verified)
-        ok = verify_actual_model(declared_model="deepseek-v4.1-flash", actual_model="opencode-go/deepseek-v4.1-flash", track="heavy")
-        self.assertTrue(ok.verified)
+        with self.assertRaises(RoutingPolicyError):
+            verify_actual_model(declared_model="deepseek-v4.1-flash", actual_model="opencode-go/deepseek-v4.1-flash", track="heavy")
 
 
 if __name__ == "__main__":

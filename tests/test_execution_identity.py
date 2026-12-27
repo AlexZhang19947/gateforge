@@ -1,0 +1,135 @@
+"""Offline PR-1 contract tests with native-shaped, synthetic message pages."""
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock
+
+from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+from gateforge.ops.discuss import run_discuss
+from gateforge.ops.orchestrator import select_adapter_for_slot
+from gateforge.routing.identity import verify_invocation
+
+NAME = "deepseek-v4.1-flash"
+MODEL = "opencode-go/" + NAME
+SLOT = {"engine": "cli", "provider": "opencode", "model": MODEL, "effort": "high"}
+
+
+def history():
+    stream, rows = [], []
+    for index in range(2):
+        mid = f"msg_{index}"
+        reason = "tool-calls" if not index else "stop"
+        part = {"messageID": mid, "sessionID": "ses_original"}
+        for kind, fields in (("step_start", {}), ("text", {"text": f"reply-{index}"}),
+                             ("step_finish", {"reason": reason, "tokens": {"input": index + 2}})):
+            stream.append({"sessionID": "ses_original", "type": kind, "part": {**part, **fields}})
+        rows.append({"id": mid, "type": "assistant", "sessionID": "ses_original", "finish": reason,
+                     "model": {"providerID": "opencode-go", "id": NAME, "variant": "high"}})
+    return stream, {"data": rows, "cursor": {}}
+
+
+def replay(stream, page):
+    run = Mock(side_effect=[(0, "\n".join(map(json.dumps, stream)), ""),
+                            (0, json.dumps(page), "")])
+    result = OpenCodeCliAdapter(runner=run).invoke(prompt="test", cwd=".", model=MODEL, effort="high")
+    return result, run
+
+
+def check(result):
+    return verify_invocation(SLOT, result, role="slot:coder", track="fast")
+
+
+class Identity(unittest.TestCase):
+    def test_ac01_to_05_selectors(self):
+        fake = Mock()
+        adapter = OpenCodeCliAdapter(runner=fake)
+        for effort in ("high", "low"):
+            for model in (MODEL, MODEL + "#" + effort):
+                args = adapter.build_command(model=model, prompt="test", effort=effort)
+                self.assertEqual(args[args.index("--model")+1], MODEL + "#" + effort)
+                self.assertNotIn("--auto", args)
+        for model, effort in ((MODEL + "#low", "high"), (MODEL, "medium"), (MODEL, "unknown"),
+                              (MODEL + "#", "low"), (NAME, "low")):
+            with self.assertRaises(ValueError):
+                adapter.invoke(model=model, effort=effort, prompt="test", cwd=".")
+        fake.assert_not_called()
+
+    def test_ac06_07_68_69_each_step_matters(self):
+        for idx in (0, 1):
+            for field, bad in [("providerID", "opencode"), ("variant", "low"), ("id", NAME + "-fast")]:
+                with self.subTest(index=idx, field=field):
+                    stream, page = history()
+                    page["data"][idx]["model"][field] = bad
+                    result, _ = replay(stream, page)
+                    self.assertEqual(check(result)["identity_status"], "MISMATCH")
+
+    def test_ac08_19_20_21_22_25_native_messages_without_http_marker(self):
+        stream, page = history()
+        stream[0]["modelID"] = "unrelated-session-default"
+        result, runner = replay(stream, page)
+        self.assertEqual(runner.call_count, 2)
+        lookup = runner.call_args.args[0]
+        self.assertIn("session.message.list", lookup)
+        self.assertIn("sessionID=ses_original", lookup)
+        self.assertEqual(result.stdout, "reply-1")
+        self.assertEqual(result.usage["input"], 5)
+        proof = check(result)
+        self.assertTrue(proof["verified"])
+        self.assertEqual(len(proof["native_steps"]), 2)
+        self.assertIsNone(proof["vendor"])
+        self.assertEqual(proof["observability"], "observed_steps_only")
+        self.assertFalse(check(replace(result, evidence_source="synthetic_test"))["verified"])
+
+    def test_ac23_24_26_27_28_70_71_72_unknown_or_partial_never_passes(self):
+        for error in ("tool", "retry", "title", "compaction", "generate", "subagent", "error",
+                      "partial", "other_session", "other_message", "truncated", "replay", "order", "split"):
+            with self.subTest(error=error):
+                stream, page = history()
+                if error == "other_session":
+                    page["data"][0]["sessionID"] = "ses_wrong"
+                elif error == "other_message":
+                    page["data"][0]["id"] = "old"
+                elif error == "partial":
+                    page["cursor"]["next"] = "more"
+                elif error == "truncated":
+                    stream.pop()
+                elif error == "replay":
+                    stream.extend(stream[-3:])
+                elif error == "order":
+                    page["data"].reverse()
+                elif error == "split":
+                    stream[1]["sessionID"] = "ses_wrong"
+                else:
+                    part = dict(stream[1]["part"], tool="task" if error == "subagent" else "read",
+                                input={"model": MODEL, "variant": "high"})
+                    kind = "tool_use" if error in ("tool", "subagent") else error
+                    stream.insert(2, dict(stream[1], type=kind, part=part))
+                    if error == "tool":
+                        del page["data"][0]["model"]
+                result, _ = replay(stream, page)
+                if error in ("retry", "title", "compaction", "generate", "subagent", "error"):
+                    self.assertEqual(check(result)["observed_events"][error], 1)
+                self.assertFalse(check(result)["verified"])
+                self.assertEqual(result.stdout, "")
+
+    def test_ac41_untrusted_participant_excluded(self):
+        stream, page = history()
+        page["data"][0]["model"]["variant"] = "low"
+        result, _ = replay(stream, page)
+        with tempfile.TemporaryDirectory() as root:
+            artifact = run_discuss(topic="review", state_root=Path(root),
+                                   participants=[dict(SLOT, family="deepseek")],
+                                   adapter_factory=lambda participant: Mock(invoke=Mock(return_value=result)))
+        self.assertFalse(artifact["participant_reports"][0]["ok"])
+        self.assertEqual(artifact["families"], [])
+
+    def test_ac88_89_pool_names_cannot_change_adapter(self):
+        for label in ("host", "secondary", "opencode", "primary"):
+            self.assertEqual(select_adapter_for_slot({"engine": "cli", "provider": "openai",
+                                                      "pool": label}).engine_name, "codex_cli")
+        for invalid in (dict(SLOT, adapter="codex_cli"), dict(SLOT, engine="host"),
+                        dict(SLOT, provider="openai"), dict(SLOT, provider="opencode-go", model="other/id")):
+            with self.assertRaises(ValueError):
+                select_adapter_for_slot(invalid)

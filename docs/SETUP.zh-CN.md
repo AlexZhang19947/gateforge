@@ -97,7 +97,7 @@
 {
   "schema_version": "models.v1",
   "pools": {
-    "opencode": { "engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--auto", "--format", "json"], "allowed_data_tiers": ["public", "private"] },
+    "opencode": { "engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--standalone", "--format", "json"], "allowed_data_tiers": ["public", "private"] },
     "codex":    { "engine": "cli", "provider": "openai",   "family": "openai",   "command": ["codex", "exec"], "allowed_data_tiers": ["public", "private"] }
   },
   "slots": {
@@ -135,3 +135,11 @@
 - **Python 版本低于 3.10**：确认 `python3 --version`（Windows 下用 `py -3 --version`）为 `>= 3.10`。
 - **GitHub 鉴权**：执行 `gateforge open-pr --execute` 前先运行 `gh auth login`（或设置 `GITHUB_TOKEN` / `GH_TOKEN`）。
 - **随时体检**：跑 `gateforge doctor --project my-app` → `gateforge run --project my-app --goal "测试" --dry-run`。
+
+### 执行证据与兼容性
+
+执行器由供应商和显式指定的适配器共同确定。资源池改名不会改变执行器。OpenCode 需要带渠道的模型名与匹配的推理档位，使用独立服务模式。在只读隔离可验证之前，OpenCode 拒绝只读任务，可选择支持只读的 Codex 审查。订阅限费、付费回退保护和中断恢复仍需后续验证。
+
+OpenCode 的每个可见步骤必须与同一会话中的原生响应消息顺序、编号和身份一致。分页不完整、未知步骤、重试、辅助模型事件或身份冲突会阻止交接。记录只证明已观察的步骤，供应商版本与账单仍可为未知。失败时保留原工作树和回执。历史运行缺少候选证据时需人工核对。
+
+通过 Python 接口人工覆盖审查时，调用方须核实批准人，显式提供授权、当前候选编号、裁决人、理由及授权引用，系统单独记录人工来源。创建 PR 要求当前候选审查通过、分支及证据一致。预览成功不能证明已具备执行条件。

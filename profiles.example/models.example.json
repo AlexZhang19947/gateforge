@@ -12,7 +12,7 @@
       "engine": "cli",
       "provider": "opencode",
       "family": "deepseek",
-      "command": ["opencode", "run", "--auto", "--format", "json"],
+      "command": ["opencode", "run", "--standalone", "--format", "json"],
       "allowed_data_tiers": ["public", "private"]
     },
     "host_coordinator": {

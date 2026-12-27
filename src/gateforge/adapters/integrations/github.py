@@ -81,6 +81,11 @@ class GitHubClient:
         items = self._request("GET", f"/repos/{owner}/{repo}/pulls?state=all&head={owner}:{head_branch}")
         return items[0] if isinstance(items, list) and items else None
 
+    def branch_sha(self, owner: str, repo: str, branch: str) -> str:
+        from urllib.parse import quote
+        ref = self._request("GET", f"/repos/{owner}/{repo}/git/ref/heads/{quote(branch, safe='/')}")
+        return str(ref["object"]["sha"])
+
     def get_pr(self, owner: str, repo: str, pr_number: int) -> dict[str, Any]:
         return self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}")
 

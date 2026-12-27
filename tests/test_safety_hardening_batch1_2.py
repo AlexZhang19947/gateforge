@@ -121,7 +121,7 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
                     "model": "gpt-6.2-sol",
                     "effort": "high",
                     "fallback_pools": [
-                        {"pool": "p_fallback", "model": "deepseek-v4.1-flash", "effort": "high"},
+                        {"pool": "p_fallback", "model": "opencode-go/deepseek-v4.1-flash", "effort": "high"},
                         {"pool": "p_fallback2", "model": "gpt-6.2-sol", "effort": "high"},
                     ],
                 },
@@ -406,6 +406,10 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
                 return EngineInvocationResult(
                     exit_code=0,
                     stdout="done",
+                    session_id="ses_fallback",
+                    evidence_source="native_assistant_message",
+                    native_steps=({"message_id": "msg_1", "provider": "opencode-go",
+                                   "model": "deepseek-v4.1-flash", "variant": "high", "finish": "stop"},),
                     stderr="",
                     declared_model=model,
                     actual_model=model,
@@ -730,8 +734,25 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         run = self._start_run("run_merge_gate")
         ep = run["owner_epoch"]
         head_sha = "b" * 40
-        cand_id = "cand_1234567890abcdef12345678"
-        self.store.update_run_cas(run["run_id"], ep, phase="MERGE", status="READY", active_candidate_id=cand_id)
+        from gateforge.ops.execution import bind_execution, digest
+        rid = run["run_id"]
+        self.store.update_run_cas(rid, ep, phase="IMPLEMENT", status="RUNNING")
+        h = build_control_plane_handoff(run_id=rid, round_num=1, owner_epoch=ep, base_sha="a"*40,
+                                        head_sha=head_sha, merge_tree_sha="c"*40, diff_text="diff",
+                                        changed_files=["a"], expected_paths=["a"], high_risk_paths=[], local_checks=[])
+        cand_id = h["candidate"]["candidate_id"]
+        evidence = {"invocation_id": "fixture", "verified": True}
+        self.store.add_receipt(rid, ep, "model_verification", evidence)
+        bind_execution(self.store, run, h, evidence, "a"*40, "fixture")
+        self.fsm.submit_handoff(rid, ep, h)
+        verdict = build_verdict(verdict_id="review", run_id=rid, round_num=1, bound_candidate_id=cand_id,
+                                ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
+                                findings=[], oscillation_detected=False)
+        authority = {"source": "NATIVE_MODEL_REVIEW", "candidate_id": cand_id, "verdict_id": "review",
+                     "routing_digest": digest(run["routing_snapshot"]), "verification": evidence}
+        receipt = self.store.add_receipt(rid, ep, "review_authority", authority, candidate_id=cand_id)
+        verdict["review_evidence"] = {"id": receipt, "digest": digest(authority), "source": authority["source"]}
+        self.fsm.submit_verdict(rid, ep, verdict)
         approval = {"candidate_id": cand_id, "commit_id": head_sha, "approver": "alice", "approver_type": "human"}
         dispatched: list[dict[str, Any]] = []
 

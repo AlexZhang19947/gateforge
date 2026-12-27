@@ -97,7 +97,7 @@ Edit `~/.config/gateforge/models.json` anytime to swap models globally without t
 {
   "schema_version": "models.v1",
   "pools": {
-    "opencode": { "engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--auto", "--format", "json"], "allowed_data_tiers": ["public", "private"] },
+    "opencode": { "engine": "cli", "provider": "opencode", "family": "deepseek", "command": ["opencode", "run", "--standalone", "--format", "json"], "allowed_data_tiers": ["public", "private"] },
     "codex":    { "engine": "cli", "provider": "openai",   "family": "openai",   "command": ["codex", "exec"], "allowed_data_tiers": ["public", "private"] }
   },
   "slots": {
@@ -135,3 +135,11 @@ See [`profiles.example/models.example.json`](../profiles.example/models.example.
 - **Python < 3.10**: Verify `python3 --version` (or `py -3 --version` on Windows) is `>= 3.10`.
 - **GitHub auth**: Run `gh auth login` (or set `GITHUB_TOKEN` / `GH_TOKEN`) before `gateforge open-pr --execute`.
 - **Re-check anytime**: Run `gateforge doctor --project my-app` → `gateforge run --project my-app --goal "test" --dry-run`.
+
+### Execution evidence and compatibility
+
+The provider or an explicit compatible adapter selects the executor. Renaming a pool never selects a different CLI. Configure OpenCode with a qualified model and matching effort. The adapter uses standalone mode and an explicit variant. It rejects read-only work until isolation can be enforced. Use a supported independent reviewer such as Codex. Subscription limits, automatic recovery and paid fallback protection are not certified by this change.
+
+OpenCode verification requires a complete ordered set of observed assistant steps from the same session and native message IDs. A partial page, unknown step, retry, auxiliary model event or inconsistent identity prevents handoff. Evidence covers observed steps only. Vendor revision and billing may remain unknown. Keep the original worktree and receipts on any failure. A legacy run missing candidate evidence requires manual reconciliation.
+
+The Python review override requires explicit permission, a matching candidate ID, actor, reason and authorization reference. It produces a distinct override receipt. The caller is responsible for authenticating the approver. PR creation requires a current upheld verdict, matching candidate and branch, and valid authority. Preview commands do not prove execution readiness.

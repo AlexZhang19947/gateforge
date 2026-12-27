@@ -27,6 +27,8 @@ from gateforge.contracts.schemas import make_task_contract
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import utc_now_iso
 from gateforge.ops.orchestrator import select_adapter_for_slot
+from gateforge.adapters.base import EngineInvocationResult
+from gateforge.routing.identity import verify_invocation
 
 APPROVED_STATUSES = frozenset({"approved", "accepted", "ready", "promote", "promoted"})
 VALID_VERIFIERS = frozenset({"none", "auto", "crossproof"})
@@ -254,6 +256,7 @@ def _invoke_participant(
         "stderr": stderr if isinstance(stderr, str) else str(stderr or ""),
         "timed_out": timed_out,
         "actual_model": actual_model,
+        "result": raw,
         "session_id": session_id,
         "usage": usage,
     }
@@ -598,7 +601,21 @@ def run_discuss(
             }
 
         stdout = invocation["stdout"]
-        parsed = _parse_json_object(stdout)
+        valid = not invocation["timed_out"] and invocation["exit_code"] == 0
+        raw = invocation.get("result")
+        if valid:
+            slot = {**participant, "model": declared_model, "effort": effort}
+            if isinstance(raw, EngineInvocationResult) and (slot.get("provider") or "/" in declared_model):
+                if "/" in declared_model and not slot.get("provider"):
+                    slot["provider"] = "opencode"
+                try:
+                    valid = verify_invocation(slot, raw, role=participant_id, track="standard")["verified"]
+                except ValueError:
+                    valid = False
+            else:
+                valid = ("/" not in declared_model and declared_model != "unknown"
+                         and invocation["actual_model"] == declared_model)
+        parsed = _parse_json_object(stdout) if valid else None
         report_entry: dict[str, Any] = {
             "participant_id": participant_id,
             "slot": participant_id,
@@ -609,9 +626,9 @@ def run_discuss(
             "effort": effort,
             "read_only": True,
             "exit_code": invocation["exit_code"],
-            "ok": invocation["exit_code"] == 0 and not invocation["timed_out"],
+            "ok": valid,
             "timed_out": invocation["timed_out"],
-            "report": redact_text(stdout),
+            "report": redact_text(stdout) if valid else "",
             "stderr": redact_text(invocation["stderr"]),
             "session_id": invocation["session_id"],
             "usage": invocation["usage"],
@@ -635,7 +652,7 @@ def run_discuss(
         "rfc_id": rfc_id,
         "topic": redact_text(topic),
         "created_at": utc_now_iso(),
-        "families": sorted({str(r.get("family")) for r in reports}),
+        "families": sorted({str(r.get("family")) for r in reports if r["ok"]}),
         "participant_reports": reports,
         "consensus": consensus,
         "disagreements": disagreements,
