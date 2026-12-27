@@ -95,7 +95,6 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("--standalone", args)
         self.assertNotIn("--auto", args)
         self.assertNotIn("GF_PRIVATE_MARKER", env)
-        (home / "ready").touch()
         if args[1] == "run":
             (home / "primary").touch()
             step, page = history()
@@ -108,6 +107,11 @@ class PolicyTests(unittest.TestCase):
             row["credentialID"] = "private-credential"
             row["content"][0]["text"] = "OK"
             return ProcessResult(0, json.dumps({"data": [row], "cursor": {}}), "")
+        if args[1] == "models":
+            path = Path(env["GF_CATALOG"])
+            path.touch(mode=0o600, exist_ok=False)
+            path.write_text(json.dumps(self.catalog))
+            return ProcessResult(0, self.slot["model"] + "\n", "")
         data = self.auth if args[1] == "auth" else self.usage if "experimental.usage.limits" in args else self.catalog
         return ProcessResult(0, json.dumps(data), "")
 
@@ -242,6 +246,41 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "done", proc.stderr)
             self.assertEqual((self.repo/"sample").exists(), mode == "implement")
             (self.repo/"sample").unlink(missing_ok=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "native containment is macOS only")
+    def test_standalone_can_fork_only_the_approved_executable(self):
+        import subprocess
+        from gateforge.adapters.isolation import sandbox, clean_env
+        home = self.root / "home"
+        home.mkdir()
+        binary = "/bin/bash"
+        code = '/bin/bash -c "echo standalone" && ! /bin/echo denied'
+        cmd = sandbox([binary, "-c", code], home=home, work=home, mode="probe", db=home / "db")
+        self.assertIn('(local ip "localhost:*")', cmd[2])
+        proc = subprocess.run(cmd, cwd=home, env=clean_env(home), capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.stdout.strip(), "standalone")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_cold_catalog_requires_current_hook_and_cli_agreement(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.adapters.process_utils import ProcessResult
+        self.configure()
+        self.catalog["data"][0]["variants"] = [{"id":"high"}, {"id":"low"}]
+        self.runtime.preflight()
+        for failure in ("missing", "cli", "duplicate"):
+            def respond(runtime, args, home, env, cwd, timeout):
+                if args[1] == "models" and failure == "missing":
+                    return ProcessResult(0, self.slot["model"], "")
+                result = self.respond(runtime, args, home, env, cwd, timeout)
+                if args[1] == "models" and failure == "cli":
+                    return ProcessResult(0, "other", "")
+                return result
+            if failure == "duplicate":
+                self.catalog["data"][0]["variants"].append({"id":"high", "disabled": True})
+            GoRuntime._run.side_effect = respond
+            with self.assertRaises(RoutingPolicyError):
+                self.runtime.preflight()
+        self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
 
     def test_ac93_drive_checks_strip_host_environment(self):
         from test_batch3_drive_and_crossproof import _StubCoderAdapter, _seed_scout_run
@@ -390,20 +429,33 @@ class PolicyTests(unittest.TestCase):
         self.runtime._inspect(home, env, home)
         code = """
 import plugin from './guard/index.js'
+import cp from 'node:child_process'
+import {syncBuiltinESMExports} from 'node:module'
+cp.execFileSync = (bin, args, opts) => {
+  if (bin !== process.execPath || args.join(' ') !== 'api experimental.usage.limits --standalone --log-level none'
+      || opts.env.GF_CATALOG || opts.shell || opts.env.OPENCODE_DB !== process.env.OPENCODE_DB) process.exit(77)
+  return process.env.USAGE_FIXTURE
+}
+syncBuiltinESMExports()
 const hooks = {}
 const ctx = {
   session:{hook:(k,fn)=>{hooks[k]=fn}},
   integration:{list:()=>({data:JSON.parse(process.env.AUTH_FIXTURE)})},
-  experimental:{usage:{limits:()=>JSON.parse(process.env.USAGE_FIXTURE)}}
+  model:{list:()=>JSON.parse(process.env.MODEL_FIXTURE)}
 }
 await plugin.setup(ctx)
 const e = {kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+if (process.env.EARLY_HTTP) await hooks['http.request'](e)
 await hooks['model.request'](e)
 if (process.env.REPEAT) await hooks['model.request'](e)
+await hooks['http.request'](e)
+if (process.env.SECOND_HTTP) await hooks['http.request'](e)
 """
         (home / "package.json").write_text('{"type":"module"}')
-        env.update(AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage))
-        for overrides, expected in [({}, 0), ({"REPEAT": "yes"}, 76), ({"GF_EXPIRY":"1"},76),
+        env.update(AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage),
+                   MODEL_FIXTURE=json.dumps(self.catalog))
+        for overrides, expected in [({}, 0), ({"REPEAT": "yes"}, 76), ({"SECOND_HTTP":"yes"}, 76),
+                                    ({"EARLY_HTTP":"yes"}, 76), ({"GF_EXPIRY":"1"},76),
                                     ({"GF_ACCOUNT":"wrong"},76), ({"GF_MIN_REMAINING":"90"},76),
                                     ({"GF_PROOF_HASH":"wrong"},76), ({"USAGE_FIXTURE":"{}"},76)]:
             with self.subTest(overrides=list(overrides)):

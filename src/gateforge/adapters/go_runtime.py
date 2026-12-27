@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import tempfile
 import time
@@ -28,7 +29,7 @@ def reference(identifier):
     return hashlib.sha256(identifier.encode()).hexdigest()
 
 
-def evaluate(slot, auth, usage, catalog, attestation, now):
+def _access(slot, auth, usage, attestation, now):
     """Project only identifiers' hashes and bounded counters. Never echo provider output."""
     policy = slot["subscription_policy"]
     connections = [c for item in auth if item.get("id") == "opencode" for c in item["connections"]]
@@ -48,14 +49,6 @@ def evaluate(slot, auth, usage, catalog, attestation, now):
         require(type(used) in (int, float) and 0 <= used <= 100 and window.get("limited") is False
                 and 100 - used >= policy["min_remaining_pct"], "QUOTA_BLOCKED_" + name.upper())
         windows[name] = used
-    matches = [m for m in catalog["data"] if m.get("providerID") == "opencode-go"
-               and m.get("id") == slot["model_id"]]
-    require(len(matches) == 1, "GO_MODEL_UNAVAILABLE")
-    variants = matches[0].get("variants", {})
-    if isinstance(variants, list):
-        variants = {v["id"]: v for v in variants}
-    require(isinstance(variants, dict) and isinstance(variants.get(slot["effort"]), dict)
-            and variants[slot["effort"]].get("disabled", False) is False, "VARIANT_UNAVAILABLE")
     start, end = attestation.get("checked_at"), attestation.get("expires_at")
     require(type(start) is int and type(end) is int and start <= now < end <= start + 86400
             and attestation.get("account_ref") == account and attestation.get("workspace_ref") == workspace
@@ -66,6 +59,21 @@ def evaluate(slot, auth, usage, catalog, attestation, now):
             require(settings.get(key, False) is False, "PAID_FALLBACK_ENABLED")
     return {"account_ref": account, "workspace_ref": workspace, "used_pct": windows,
             "billing_source": "operator_attestation", "expires_at": end}
+
+
+def evaluate(slot, auth, usage, catalog, attestation, now):
+    report = _access(slot, auth, usage, attestation, now)
+    matches = [m for m in catalog["data"] if m.get("providerID") == "opencode-go"
+               and m.get("id") == slot["model_id"]]
+    require(len(matches) == 1, "GO_MODEL_UNAVAILABLE")
+    variants = matches[0].get("variants", {})
+    if isinstance(variants, list):
+        ids = [v["id"] for v in variants]
+        require(len(ids) == len(set(ids)), "VARIANT_AMBIGUOUS")
+        variants = dict(zip(ids, variants))
+    require(isinstance(variants, dict) and isinstance(variants.get(slot["effort"]), dict)
+            and variants[slot["effort"]].get("disabled", False) is False, "VARIANT_UNAVAILABLE")
+    return report
 
 
 def _private(path):
@@ -79,29 +87,32 @@ def _private(path):
 _PLUGIN = """
 import {writeFileSync,readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
+import {execFileSync} from 'node:child_process'
 const sha = text => createHash('sha256').update(text).digest('hex')
 export default {
   id: 'gateforge-constraints',
   async setup(ctx) {
     const deny = () => process.exit(76)
-    let count = 0, requests = 0
+    let count = 0, requests = 0, transfers = 0, approved = false
     await ctx.session.hook('retry', deny)
     await ctx.session.hook('title', e => { e.result = 'GateForge' })
     await ctx.session.hook('compaction', deny)
     await ctx.session.hook('generate', deny)
-    await ctx.session.hook('model.request', async e => {
-      if (e.kind !== 'primary' || e.model.providerID !== 'opencode-go' ||
-          e.model.id !== process.env.GF_MODEL || e.model.variant !== process.env.GF_VARIANT) deny()
-      if (process.env.GF_MODE === 'probe' && ++requests !== 1) deny()
-      try {
+    const check = async () => {
         const env = process.env
         const integrations = (await ctx.integration.list()).data
         const connections = integrations.filter(i => i.id === 'opencode').flatMap(i => i.connections)
-        const current = (await ctx.experimental.usage.limits()).data
+        // Usage is a server API, absent from the 2.6 plugin SDK. Ask the same
+        // approved executable under the inherited sandbox and isolated DB.
+        const current = JSON.parse(execFileSync(process.execPath,
+          ['api','experimental.usage.limits','--standalone','--log-level','none'], {
+            timeout: 12000, maxBuffer: 65536, stdio: ['ignore','pipe','ignore'],
+            env: {...env, GF_CATALOG: ''}
+          })).data
         if (connections.length !== 1 || connections[0].type !== 'credential' ||
             connections[0].method !== 'oauth' ||
             sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT ||
-            sha(current.workspace.id) !== env.GF_WORKSPACE || current.go.active === false) deny()
+            sha(current.workspace.id) !== env.GF_WORKSPACE || ('active' in current.go && current.go.active !== true)) deny()
         for (const settings of [current,current.go]) {
           for (const key of ['useBalance','allowPaidFallback','autoPurchase'])
             if (key in settings && settings[key] !== false) deny()
@@ -113,8 +124,21 @@ export default {
         }
         if (!(Date.now() < Number(env.GF_EXPIRY) * 1000) ||
             sha(readFileSync(env.GF_PROOF)) !== env.GF_PROOF_HASH) deny()
+    }
+    const primary = e => e.kind === 'primary' && e.model.providerID === 'opencode-go' &&
+        e.model.id === process.env.GF_MODEL && e.model.variant === process.env.GF_VARIANT
+    await ctx.session.hook('model.request', async e => {
+      try {
+        const env = process.env
+        if (!primary(e) || (env.GF_MODE === 'probe' && ++requests !== 1)) deny()
+        await check()
         writeFileSync(env.GF_PRIMARY, 'primary', {mode: 0o600, flag: env.GF_MODE === 'probe' ? 'wx' : 'w'})
+        approved = true
       } catch { deny() }
+    })
+    await ctx.session.hook('http.request', e => {
+      if (process.env.GF_MODE === 'probe' && (!approved || !primary(e) || requests !== 1 ||
+          ++transfers !== 1 || !(Date.now() < Number(process.env.GF_EXPIRY) * 1000))) deny()
     })
     await ctx.session.hook('context', e => {
       const probe = process.env.GF_MODE === 'probe'
@@ -127,7 +151,15 @@ export default {
       if (process.env.GF_MODE === 'implement') tools.push('write','edit','apply_patch')
       for (const k of Object.keys(e.tools)) if (!tools.includes(k)) delete e.tools[k]
     })
-    writeFileSync(process.env.GF_READY, 'ready', {mode: 0o600})
+    if (process.env.GF_CATALOG) {
+      try {
+        await check()
+        const models = (await ctx.model.list()).data
+          .filter(m => m.providerID === 'opencode-go' && m.id === process.env.GF_MODEL)
+          .map(({providerID,id,variants}) => ({providerID,id,variants}))
+        writeFileSync(process.env.GF_CATALOG, JSON.stringify({data: models}), {mode: 0o600, flag: 'wx'})
+      } catch { deny() }
+    }
   }
 }
 """
@@ -214,7 +246,7 @@ class GoRuntime:
                    OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_DISABLE_AUTOUPDATE="true",
                    OPENCODE_DISABLE_PROJECT_CONFIG="true", OPENCODE_DISABLE_CLAUDE_CODE="true",
                    OPENCODE_DISABLE_FILEWATCHER="true", OPENCODE_DISABLE_FREE_MODELS="true",
-                   GF_PRIMARY=str(home / "primary"), GF_READY=str(home / "ready"), GF_MODE=self.mode, GF_MODEL=self.slot["model_id"],
+                   GF_PRIMARY=str(home / "primary"), GF_MODE=self.mode, GF_MODEL=self.slot["model_id"],
                    GF_VARIANT=self.slot["effort"])
         return env
 
@@ -234,12 +266,23 @@ class GoRuntime:
             return json.loads(raw.stdout)
         auth = metadata("auth", "list", "--format", "json")
         usage = metadata("api", "experimental.usage.limits")
-        catalog = metadata("api", "model.list")
-        require((home / "ready").is_file(), "UNSUPPORTED: runtime hooks unavailable")
+        _access(self.slot, auth, usage, proof, time.time())
+        policy = self.slot["subscription_policy"]
+        env.update(GF_EXPIRY=str(proof["expires_at"]), GF_PROOF=str(self.approval), GF_PROOF_HASH=proof_hash,
+                   GF_ACCOUNT=policy["account_ref"], GF_WORKSPACE=policy["workspace_ref"],
+                   GF_MIN_REMAINING=str(policy["min_remaining_pct"]))
+        # A cold api model.list can return before plugins have registered. The
+        # models command waits for activation. Verify its output and the plugin
+        # catalog from this exact process, including the requested variant.
+        path = home / ("catalog-" + secrets.token_hex(12))
+        raw = self._run([str(binary), "models", "--standalone", "--log-level", "none"], home,
+                        {**env, "GF_CATALOG": str(path)}, work, 25)
+        require(not raw.timed_out and raw.exit_code == 0 and path.is_file(), "CATALOG_HOOK_UNAVAILABLE")
+        _private(path)
+        catalog = json.loads(path.read_bytes())
         report = evaluate(self.slot, auth, usage, catalog, proof, time.time())
-        env.update(GF_EXPIRY=str(report["expires_at"]), GF_PROOF=str(self.approval), GF_PROOF_HASH=proof_hash,
-                   GF_ACCOUNT=report["account_ref"], GF_WORKSPACE=report["workspace_ref"],
-                   GF_MIN_REMAINING=str(self.slot["subscription_policy"]["min_remaining_pct"]))
+        require(raw.stdout.splitlines().count("opencode-go/" + self.slot["model_id"]) == 1,
+                "GO_MODEL_UNAVAILABLE")
         self.identity = binding
         self.report = {**report, "binding": binding, "service": "standalone", "mode": self.mode}
         return str(binary)

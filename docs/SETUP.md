@@ -173,6 +173,15 @@ Put this policy on the Go pool or on the coder or auditor slot in the external m
 }
 ```
 
+OpenCode 2.6.7 uses the `device` login method for the OAuth connection. Run
+`opencode auth login opencode --standalone --method device` only after preparing
+the isolated environment below. Standalone mode starts the same approved executable
+as a loopback service. The Go sandbox permits this child and reads system timezone
+data. Other executables remain blocked. A cold model catalog must agree with the
+activated plugin on the selected model. The plugin checks the requested variant
+and reads quota through the standalone API under the same sandbox at preflight
+and before each request. No plugin SDK usage method is required.
+
 Under the external configuration root, provision go/editor as an owner-only directory (0700). Use a fresh isolated HOME and XDG directories and set OPENCODE_DB to its absolute opencode.db path during official standalone login. Keep a single OAuth connection. Obtain identifiers from the local credential metadata and usage API, hash their exact UTF-8 text without a newline, and never log tokens. Use regular, owner-only files (0600). Beside the database put billing.json with the following fields.
 
 - project_id, account_ref and workspace_ref must match the authorized project and account.
