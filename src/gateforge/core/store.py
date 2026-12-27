@@ -13,7 +13,7 @@ import tempfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote
 
 from gateforge.core.redactor import redact_obj
@@ -246,10 +246,13 @@ class ControlPlaneStore:
         routing_snapshot: dict[str, Any] | None = None,
         branch_name: str | None = None,
         worktree_path: str | None = None,
+        pre_insert_check: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         snap = json.dumps(redact_obj(routing_snapshot or {}), sort_keys=True)
         with self.transaction() as conn:
+            if pre_insert_check is not None:
+                pre_insert_check(conn)
             conn.execute(
                 """
                 INSERT INTO runs (

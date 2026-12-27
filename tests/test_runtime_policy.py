@@ -181,6 +181,101 @@ class PolicyTests(unittest.TestCase):
         for marker in ("private-value", "private-workspace", "private-credential", str(self.repo)):
             self.assertNotIn(marker, json.dumps([report,probe]))
 
+    def test_legacy_probe_registration_survives_runtime_changes(self):
+        from gateforge.core.model_invocation import Attempt
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.doctor import runtime_report
+        from gateforge.ops.execution import guard_tx
+        self.configure()
+        self.slot["subscription_policy"]["max_in_flight"] = 2
+        self.save()
+        route = self.freeze()
+        for state in ("REGISTERED", "DISPATCHED", "UNKNOWN", "RESULT", "APPLIED"):
+            with self.subTest(state=state):
+                root = self.root / state
+                store = ControlPlaneStore(root / "state.db")
+                run = store.create_run(run_id="probe_" + "a" * 64, project_id="proj-drive",
+                                       repo_id="synthetic:probe", phase="IMPLEMENT", status="RUNNING",
+                                       track="standard", routing_snapshot=route)
+                if state != "REGISTERED":
+                    attempt = Attempt.prepare(store, run, "slot:coder", {"binding": "a" * 64},
+                                              lambda conn: guard_tx(conn, run, "IMPLEMENT"))
+                    attempt.advance("PREPARED", "DISPATCHED")
+                    if state == "UNKNOWN":
+                        attempt.advance("DISPATCHED", state)
+                    if state in ("RESULT", "APPLIED"):
+                        attempt.advance("DISPATCHED", "RESULT")
+                    if state == "APPLIED":
+                        attempt.advance("RESULT", "APPLIED")
+                report = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=root,
+                                        slot_name="slot:coder", probe=True)
+                self.assertEqual(report["inference"], "NOT_STARTED")
+                self.assertIn(report["reason"], ("PROBE_ALREADY_REGISTERED", "GO_ALLOWANCE_UNRESOLVED"))
+                self.assertEqual(len(store.list_runs()), 1)
+        self.assertFalse(any(args[1] == "run" for args, _, _ in self.calls))
+
+    def test_probe_grant_is_independent_of_plugin_and_proof_format(self):
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        options = dict(project_id="proj-drive", config_root=self.cfg, state_root=self.state,
+                       slot_name="slot:coder", probe=True)
+        first = runtime_report(**options)
+        self.assertTrue(first["ok"])
+        self.runtime.approval.write_text(json.dumps(dict(self.proof, annotation="changed"), indent=2))
+        with patch("gateforge.adapters.go_runtime._PLUGIN", "synthetic update"):
+            second = runtime_report(**options)
+        self.assertNotEqual(first["runtime"]["binding"], second["runtime"]["binding"])
+        self.assertEqual(first["run_id"], second["run_id"])
+        self.assertEqual(second["reason"], "PROBE_ALREADY_REGISTERED")
+        self.assertEqual(sum(args[1] == "run" for args, _, _ in self.calls), 1)
+
+    def test_later_grant_never_supersedes_unresolved_dispatch(self):
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        self.slot["subscription_policy"]["max_in_flight"] = 2
+        self.save()
+        for state in ("APPLIED", "DISPATCHED", "UNKNOWN"):
+            root = self.root / state
+            options = dict(project_id="proj-drive", config_root=self.cfg, state_root=root,
+                           slot_name="slot:coder", probe=True)
+            self.assertTrue(runtime_report(**options)["ok"])
+            store = ControlPlaneStore(root / "state.db")
+            # Simulate an earlier registration with a distinct grant.
+            with store.transaction() as conn:
+                conn.execute("UPDATE runs SET created_at='2000-01-01T00:00:00Z'")
+                conn.execute("UPDATE model_invocations SET state=?", (state,))
+            self.proof["checked_at"] += 1
+            self.runtime.approval.write_text(json.dumps(self.proof))
+            before = sum(a[1] == "run" for a, _, _ in self.calls)
+            result = runtime_report(**options)
+            self.assertEqual(result["ok"], state == "APPLIED", state)
+            self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), before + int(state == "APPLIED"))
+
+    def test_competing_probe_registrations_share_one_grant(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        store = ControlPlaneStore(self.state / "state.db")
+        gate = Barrier(2)
+        original = ControlPlaneStore.create_run
+
+        def synchronize(db, **kwargs):
+            gate.wait(timeout=10)
+            return original(db, **kwargs)
+
+        def register(_):
+            return runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=self.state,
+                                  slot_name="slot:coder", probe=True)
+
+        with patch.object(ControlPlaneStore, "create_run", synchronize), ThreadPoolExecutor(2) as workers:
+            reports = list(workers.map(register, range(2)))
+        self.assertEqual(sorted(r["inference"] for r in reports), ["NOT_STARTED", "VERIFIED"])
+        self.assertEqual(len(store.list_runs()), 1)
+        self.assertEqual(sum(args[1] == "run" for args, _, _ in self.calls), 1)
+
     def test_go_title_reaches_process_before_stdin_and_cannot_be_overridden(self):
         from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
         self.configure()
@@ -210,6 +305,7 @@ class PolicyTests(unittest.TestCase):
         from gateforge.ops.doctor import runtime_report
         from gateforge.ops.usage import usage_report
         self.configure()
+        from test_usage import sample
         for reason, expected in (("TITLE_REQUEST_DENIED", "TITLE_REQUEST_DENIED"),
                                  ("private body", "HOOK_DENIED"), ("a" * 4096, "HOOK_DENIED")):
             def respond(runtime, args, home, env, cwd, timeout):
@@ -218,6 +314,10 @@ class PolicyTests(unittest.TestCase):
                     path = Path(env["GF_PRIMARY"] + ".denied")
                     path.touch(mode=0o600, exist_ok=False)
                     path.write_text(reason)
+                    step = sample()[0][3:]
+                    step[1]["part"]["text"] = "private denied text"
+                    return _finished(76 if reason == "TITLE_REQUEST_DENIED" else 0,
+                                     "\n".join(map(json.dumps, step)), "private denied error")
                 return result
 
             GoRuntime._run.side_effect = respond
@@ -228,7 +328,16 @@ class PolicyTests(unittest.TestCase):
             report = runtime_report(**options)
             self.assertFalse(report["ok"])
             item, = usage_report(root, report["run_id"])["attempts"]
+            self.assertEqual(report["reason"], expected)
             self.assertEqual(item["diagnostic"], expected)
+            self.assertEqual(item["quota_used_pct"]["after"], {})
+            self.assertEqual(item["tokens"]["input"], 60)
+            self.assertEqual(item["events"]["step_start"], 1)
+            self.assertNotEqual(item["identity"], "VERIFIED")
+            self.assertFalse(any("session.message.list" in args for args, _, _ in self.calls))
+            self.assertNotIn("private denied", json.dumps([report, item]))
+            for path in root.glob("state.db*"):
+                self.assertNotIn(b"private denied", path.read_bytes())
             self.assertEqual((item["state"], item["action"]), ("UNKNOWN", "MANUAL_REQUIRED"))
             self.assertNotIn("private body", json.dumps([report, item]))
             self.assertFalse(runtime_report(**options)["ok"])

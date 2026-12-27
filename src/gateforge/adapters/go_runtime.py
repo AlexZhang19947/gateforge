@@ -59,7 +59,7 @@ def _access(slot, auth, usage, attestation, now):
         for key in ("useBalance", "allowPaidFallback", "autoPurchase"):
             require(settings.get(key, False) is False, "PAID_FALLBACK_ENABLED")
     return {"account_ref": account, "workspace_ref": workspace, "used_pct": windows,
-            "billing_source": "operator_attestation", "expires_at": end}
+            "billing_source": "operator_attestation", "checked_at": start, "expires_at": end}
 
 
 def evaluate(slot, auth, usage, catalog, attestation, now):
@@ -310,7 +310,10 @@ class GoRuntime:
                 _private(denied)
                 with denied.open("rb") as stream:
                     code = stream.read(64).decode("ascii", errors="replace")
-                raise RoutingPolicyError(code if code in HOOK_DENIALS else "HOOK_DENIED")
+                # An auxiliary request can arrive after a measured primary step.
+                # A nonzero result keeps only observed counters and skips native lookup.
+                self.report = {**self.report, "diagnostic": code if code in HOOK_DENIALS else "HOOK_DENIED"}
+                return replace(result, exit_code=1, exit_reason="unknown", stderr="")
             markers = [(primary, "PRIMARY_HOOK_UNVERIFIED")]
             if self.mode == "probe":
                 markers.insert(0, (primary.with_suffix(".context"), "CONTEXT_UNVERIFIED"))
@@ -382,7 +385,11 @@ class GoRuntime:
                 return replace(raw, stderr="")
             result = OpenCodeCliAdapter(binary=binary, runner=guarded).invoke(
                 prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
-            self._inspect(home, env, work)
+            if "diagnostic" in self.report:
+                # Stop immediately. The preflight snapshot is not a post-call reading.
+                self.report.pop("used_pct", None)
+            else:
+                self._inspect(home, env, work)
             self.report["before_pct"] = before
             if not result.native_steps:
                 # Preserve only the observed counters. No success, output or retry authority.

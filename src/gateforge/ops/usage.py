@@ -118,7 +118,8 @@ def _attempt(row, prices, bills):
     return {
         "attempt_ref": ref, "request_ref": digest(row["request_id"]),
         "role": _enum(row["role"], ("slot:coder", "slot:auditor")), "round": integer(row["round"]),
-        "diagnostic": diagnostic(data.get("diagnostic", evidence.get("diagnostic"))) if state == "UNKNOWN" else None,
+        "diagnostic": diagnostic(data.get("diagnostic") or evidence.get("diagnostic") or runtime.get("diagnostic"))
+                      if state == "UNKNOWN" else None,
         "state": state, "wall_ms": integer(data.get("wall_ms")), "identity": identity,
         "action": ("MANUAL_REQUIRED" if state in UNRESOLVED else
                    "CLOSED" if state in TERMINAL else "CONTINUE_ORIGINAL"),
