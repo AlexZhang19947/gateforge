@@ -61,12 +61,13 @@ def run_doctor(
                     cp_cfg.get("discuss_verifier") == "crossproof"
                     or cp_cfg.get("verify_verifier") == "crossproof"
                 )
-                cp_ok = (cp_found is not None) if requires_cp else True
+                cp_ok = not requires_cp
                 checks.append(
                     {
                         "name": f"crossproof:{project_id}",
                         "ok": cp_ok,
                         "detail": (
+                            "CROSSPROOF_ISOLATION_REQUIRED "
                             f"tiers={cp_cfg.get('enabled_tiers')}, risks={cp_cfg.get('enabled_risks')}, "
                             f"discuss={cp_cfg.get('discuss_verifier')}, verify={cp_cfg.get('verify_verifier')}, "
                             f"bin={cp_found or 'not_in_path'}, auto_trace_dir={cp_cfg.get('auto_trace_dir')}"
@@ -100,11 +101,24 @@ def runtime_report(*, project_id, config_root, state_root, slot_name, probe=Fals
         slot = route["frozen_slots"].get(slot_name, {})
         if slot.get("provider_id") != "opencode-go":
             raise RoutingPolicyError("UNSUPPORTED: Go runtime slot required")
-        runtime = GoRuntime(slot, config_root, project_id, slot_name, probe=probe)
+        runtime = GoRuntime(slot, config_root, project_id, slot_name, probe=probe, state_root=state_root)
+        check_capacity(state_root, slot["subscription_policy"])
+        if probe and (state_root / "state.db").exists():
+            from contextlib import closing
+            from gateforge.core.store import ControlPlaneStore
+            # Use the locally bound attestation before any OpenCode operation.
+            # Repeat the check in the registration transaction to close races.
+            _, proof, _, _ = runtime._binding()
+            with closing(ControlPlaneStore(state_root / "state.db", read_only=True)._connect()) as db:
+                _check_probe_registration(db, project_id, slot["subscription_policy"]["workspace_ref"],
+                                          proof["checked_at"])
         report["runtime"] = runtime.preflight()
         check_capacity(state_root, slot["subscription_policy"])
         if probe:
-            _probe(runtime, state_root, route, report)
+            try:
+                _probe(runtime, state_root, route, report)
+            finally:
+                report["runtime"] = runtime.report
         report["ok"] = True
     except (RoutingPolicyError, IsolationError, TransitionError) as exc:
         report["reason"] = str(exc)
@@ -113,33 +127,84 @@ def runtime_report(*, project_id, config_root, state_root, slot_name, probe=Fals
     return report
 
 
+def _check_probe_registration(conn, project, workspace, checked_at):
+    """Check existing attempts inside the registration transaction.
+
+    Older IDs included mutable code. A proof valid when a prior probe was
+    registered cannot establish a new grant. An unresolved dispatch remains
+    blocked even with a later proof and spare capacity.
+    """
+    import json
+    from datetime import datetime, timezone
+    from gateforge.routing.policy import RoutingPolicyError
+
+    issued = datetime.fromtimestamp(checked_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute(
+        "SELECT r.routing_snapshot_json, m.role FROM runs r "
+        "LEFT JOIN model_invocations m ON m.run_id=r.run_id "
+        "WHERE (r.repo_id='synthetic:probe' OR substr(r.run_id,1,6)='probe_') AND "
+        "(r.created_at >= ? OR m.state IN ('DISPATCHED','UNKNOWN'))", (issued,))
+    for route, role in rows:
+        slots = json.loads(route).get("frozen_slots", {})
+        previous = [slots.get(role, {})] if role else slots.values()
+        scopes = {(slot.get("subscription_policy") or {}).get("workspace_ref") for slot in previous}
+        if not scopes or None in scopes or workspace in scopes:
+            raise RoutingPolicyError("PROBE_ALREADY_REGISTERED")
+
+
 def _probe(runtime, state_root, route, report):
     """One fixed prompt per operator attestation. No project paths, tools or recovery dispatch."""
     import sqlite3
-    from gateforge.core.model_invocation import Attempt
+    from gateforge.core.metering import HOOK_DENIALS
+    from gateforge.core.model_invocation import Attempt, digest
     from gateforge.core.store import ControlPlaneStore
     from gateforge.ops.execution import guard_tx
     from gateforge.routing.identity import verify_invocation
     from gateforge.routing.policy import RoutingPolicyError
 
-    store = ControlPlaneStore(state_root / "state.db")
-    rid = "probe_" + runtime.identity
+    # A plugin, binary, slot or title change affects execution identity only.
+    runtime._guard()
+    grant = runtime.report
+    rid = "probe_" + digest(["go-probe-v1", runtime.project, grant["account_ref"],
+                              grant["workspace_ref"], grant["checked_at"]])
+    class FirstProbe(ControlPlaneStore):
+        # Private to the one fresh registration. Never reopen an old run as a controller.
+        registered = False
+
+        def _guard_writes(self, db, run_id):
+            from gateforge.core.probe_guard import refuse
+            if run_id != rid:
+                refuse()
+            row = db.execute("SELECT repo_id FROM runs WHERE run_id=?", (rid,)).fetchone()
+            if not self.registered and row:
+                raise sqlite3.IntegrityError("duplicate probe registration")
+            if self.registered and (not row or row[0] != "synthetic:probe"):
+                refuse()
+
+    store = FirstProbe(state_root / "state.db")
     report["run_id"] = rid
     try:
         run = store.create_run(run_id=rid, project_id=runtime.project, repo_id="synthetic:probe",
-                               phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=route)
+                               phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=route,
+                               pre_insert_check=lambda conn: _check_probe_registration(
+                                   conn, runtime.project, grant["workspace_ref"], grant["checked_at"]))
     except sqlite3.IntegrityError:
         raise RoutingPolicyError("PROBE_ALREADY_REGISTERED") from None
+    store.registered = True
     attempt = Attempt.prepare(store, run, runtime.role, {"binding": runtime.identity},
                               lambda conn: guard_tx(conn, run, "IMPLEMENT"))
     report["inference"] = "UNKNOWN"
     result = attempt.dispatch(lambda: runtime.invoke(prompt="Reply with OK only.", cwd=None,
                               model=runtime.slot["model"], effort=runtime.slot["effort"], timeout_seconds=90))
     proof = verify_invocation(runtime.slot, result, role=runtime.role, track="standard")
+    proof["runtime"] = runtime.report
+    proof["invocation_id"] = attempt.attempt_id
+    proof["request_id"] = attempt.request_id
     if (not proof["verified"] or not proof["completed"] or result.exit_reason != "completed"
             or result.stdout.strip() != "OK" or len(result.native_steps) != 1):
-        attempt.advance("DISPATCHED", "UNKNOWN")
-        raise RoutingPolicyError("PROBE_UNVERIFIED")
+        attempt.advance("DISPATCHED", "UNKNOWN", verification=proof)
+        code = runtime.report.get("diagnostic")
+        raise RoutingPolicyError(code if code in HOOK_DENIALS else "PROBE_UNVERIFIED")
     attempt.advance("DISPATCHED", "RESULT", verification=proof)
     store.update_run_cas(rid, run["owner_epoch"], expected_phase="IMPLEMENT",
                          pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),

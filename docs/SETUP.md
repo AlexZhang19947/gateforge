@@ -1,8 +1,18 @@
 # GateForge Setup & Configuration Guide
 
+> Live OpenCode is blocked in this build. The examples below describe configuration only. New automatic suggestions prefer detected Codex or Orca over OpenCode. Existing selections are preserved. Check each role’s availability before execution.
+
+
 Configure GateForge for your own AI subscriptions and repositories in under 2 minutes (macOS, Linux, and Windows).
 
 ---
+
+**Development build restrictions.** Live Go is unavailable without host custody.
+Crossproof decide, verify and xray execution is disabled on every platform.
+Installing the binary or providing a custom runner does not grant execution.
+An explicitly required verifier stops the operation. Keep that requirement
+in place until independent isolation is available. Local parsing and testing
+recorded outputs remain available.
 
 ## 1. Fastest Way: Copy-Paste Prompt for Your Agent
 
@@ -157,7 +167,16 @@ Before upgrading, stop writers and preserve the complete state directory. First 
 
 ### Dedicated OpenCode Go runtime
 
-Use a separately provisioned OpenCode 2.x OAuth login for one project. Do not copy the personal database, credentials, or the legacy auth file. Managed Go execution currently requires macOS with a working sandbox-exec profile. Other platforms report unsupported. Older selectors can still be previewed but unbound delivery will stop before creating a worktree.
+**Live Go operations are blocked in this build.** The host has no independently
+verified registration and isolation service. Metadata checks, probes and Go
+delivery stop with `GO_HOST_CUSTODY_UNAVAILABLE` or an earlier scope error
+before opening the native database or running a process. An empty state root,
+a new login or a billing file cannot establish custody. No command-line flag,
+environment variable or simulated authority can enable it. Other adapters
+retain their existing policies.
+
+The configuration below documents the offline protocol and legacy evidence.
+Do not provision new credentials to resolve an outstanding attempt.
 
 Put this policy on the Go pool or on the coder or auditor slot in the external models.json. The slot uses a qualified Go model and an explicit effort. A pool and slot cannot disagree, and no fallback pool is allowed.
 
@@ -173,15 +192,233 @@ Put this policy on the Go pool or on the coder or auditor slot in the external m
 }
 ```
 
-Under the external configuration root, provision go/editor as an owner-only directory (0700). Use a fresh isolated HOME and XDG directories and set OPENCODE_DB to its absolute opencode.db path during official standalone login. Keep a single OAuth connection. Obtain identifiers from the local credential metadata and usage API, hash their exact UTF-8 text without a newline, and never log tokens. Use regular, owner-only files (0600). Beside the database put billing.json with the following fields.
+Go sessions receive a fixed `--title GateForge` before prompt admission. This avoids
+automatic title preparation in OpenCode 2.6.7. A title hook result alone takes
+effect after the model request hook. Unexpected title requests still stop the
+dispatch with `TITLE_REQUEST_DENIED` when the private marker is available. This
+diagnostic cannot establish whether an earlier primary request reached the
+provider. Keep unknown attempts blocked for reconciliation.
+
+Legacy evidence can include a dedicated, owner-only directory (0700), a
+standalone OpenCode 2.6.7 database and billing.json (0600). Keep existing
+credentials isolated and never copy a personal login database. The sandbox,
+activated plugin catalog, exact variant and quota checks are exercised offline.
+Historical billing evidence has the following fields.
 
 - project_id, account_ref and workspace_ref must match the authorized project and account.
 - binary_sha256 must pin the approved OpenCode executable bytes.
 - checked_at and expires_at are integer Unix seconds spanning at most 24 hours.
 - use_balance, allow_paid_fallback and auto_purchase must all be JSON false. Attest only after verifying the settings in the correct Console workspace. This is an operator statement, not a billing receipt.
 
-Use `gateforge doctor --project demo` for a static check. Add `--runtime --slot coder` to inspect live metadata without inference. Only an explicit `--probe --slot coder` authorizes the fixed OK request. It may consume allowance. Each probe binding has one persistent attempt per state root. Never repeat an uncertain probe using a different ID or root.
+Use `gateforge doctor --project demo` for a static check. Neither `--runtime`
+nor `--probe` can grant permission here. Never repeat an uncertain probe using
+a different ID or root.
 
-The same workspace shares dispatch capacity within one GateForge state root. Unknown attempts retain capacity. Metadata is checked before and after execution. Each primary request hook checks credential and workspace references, available allowance and the expiry and digest of the approval. Missing hook capabilities or missing native credential IDs block acceptance. The provider CLI requires network access. The sandbox restricts local files and execution, not the provider's upstream routing. The guard denies auxiliary models and retries where observable. Other clients and invisible provider activity remain outside the guarantee. A missing field or unverified native step is a stop condition.
+Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. The historical Crossproof decide interface requires a separate `--external-authorization` reference. This reference does not enable execution in the current build. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.
 
-Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. Crossproof decide needs a separate `--external-authorization` reference. Passing it explicitly authorizes external spend outside the Go allowance. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.
+## Accounting for one run
+
+Run `gateforge usage RUN_ID` with the same global `--state-root` used for delivery.
+It reads one SQLite snapshot. It does not contact a model, open a session, migrate the
+database or replay work. The accounting unit is a unique model attempt in this ledger.
+Prepared intents have no dispatch. A dispatch can fail before the provider sees it.
+A pending or unknown outcome requires reconciliation of the original attempt.
+No complete provider history, external verifier calls or historical billing is implied.
+
+OpenCode step finishes are deltas by default. An explicit `usage_kind: "cumulative"`
+uses the last nondecreasing value per series. Replayed steps count once. Conflicting
+steps, resets, missing counts and mixed modes leave affected values unknown. Execution
+identity continues to require the original, ordered, complete assistant messages.
+Other adapters can supply final usage snapshots. Only observed categories are reported.
+`wall_ms` runs from dispatch through the first result checkpoint, including local work.
+For an unknown dispatch, the fixed diagnostic code indicates which evidence
+was missing (context, primary request, HTTP hook or process exit). A missing marker
+does not prove that no request reached the provider. Older attempts can lack this detail.
+The report omits session IDs, workspace and login references, paths, prompts and replies.
+Model and invocation references are hashes. Token categories can overlap across providers.
+`observed` sums each field only when present for every dispatched attempt, with null for
+unknowns. Check attempt status and observed event counts before drawing conclusions.
+
+Optional local files provide independent comparisons. Use
+`gateforge usage RUN_ID --rates rates.json --billing receipts.json`.
+Keep these private and separate from the Go preflight attestation. Amounts are decimal
+strings in USD. Substitute the exact source digest and report references below.
+
+```json
+{
+  "schema": "rates.v1", "currency": "USD", "unit": "per_million",
+  "source_sha256": "<64 lowercase hex digits>",
+  "items": {
+    "provider/model#high": {"input":"1","output":"2","reasoning":"0","cache_read":"0.1","cache_write":"1"}
+  }
+}
+```
+
+Each price is the additional contribution of that counter per million units for the
+exact model and variant. Adjust the source rates for any overlap before use, including
+zero when a category is already fully priced. Omit unsupported models. Estimates need
+verified identity, all five counters, and a single priced primary group or final snapshot.
+The example rates are synthetic. The provider's reported amount stays separate.
+
+```json
+{
+  "schema": "billing.v1", "currency": "USD", "source": "operator_receipt",
+  "run_ref": "<run_ref from usage>",
+  "items": {
+    "<attempt_ref from usage>": {
+      "confirmed": true, "receipt_sha256": "<digest of the distinct receipt line>",
+      "subscription_usd": "0.02", "incremental_cash_usd": "0"
+    }
+  }
+}
+```
+
+Supply only amounts confirmed for that attempt. Omit any unavailable field. GateForge
+validates the reference format, membership and uniqueness within the file. The operator
+is responsible for verifying the underlying receipt. Quota window percentages, including
+unchanged values, never establish allowance consumption or cash paid.
+
+Use an owner-controlled directory with no group or other write access.
+Rates and billing must be owned, stable regular files up to 1 MiB, with no
+links, extra fields or duplicate keys. Use 0644 or stricter for public rates
+and 0600 or stricter for private billing. Unsupported ownership checks fail
+closed. A normal attempt with a confirmed operator receipt can show
+`observed.incremental_cash_usd = "0"`. For a probe the same entry appears
+only in `attempts[].unverified_operator_amounts.incremental_cash_usd`.
+The amount in `observed` stays null. This is not independent proof of payment.
+
+[Offline acceptance index](acceptance.json) lists criteria 1–100 by delivery phase and
+unittest ID. Run `python -m unittest discover -s tests -v` from the repository root.
+Check skips on the target platform. Live runtime checks, a billable probe, actual
+delivery and business acceptance each need separate evidence and authorization.
+
+## Offline inspection and launch guards
+
+Use `gateforge --state-root STATE invocation inspect ATTEMPT` with either a v1
+attempt ID or the redacted attempt reference returned by `usage`. Only if you
+already have authorized, quiescent evidence, add `--native-snapshot FILE` to
+observe the single-session OpenCode 2.6.7 layout. Do not start the client to
+collect evidence, duplicate a login database, or force a WAL checkpoint.
+This command does not inspect credentials or message text, contact providers,
+migrate state, release capacity or enable replay. It never executes an evidence
+file. The CLI has no live resolution or migration path.
+
+The JSON `ok` flag describes reading the view. A successful read can still say
+`STILL_UNRESOLVED`. The ledger checks compare local facts, including identity
+digests, epochs, events and the manual fence. They cannot establish origin,
+process termination, remote request status, billing or permission to act. A
+historical `probe.claim`, when present, is an optional source hint, never a
+grant. The native input is explicitly supplied and its association remains
+unverified even when model and variant match. A pending claim, queue, job,
+automation or wake is a risk. Absence of such evidence never releases a hold.
+No release, proof renewal, new probe or background recovery is scheduled.
+
+Inspection requires local POSIX SQLite snapshots owned by the current user,
+trusted parent directories, no path aliases, and private native files (0600).
+Use a quiescent view on a supported host. The reader checks file stamps,
+reserved lock bytes, table and column allowlists, and rejects nonempty WAL or
+rollback journals. It cannot prove there is no concurrent external actor.
+Unstable, unsupported or inaccessible files fail closed. Never substitute an
+older snapshot to authorize work.
+
+Bound Go checks the original state root and frozen subscription scope before
+starting metadata processes. It rechecks during dispatch and blocks native
+recovery hazards. The ordinary unbound OpenCode adapter no longer falls back to
+the inherited service, home or database. It reports `OPENCODE_ISOLATION_REQUIRED`
+when no managed isolation is available. Runner injection is not launch
+authority. Other engines retain their selectors. Use only the original
+authorized state and config roots. This stage does not implement trusted host
+registration, cross-root rollback protection, native recovery control or
+revocation after a process has started. It cannot certify safe release.
+
+When a status query includes a probe, the entire result uses a static redacted
+view. Ordinary rows in that result say `STATIC_ONLY`. The query does not visit
+their worktrees or contact outside services. Scope the query to an unrelated
+project for its normal status view. In a state root with unresolved protected
+work, unscoped delivery callbacks and external verifiers may also be blocked.
+External Crossproof execution is blocked with `CROSSPROOF_ISOLATION_REQUIRED`.
+A temporary home alone cannot establish file isolation.
+
+Omit `--project` to select all projects. Empty project names are rejected.
+New state directories are private. A group-writable existing directory requires
+owner review and is never silently modified. Portable business reads cannot
+authorize a protected probe snapshot. A refused fallback preserves the original
+slot and switch budget. Reconcile the blocked task before trying again.
+
+The no-write guarantee is for offline inspection. Live admission reads the
+current SQLite ledger and can update SQLite shared-memory bookkeeping. A
+contradictory history or missing allowance blocks even a different scope when
+the application cannot prove separation. Resolve neither case by resetting
+state or retrying a previous attempt.
+
+### Preview a historical decision
+
+Run `gateforge --state-root STATE invocation resolve ATTEMPT` on an authorized
+static v1 snapshot. It accepts the same attempt references and optional
+`--native-snapshot FILE` as inspection. Only a single, consistent, unresolved
+synthetic Go High probe can be previewed. Use `--decision` to compare a proposed
+`CONFIRMED_NOT_SENT`, `CONFIRMED_TERMINAL` or `TERMINAL_UNATTRIBUTED` against
+the optional evidence. A successful preview returns `target_ref`, a review
+digest and outstanding gaps. Even a full match stays `STILL_UNRESOLVED`.
+The command rejects apply and approval arguments before opening any inputs.
+
+`--evidence FILE` accepts one private regular file (0600, at most 16 KiB).
+Supply UTF-8 JSON with schema `probe-evidence.v1`. Use the exact `target_ref`
+from the same preview scope as `target`. Origin, session, native scope, provider,
+transport, isolation and process evidence are separate 64-digit lowercase hex
+references. Use UTC Unix milliseconds for the coverage window, Unix seconds
+for observation and expiry, and a positive custody generation. The exact field
+names and enums are in [the manifest validator](../src/gateforge/core/resolution.py).
+See [the synthetic fixture](../tests/resolution_fixtures.py) for the shape.
+Do not supply credentials, free text or evidence bodies. Files cannot grant
+trust or establish a payment amount.
+
+Only the disposable test ledger exercises explicit v1 to v2 migration,
+independent attestations (up to five minutes), historical approvals (up to
+fifteen minutes) and a separate risk acceptance for unattributed requests.
+It creates its own temporary database. Sealing preserves the original UNKNOWN
+attempt and manual fence. A lost confirmation can only be reconciled against
+the same operation. Revocation and conflicts keep the hold. No production
+signer, rollback witness, isolation service or capacity release is installed.
+
+### Historical holds and offline capacity tests
+
+For a quiescent test ledger, `invocation inspect`, `status --reconcile`, `resume`
+and `usage` retain the original UNKNOWN and show the separate SEALED audit
+state. A static report cannot verify a live guarantee. A seal stays outside
+the resumable queue and dry-run drive returns no planned phases. Never remove
+its manual fence. A pending confirmation, conflict or withdrawal keeps a hold.
+
+The internal rehearsal pairs a new, single-use approval with a separate
+zero-payment limit proof issued strictly after sealing. It counts active work
+across projects, checks exclusive native custody and records a fixed, simulated
+request with one receipt. Only temporary fixtures run this protocol. If the
+test worker exits with unmerged SQLite WAL frames, static queries stop.
+Explicit recovery on the owned test ledger can reconcile an exact pending
+operation. It never resumes a request. No production database can be supplied.
+
+The lab reconstructs the original runtime from independent, contemporaneous
+evidence. Revision `c8dd102` used the runtime binding in its run ID. Revision
+`769f517` used the grant and included a fixed title in the binding. The two
+plugin snapshots under `tests/fixtures` are inert inputs from those revisions.
+A missing archive or ambiguous session keeps the hold. A single matching
+request still requires independent evidence of the outcome and coverage.
+
+Only v1 supports an explicit native snapshot for inspection. The v2 test ledger
+rejects arbitrary native paths, including for sibling attempts. After a
+`SEALED_NATIVE` disposition the lab can consult only a current, redacted view
+from the same custodian. The witness keeps a non-decreasing time floor even
+during revocation. All approval and limit serials share one namespace.
+
+`HTTP_READY` records preparation. Only independent evidence of a closed
+controller can record `NOT_HANDED_OFF`. An uncertain handoff or missing
+response leaves the attempt held as `UNKNOWN`. If the witness is unreachable,
+local negative evidence remains unconfirmed. Never retry a transport or
+clear an unmatched reservation to repair the audit.
+
+For a changed credential, the simulation must independently map both
+credential references to the same provider principal and workspace at each
+handoff. The redacted view is pinned to its original interval. Renewal is
+unsupported and expiry blocks further actions. A pending transport audit
+retains `transport_outcome=UNKNOWN` across confirmation recovery until a
+verified receipt arrives within the original uninterrupted execution.

@@ -238,6 +238,8 @@ def execute_serial_merge(
     extra_pre_dispatch_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Perform pre-checks outside lock, then acquire short lock bundle and re-verify live remote truth inside lock."""
+    from gateforge.routing.quota import check_store_launch
+    check_store_launch(store)
     if remote_state_fn is None:
         raise MergeGateError(
             "remote_state_fn is required to re-verify remote head, base, approvals, and required CI inside the merge lock"
@@ -257,7 +259,7 @@ def execute_serial_merge(
         head_sha=head_sha,
     )
 
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     if run.get("phase") != "MERGE":
         raise MergeGateError(
             f"Merge requires run phase='MERGE', got phase={run.get('phase')!r}"
@@ -290,6 +292,7 @@ def execute_serial_merge(
     try:
         # In-lock re-verification of lock validity, remote head/base, approval policy, and required CI.
         locks.assert_locks_valid(lock_keys=acquired, run_id=run_id, owner_epoch=owner_epoch)
+        check_store_launch(store)
         remote = remote_state_fn()
         if not isinstance(remote, dict):
             raise MergeGateError("remote_state_fn must return a dict of live remote PR/branch facts")
@@ -393,7 +396,7 @@ def execute_serial_merge(
             pre_dispatch_tx_check=_verify_merge_invariants_in_tx,
         )
         store.add_receipt(run_id, owner_epoch, "merge_receipt", op["result"] or {}, candidate_id=active_candidate_id)
-        claims.release_all(run_id)
+        claims.release_all(run_id, owner_epoch=owner_epoch)
         return op
     finally:
         for key in reversed(acquired):

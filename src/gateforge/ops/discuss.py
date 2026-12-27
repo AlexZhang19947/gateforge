@@ -25,7 +25,9 @@ from gateforge.adapters.crossproof import (
 )
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core.redactor import redact_obj, redact_text
+from gateforge.core.metering import tokens
 from gateforge.core.store import utc_now_iso
+from gateforge.core.fsm import TransitionError
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.routing.identity import verify_invocation
@@ -48,7 +50,8 @@ def write_rfc_artifact(*, artifact: dict[str, Any], state_root: Path) -> Path:
     if not rfc_id:
         raise ValueError("RFC artifact is missing rfc_id")
     path = _rfc_path(state_root, rfc_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    Path(state_root).mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     sanitized = _redact_artifact(artifact)
     path.write_text(json.dumps(sanitized, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     return path
@@ -126,6 +129,13 @@ def _make_adapter(
     repo_path: Path | None,
     state_root: Path,
 ) -> Any:
+    if (participant.get("provider_id") in ("opencode", "opencode-go")
+            or participant.get("engine") == "opencode_cli"
+            or str(participant.get("declared_model", "")).startswith(("opencode/", "opencode-go/"))
+            or participant.get("provider") in ("opencode", "opencode-go", "deepseek", "opencode_cli")
+            or participant.get("adapter") == "opencode_cli"
+            or str(participant.get("model", "")).startswith(("opencode/", "opencode-go/"))):
+        raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
     if factory is None:
         override = participant.get("adapter_override") or participant.get("adapter")
         if override is not None:
@@ -555,8 +565,13 @@ def run_discuss(
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
     verifier_mode = _normalize_verifier_mode(verifier)
+    from gateforge.routing.quota import check_unscoped_launch
     state = Path(state_root)
-    state.mkdir(parents=True, exist_ok=True)
+    check_unscoped_launch(state)
+    if verifier_mode == "crossproof" or (verifier_mode == "auto" and str(tier or "M").strip().upper() != "S"):
+        from gateforge.adapters.crossproof import check_verifier
+        check_verifier(verifier_mode, crossproof_bin, crossproof_runner)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     cwd = Path(repo_path) if repo_path is not None else state
     prompt = _build_discuss_prompt(topic=topic, repo_path=repo_path)
 
@@ -581,6 +596,7 @@ def run_discuss(
         effort = str(participant.get("effort") or "medium")
 
         invocation: dict[str, Any]
+        check_unscoped_launch(state)
         try:
             adapter = _make_adapter(
                 factory=adapter_factory,
@@ -588,6 +604,7 @@ def run_discuss(
                 repo_path=repo_path,
                 state_root=state,
             )
+            check_unscoped_launch(state)
             invocation = _invoke_participant(
                 adapter,
                 prompt=prompt,
@@ -595,6 +612,8 @@ def run_discuss(
                 model=declared_model,
                 effort=effort,
             )
+        except TransitionError:
+            raise
         except Exception as exc:  # collect failed participant without leaking siblings
             invocation = {
                 "exit_code": 1,
@@ -638,7 +657,7 @@ def run_discuss(
             "report": redact_text(stdout) if valid else "",
             "stderr": redact_text(invocation["stderr"]),
             "session_id": invocation["session_id"],
-            "usage": invocation["usage"],
+            "usage": tokens(invocation["usage"]) or None,
         }
         if parsed is not None:
             report_entry["parsed"] = parsed
@@ -667,6 +686,7 @@ def run_discuss(
         "proposed_items": proposed_items,
         "promoted_contract_ids": [],
     }
+    check_unscoped_launch(state)
     cp_result, verifier_meta = _run_optional_crossproof(
         topic=topic,
         verifier=verifier_mode,
@@ -695,6 +715,7 @@ def run_discuss(
 
 def build_rfc_with_verifier(
     *,
+    state_root: Path | None = None,
     topic: str,
     rfc_id: str | None = None,
     verifier: str = "none",
@@ -711,6 +732,10 @@ def build_rfc_with_verifier(
     """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
     verifier_mode = _normalize_verifier_mode(verifier)
     artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier)
+    from gateforge.routing.config import default_state_root
+    from gateforge.routing.quota import check_unscoped_launch
+    if verifier != "none":
+        check_unscoped_launch(state_root or default_state_root())
     cp_result, verifier_meta = _run_optional_crossproof(
         topic=topic,
         verifier=verifier_mode,

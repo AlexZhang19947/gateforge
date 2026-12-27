@@ -31,6 +31,8 @@
 
 ---
 
+> **当前开发版** · 真实 Go 操作需要独立宿主证明。跨平台隔离通过验收前，所有平台均禁用真实 Crossproof 执行。下文保留接口说明和已发布版本用法，详见[配置与当前限制](docs/SETUP.zh-CN.md)。
+
 ## 为什么选择 GateForge？
 
 - **真正的多模型对抗，而非 AI 互相附和**：单模型自审容易放过自己的 Bug，多 Agent 群聊则常常陷入客套式“一致通过”。GateForge 通过**三层结构化对抗**，确保没有模型能靠话术糊弄过关。
@@ -139,6 +141,11 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 - **无黑盒分配**：`gateforge init` 会明确说明探测到的工具、每个角色的模型与强度分配理由，以及诚实的对抗多样性评级（`cross_family` vs `same_family`）。
 - **零遥测、零侵入**：仅 `allowed_providers` 白名单内的供应商接触项目上下文；落盘日志强制脱敏；业务仓库 0 新增个人文件。
 - **明确红线**：绝不托管/上传 API Key、绝不绕过分支保护、绝不自动部署生产（硬锁 `mandatory_human`）、绝不在无加固无网容器时自动执行不可信反例代码。
+
+## 模型用量
+
+用 `gateforge usage RUN_ID` 只读核对交付调用。报告脱敏显示各次用量、耗时与费用来源。
+[用量核对说明](docs/SETUP.zh-CN.md#单次任务用量核对)介绍如何提供标准价及独立凭据。
 
 ## 共建与致谢
 

@@ -83,15 +83,20 @@ def _seed_run(store: ControlPlaneStore, run_id: str = "run_issue_1") -> dict[str
 
 
 class TestIssueSync(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state_root = Path(folder.name)
+
     def test_check_issue_claim_status_warns_when_assigned_to_colleague(self) -> None:
         gh = FakeGitHubClient(login="dev-a", assignees=["colleague-b"])
-        res = check_issue_claim_status(repo_id="github:acme/app", issue_number=42, client=gh)
+        res = check_issue_claim_status(repo_id="github:acme/app", issue_number=42, client=gh, state_root=self.state_root)
         self.assertEqual(res["status"], "ISSUE_ALREADY_CLAIMED")
         self.assertIn("colleague-b", res["warning"])
 
     def test_check_issue_claim_status_claimable_when_unassigned(self) -> None:
         gh = FakeGitHubClient(login="dev-a", assignees=[])
-        res = check_issue_claim_status(repo_id="github:acme/app", issue_number=42, client=gh)
+        res = check_issue_claim_status(repo_id="github:acme/app", issue_number=42, client=gh, state_root=self.state_root)
         self.assertEqual(res["status"], "CLAIMABLE")
 
     def test_claim_github_issue_assigns_labels_linkbacks_and_is_idempotent(self) -> None:
@@ -180,7 +185,7 @@ class TestIssueSync(unittest.TestCase):
                 goal="Fix #42",
                 gh_issue=42,
                 config_root=cfg,
-                github_client=gh,
+                github_client=gh, state_root=self.state_root,
             )
             self.assertEqual(plan["target_base_branch"], "develop")
             self.assertEqual(plan["gh_issue"], 42)

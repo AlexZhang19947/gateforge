@@ -60,6 +60,11 @@ def sandbox(command: list[str], *, home: Path, work: Path, mode: str, db: Path |
     else:
         rules.extend([f"(allow process-exec (literal {path(binary)}))", "(allow network-outbound)"])
         if db is not None:
+            # OpenCode --standalone forks this exact binary and binds an ephemeral
+            # loopback server. Bun also needs the system timezone database.
+            rules.extend(["(allow process-fork)",
+                          '(allow network-bind network-inbound (local ip "localhost:*"))',
+                          '(allow file-read* (subpath "/private/var/db/timezone"))'])
             rules.append(f"(allow file-read* (literal {path(db.parent / 'billing.json')}))")
             for suffix in ("", "-journal", "-wal", "-shm"):
                 rules.append(f"(allow file-read* file-write* (literal {path(Path(str(db) + suffix))}))")

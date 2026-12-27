@@ -31,6 +31,8 @@
 
 ---
 
+> **Current development build** · Live Go operations require independent host custody. External Crossproof execution is disabled on every platform pending verified isolation. The commands below describe supported interfaces and tagged releases. See [setup and current limits](docs/SETUP.md).
+
 ## Why Developers Switch to GateForge
 
 - **True Multi-Model Adversary, Not AI Groupthink**: Single-model self-review rubber-stamps its own bugs, and group-chat agents converge on polite sycophancy. GateForge enforces **3 layers of structured opposition** so models cannot talk each other into shipping broken code.
@@ -139,6 +141,11 @@ Every core invariant is verified offline via fault-injection in `tests/` (**144 
 - **No Black-Box Routing**: `gateforge init` explains every detected tool, role/model/effort assignment, and your honest diversity tier (`cross_family` vs `same_family`).
 - **Zero Telemetry & Zero Repo Footprint**: Only providers in `allowed_providers` see your code; all logs are redacted; 0 personal files are added to your repo.
 - **Hard Boundaries**: Never stores/uploads API keys, never bypasses branch protection, never auto-deploys production (`mandatory_human`), and never runs untrusted PoCs outside a hardened no-network container.
+
+## Model usage
+
+Use `gateforge usage RUN_ID` to inspect a redacted, read-only summary of delivery attempts.
+[Accounting and evidence](docs/SETUP.md#accounting-for-one-run) covers optional price and receipt files.
 
 ## Contributors & Acknowledgments
 

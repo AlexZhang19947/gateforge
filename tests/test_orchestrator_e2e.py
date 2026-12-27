@@ -85,6 +85,8 @@ class MockCoderAdapter:
 
 class TestOrchestratorE2E(unittest.TestCase):
     def setUp(self) -> None:
+        from offline_adapters import allow_recorded_opencode
+        allow_recorded_opencode(self)
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.repo_path = self.tmp / "repo"
@@ -369,10 +371,27 @@ class TestOrchestratorE2E(unittest.TestCase):
             CodexCliAdapter,
         )
 
+    def test_staged_output_cannot_discard_attributed_usage(self):
+        from gateforge.ops.orchestrator import OrchestratorGitError
+        from gateforge.ops.usage import usage_report
+        adapter = MockCoderAdapter()
+        original = adapter.invoke
+        def stage(**kwargs):
+            result = original(**kwargs)
+            _git(Path(kwargs["cwd"]), "add", "app/service.py")
+            return result
+        adapter.invoke = stage
+        with self.assertRaisesRegex(OrchestratorGitError,"changed HEAD or index"):
+            run_delivery_pipeline(project_id="demo-app",repo_key="backend",goal="test",tier="S",
+                config_root=self.cfg_root,state_root=self.state_root,run_id="staged",adapter_override=adapter)
+        row, = usage_report(self.state_root,"staged")["attempts"]
+        self.assertEqual((row["state"],row["tokens"]["input"]),("UNKNOWN",10))
+        self.assertEqual(len(adapter.calls),1)
+
     def test_cli_run_requires_dry_run_or_execute(self) -> None:
         stderr = StringIO()
         with redirect_stderr(stderr):
-            code = cli_main(["run", "--project", "demo-app", "--goal", "preview check"])
+            code = cli_main(["--state-root",str(self.state_root),"run", "--project", "demo-app", "--goal", "preview check"])
         self.assertEqual(code, 2)
         payload = json.loads(stderr.getvalue())
         self.assertIn("--dry-run", payload["error"])

@@ -57,9 +57,12 @@ VALID_STATUSES = frozenset(
         "COMPLETED",
     }
 )
-TERMINAL_STATUSES = frozenset({"CANCELLED", "SUPERSEDED", "COMPLETED"})
+# SEALED is reserved for the resolution transaction. It is deliberately
+# absent from VALID_STATUSES so a generic transition cannot create it.
+TERMINAL_STATUSES = frozenset({"CANCELLED", "SUPERSEDED", "COMPLETED", "SEALED"})
 HALTING_STATUSES = frozenset(
     {
+        "SEALED",
         "WAITING_HUMAN",
         "BLOCKED",
         "UNKNOWN",
@@ -164,6 +167,7 @@ class RunStateMachine:
         routing_snapshot: dict[str, Any],
         branch_name: str | None = None,
         worktree_path: str | None = None,
+        pending_worktree: bool = False,
     ) -> dict[str, Any]:
         validate_task_contract(task_contract)
         run = self.store.create_run(
@@ -171,7 +175,7 @@ class RunStateMachine:
             project_id=task_contract["project_id"],
             repo_id=task_contract["repo_id"],
             phase="SCOUT",
-            status="READY",
+            status="BLOCKED" if pending_worktree else "READY",
             track=task_contract["track"],
             task_kind=task_contract["task_kind"],
             routing_snapshot=routing_snapshot,
@@ -185,7 +189,8 @@ class RunStateMachine:
             task_contract,
         )
         for dom in task_contract.get("shared_domains", []):
-            self.claims.claim(repo_id=task_contract["repo_id"], domain_id=dom, run_id=run["run_id"])
+            self.claims.claim(repo_id=task_contract["repo_id"], domain_id=dom, run_id=run["run_id"],
+                              owner_epoch=run["owner_epoch"])
         return run
 
     def transition(
@@ -201,7 +206,7 @@ class RunStateMachine:
         require_no_blocking_wal: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         if run["status"] in TERMINAL_STATUSES:
             raise TransitionError(f"Run {run_id} is already in terminal status {run['status']}")
         if phase is not None and phase not in VALID_PHASES:
@@ -209,7 +214,6 @@ class RunStateMachine:
         if status is not None and status not in VALID_STATUSES:
             raise TransitionError(f"Unknown status: {status!r}")
         current_phase = str(run["phase"])
-        expected_phase_guard: str | None = None
         if phase is not None:
             if phase == "CLOSED":
                 raise TransitionError("Direct transition to CLOSED is forbidden; use confirm_done()")
@@ -219,7 +223,6 @@ class RunStateMachine:
                     f"Illegal phase transition for run {run_id}: {current_phase!r} -> {phase!r} "
                     f"(allowed: {sorted(allowed_targets)})"
                 )
-            expected_phase_guard = current_phase
 
         updates: dict[str, Any] = dict(extra)
         if phase is not None:
@@ -230,7 +233,8 @@ class RunStateMachine:
             return self.store.update_run_cas(
                 run_id,
                 expected_epoch,
-                expected_phase=expected_phase_guard,
+                expected_phase=current_phase,
+                expected_status=run["status"],
                 require_no_blocking_wal=require_no_blocking_wal,
                 pre_commit_check=pre_commit_check,
                 event_type=event_type,
@@ -254,7 +258,7 @@ class RunStateMachine:
         pre_commit_check: Callable[[Any], None] | None = None,
         require_no_blocking_wal: bool = False,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         retries = int(run["pre_handoff_retries"]) + 1
         retries_exceeded = retries > self.max_pre_handoff_retries
         payload: dict[str, Any] = {
@@ -307,7 +311,7 @@ class RunStateMachine:
         high_risk_paths: list[str] | None = None,
         extra_pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
         cid = handoff["candidate"]["candidate_id"]
         facts = handoff["control_plane_facts"]
@@ -392,7 +396,7 @@ class RunStateMachine:
         """Explicitly clear HIGH_RISK_GATE after human review."""
         if human_approved is not True:
             raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: approve_high_risk_gate requires human_approved=True")
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         results = dict(run.get("phase_results") or {})
         results["HIGH_RISK_GATE"] = "APPROVED"
         return self.transition(
@@ -412,7 +416,7 @@ class RunStateMachine:
         *,
         extra_pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         validate_verification_verdict(verdict)
         if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN" or run.get("status") == "WAITING_HUMAN":
             raise TransitionError(
@@ -517,7 +521,7 @@ class RunStateMachine:
         pre_commit_check: Callable[[Any], None] | None = None,
         require_no_blocking_wal: bool = False,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         results = dict(run["phase_results"])
         results["STAGING_VERIFY"] = "NOT_APPLICABLE"
         return self.transition(
@@ -539,16 +543,21 @@ class RunStateMachine:
         is_executor_stopped_fn: Callable[[int | None], bool],
     ) -> dict[str, Any]:
         """Pause run for human editing; refuses takeover if active executor has not stopped."""
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         if run["status"] in TERMINAL_STATUSES:
             raise TransitionError(f"Cannot takeover terminal run {run_id}")
+        self.store.assert_epoch(run_id, expected_epoch)
         if not is_executor_stopped_fn(run.get("active_executor_pid")):
             raise TransitionError("TAKEOVER_DENIED: active executor is still running; stop it before takeover")
-        self.locks.release_all_for_run(run_id)
+        def unchanged_executor(db):
+            pid = db.execute("SELECT active_executor_pid FROM runs WHERE run_id=?", (run_id,)).fetchone()[0]
+            if pid != run.get("active_executor_pid"):
+                raise TransitionError("TAKEOVER_DENIED: executor changed")
         return self.store.update_run_cas(
             run_id,
             expected_epoch,
-            increment_epoch=True,
+            increment_epoch=True, pre_commit_check=unchanged_executor,
+            expected_phase=run["phase"], expected_status=run["status"],
             status="TAKEN_OVER",
             active_executor_pid=None,
             event_type="HUMAN_TAKEOVER",
@@ -563,7 +572,7 @@ class RunStateMachine:
         high_risk_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Return control from human to FSM: increments epoch, preserves round, validates PreHandoffHook output."""
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         if run["status"] != "TAKEN_OVER":
             raise TransitionError(f"handback requires TAKEN_OVER status, got {run['status']}")
         if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN":
@@ -581,6 +590,7 @@ class RunStateMachine:
             run_id,
             expected_epoch,
             increment_epoch=True,
+            expected_phase=run["phase"], expected_status="TAKEN_OVER",
             status="RUNNING",
             event_type="HUMAN_HANDBACK",
         )
@@ -590,23 +600,19 @@ class RunStateMachine:
         return self.submit_handoff(run_id, new_epoch, handoff, high_risk_paths=high_risk_paths)
 
     def abort(self, run_id: str, expected_epoch: int, reason: str = "") -> dict[str, Any]:
-        self.locks.release_all_for_run(run_id)
-        self.claims.release_all(run_id)
         return self.transition(
             run_id,
             expected_epoch,
-            status="CANCELLED",
+            status="CANCELLED", increment_epoch=True,
             event_type="RUN_ABORTED",
             event_payload={"reason": reason},
         )
 
     def supersede(self, run_id: str, expected_epoch: int, replaced_by: str) -> dict[str, Any]:
-        self.locks.release_all_for_run(run_id)
-        self.claims.release_all(run_id)
         return self.transition(
             run_id,
             expected_epoch,
-            status="SUPERSEDED",
+            status="SUPERSEDED", increment_epoch=True,
             event_type="RUN_SUPERSEDED",
             event_payload={"replaced_by": replaced_by},
         )

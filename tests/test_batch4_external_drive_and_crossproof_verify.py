@@ -700,6 +700,10 @@ class Batch4ExternalDriveTests(unittest.TestCase):
 
 
 class Batch4CrossproofPostVerifyTests(unittest.TestCase):
+    def setUp(self):
+        from offline_adapters import allow_recorded_crossproof
+        allow_recorded_crossproof(self)
+
     def _seed_verify_ready_run(self, tmp_path: Path, run_id: str = "run_cp_v") -> tuple[Path, Path, Path]:
         repo_dir, config_root, state_root, models_cfg, profile = _setup_workspace(tmp_path)
         _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id=run_id)

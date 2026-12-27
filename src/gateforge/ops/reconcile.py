@@ -10,13 +10,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from gateforge.core import model_invocation as models
-from gateforge.core.store import ControlPlaneStore
-from gateforge.core.wal import ExternalWAL
 
-
-def is_pid_alive(pid: int | None) -> bool:
-    """Return True if a positive OS PID appears alive, False otherwise."""
+def is_pid_alive(pid: int | None) -> bool | None:
+    """Return unknown when zero-signal probing is not safe on this host."""
+    if os.name != "posix":
+        return None
     if pid is None or not isinstance(pid, int) or pid <= 0:
         return False
     try:
@@ -172,6 +170,10 @@ def reconcile_runs_readonly(
     external_probe_fn: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Perform pure read-only reconciliation of RUNNING runs in state.db."""
+    from gateforge.core.fsm import TransitionError
+    from gateforge.routing.quota import check_unscoped_preview
+    if project_id is not None and not project_id.strip():
+        raise TransitionError("PROJECT_REQUIRED")
     db_path = Path(state_root) / "state.db"
     if not db_path.exists():
         return {
@@ -185,9 +187,34 @@ def reconcile_runs_readonly(
             "runs": [],
         }
 
-    store = ControlPlaneStore(db_path, read_only=True)
-    wal = ExternalWAL(store)
-    runs = store.list_runs(project_id=project_id)
+    from gateforge.ops.inspection import inventory
+    try:
+        initial = db_path.stat()
+    except OSError:
+        raise TransitionError("EVIDENCE_UNSTABLE") from None
+
+    def before_callback():
+        check_unscoped_preview(db_path.parent)
+        try:
+            current = db_path.stat()
+        except OSError:
+            raise TransitionError("EVIDENCE_UNSTABLE") from None
+        if (not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns
+                or initial.st_mtime_ns != current.st_mtime_ns):
+            raise TransitionError("EVIDENCE_UNSTABLE")
+
+    probes, runs, facts = inventory(Path(state_root), project_id=project_id, details=True)
+    count = len(runs)
+    if probes:
+        manual = [r for r in probes.values() if r["action"] == "MANUAL_REQUIRED"]
+        return {"read_only": True, "side_effects": "none", "db_exists": True, "total_runs": count,
+                "running_runs": sum(r["status"] == "RUNNING" for r in probes.values()),
+                "sealed_runs": [r for r in probes.values() if r["action"] == "SEALED"],
+                "scope": "STATIC_ONLY", "orphan_candidates": manual, "runs": list(probes.values())}
+    if os.name != "posix":
+        return {"read_only":True, "side_effects":"none", "db_exists":True, "total_runs":count,
+                "running_runs":sum(r["status"] == "RUNNING" for r in runs),
+                "scope":"STATIC_ONLY", "pid_state":"UNKNOWN", "orphan_candidates":[], "runs":runs}
     orphan_candidates: list[dict[str, Any]] = []
     running_count = 0
 
@@ -196,12 +223,19 @@ def reconcile_runs_readonly(
             continue
         running_count += 1
         run_id = str(run["run_id"])
+        # Recheck at callback boundaries. Never read another inventory or
+        # hand a newly protected scope to a Git/PID/remote callback.
+        try:
+            before_callback()
+        except TransitionError:
+            return {"read_only": True, "side_effects":"none", "db_exists":True, "total_runs":count,
+                    "running_runs":sum(r["status"] == "RUNNING" for r in runs),
+                    "scope":"STATIC_ONLY", "orphan_candidates":[], "runs":runs}
         pid = run.get("active_executor_pid")
         pid_alive = bool(pid_alive_fn(pid))
+        before_callback()
         worktree = worktree_inspector(run.get("worktree_path"))
-        pending_wal = wal.list_pending_reconcile(run_id)
-        manual_wal = wal.list_manual_required(run_id)
-        receipts = store.list_receipts(run_id)
+        pending_wal, manual_wal, receipts, model = facts[run_id]
 
         last_exit_code: int | None = None
         last_timed_out: bool | None = None
@@ -214,6 +248,8 @@ def reconcile_runs_readonly(
                     last_timed_out = payload.get("timed_out")
                 break
 
+        if external_probe_fn is not None:
+            before_callback()
         external_state = external_probe_fn(run, receipts) if external_probe_fn is not None else None
         classification, recommendation = _classify_running_run(
             run=run,
@@ -224,7 +260,6 @@ def reconcile_runs_readonly(
             last_exit_code=last_exit_code,
             external_state=external_state,
         )
-        model = models.summary(store, run)
         if model:
             classification = "MODEL_" + model["state"]
             recommendation = model["action"]

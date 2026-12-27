@@ -165,7 +165,8 @@ class TestOpenCodeCliAdapter(unittest.TestCase):
         runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
         adapter = OpenCodeCliAdapter(runner=runner, binary="/opt/tools/opencode")
 
-        result = adapter.invoke(prompt="hi", cwd="/tmp/project", model="vendor/model-b", effort="low")
+        from offline_adapters import replay_recording
+        result = replay_recording(adapter, runner, prompt="hi", cwd="/tmp/project", model="vendor/model-b", effort="low")
 
         self.assertEqual(
             runner.calls[0]["cmd"],

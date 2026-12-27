@@ -3,18 +3,56 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 import sqlite3
+import time
+import uuid
 from functools import wraps
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from gateforge.core.fsm import TransitionError
+from gateforge.core.metering import diagnostic
 from gateforge.core.redactor import redact_obj
 from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
 
+_dispatch = ContextVar("model_dispatch", default=None)
+
+
+_observation = ContextVar("model_observation", default=None)
+
+
+def retain_observation(result, before):
+    """Retain a bounded fallback for this dispatch only, never an authorization."""
+    from gateforge.core.metering import WINDOWS, projection
+    pending = _observation.get()
+    attempt = active_dispatch()
+    if pending is None or attempt is None or pending[0] is not attempt:
+        return
+    windows = {k:v for k,v in before.items() if k in WINDOWS and type(v) in (int,float) and 0 <= v <= 100}
+    pending[1]["verification"] = {
+        "request_id":attempt.request_id, "invocation_id":attempt.attempt_id,
+        "completed":False, "verified":False, "identity_status":"UNVERIFIED",
+        "meter":projection(result), "runtime":{"before_pct":windows},
+    }
+
+
+def active_dispatch():
+    return _dispatch.get()
+
+
+# Event readers and transactional writers must agree on the entire path.
+TRANSITIONS = {
+    "PREPARED": {"DISPATCHED"},
+    "DISPATCHED": {"UNKNOWN", "FAILED_CONFIRMED", "REJECTED", "RESULT"},
+    "RESULT": {"COMMITTING", "APPLIED"},
+    "COMMITTING": {"COMMITTED"},
+    "COMMITTED": {"CHECKING"},
+    "CHECKING": {"CHECKED", "REJECTED"},
+    "CHECKED": {"APPLIED", "REJECTED"},
+}
 TERMINAL = ("APPLIED", "FAILED_CONFIRMED", "REJECTED")
 UNRESOLVED = ("DISPATCHED", "UNKNOWN", "CHECKING")
 FENCE = "model_invocation_v1"
@@ -35,19 +73,38 @@ def uncertain(result) -> bool:
             or result.exit_code < 0 or (not result.exit_code and reason != "completed"))
 
 
-def serialize_run(fn):
+def serialize_run(fn=None, *, role="slot:auditor", before_lock=None):
     """Serialize result consumers across direct run/verify and drive, including same-epoch processes.
 
     Use a separate, empty per-run SQLite lock file. Process death releases the OS lock.
     No control-plane transaction is held during a model request or local check.
     """
+    if fn is None:
+        return lambda f: serialize_run(f, role=role, before_lock=before_lock)
+
     @wraps(fn)
     def serialized(**kwargs):
         from gateforge.routing.config import default_state_root
         run_id = kwargs.get("run_id") or kwargs.get("run", {}).get("run_id")
         if run_id is None:
             run_id = kwargs["run_id"] = "run_" + uuid.uuid4().hex[:12]
-        root = Path(kwargs.get("state_root") or default_state_root()) / "model-locks"
+        if run_id.startswith("probe_"):
+            raise TransitionError("PROBE_RUN_RESERVED")
+        from gateforge.routing.quota import check_unscoped_launch
+        state_root = Path(kwargs.get("state_root") or default_state_root())
+        check_unscoped_launch(state_root)
+        if before_lock:
+            before_lock(kwargs)
+        if (state_root / "state.db").exists():
+            from gateforge.core.probe_guard import ordinary
+            with closing(ControlPlaneStore(state_root / "state.db", read_only=True)._connect()) as conn:
+                ordinary(conn, run_id)
+                row = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if row:
+                    from gateforge.adapters.go_runtime import require_route_custody
+                    require_route_custody({"routing_snapshot":json.loads(row[0])}, role)
+        state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:
             try:
@@ -59,6 +116,12 @@ def serialize_run(fn):
 
 
 def pending(store: ControlPlaneStore, run_id: str) -> dict | None:
+    if run_id.startswith("probe_"):
+        from gateforge.ops.inspection import ledger_snapshot
+        with ledger_snapshot(store.db_path) as (conn, seals):
+            row = conn.execute("SELECT * FROM model_invocations WHERE run_id=? "
+                               "AND state NOT IN ('APPLIED','FAILED_CONFIRMED','REJECTED')", (run_id,)).fetchone()
+            return {**dict(row), **seals.get(run_id, {})} if row else None
     with closing(store._connect()) as conn:
         # Old read-only snapshots must not be migrated by a preview.
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
@@ -69,7 +132,14 @@ def pending(store: ControlPlaneStore, run_id: str) -> dict | None:
 
 
 def summary(store: ControlPlaneStore, run: dict) -> dict | None:
-    row = pending(store, run["run_id"])
+    if run["run_id"].startswith("probe_") or run.get("repo_id") == "synthetic:probe":
+        from gateforge.ops.inspection import probe_index
+        entries, _ = probe_index(store.db_path.parent, run_id=run["run_id"])
+        return entries.get(run["run_id"])
+    return pending_summary(pending(store, run["run_id"]), run)
+
+
+def pending_summary(row, run):
     if not row:
         return None
     uncertain = row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
@@ -97,7 +167,7 @@ class Attempt:
         # Only a persisted policy-approved switch after confirmed failure opens another scope.
         key = digest([rid, phase, role, round_no, candidate, len(route.get("switch_history", []))])
         fingerprint = digest([route, run["repo_id"], run["branch_name"], run["worktree_path"], inputs])
-        with store.transaction() as conn:
+        with store.transaction(run_id=rid) as conn:
             guard(conn)
             row = conn.execute("SELECT * FROM model_invocations WHERE request_id=?", (key,)).fetchone()
             if row:
@@ -129,16 +199,7 @@ class Attempt:
             return row["state"], json.loads(row["checkpoint"])
 
     def advance_tx(self, conn, expected: str, state: str, **fields) -> None:
-        allowed = {
-            "PREPARED": {"DISPATCHED"},
-            "DISPATCHED": {"UNKNOWN", "FAILED_CONFIRMED", "REJECTED", "RESULT"},
-            "RESULT": {"COMMITTING", "APPLIED"},
-            "COMMITTING": {"COMMITTED"},
-            "COMMITTED": {"CHECKING"},
-            "CHECKING": {"CHECKED", "REJECTED"},
-            "CHECKED": {"APPLIED", "REJECTED"},
-        }
-        if state not in allowed.get(expected, set()):
+        if state not in TRANSITIONS.get(expected, ()):
             raise TransitionError("Invalid invocation transition")
         self.guard(conn)
         row = conn.execute("SELECT m.state,m.checkpoint,r.owner_epoch FROM model_invocations m JOIN runs r "
@@ -149,14 +210,20 @@ class Attempt:
         if row["state"] != expected:
             raise TransitionError("Stale invocation checkpoint: " + row["state"])
         payload = json.loads(row["checkpoint"])
+        if expected == "DISPATCHED" and "started_ns" in payload:
+            elapsed = time.time_ns() - payload["started_ns"]
+            fields["wall_ms"] = elapsed // 1_000_000 if elapsed >= 0 else None
         if state == "DISPATCHED":
+            fields["started_ns"] = time.time_ns()
             from gateforge.routing.quota import require_capacity
             route = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
             role = conn.execute("SELECT role FROM model_invocations WHERE attempt_id=?", (self.attempt_id,)).fetchone()
             slot = json.loads(route[0]).get("frozen_slots", {}).get(role[0], {})
             policy = slot.get("subscription_policy")
+            if not policy:
+                require_capacity(conn, None)
             if policy:
-                require_capacity(conn, policy)
+                require_capacity(conn, policy, preparing=self)
                 fields["allowance"] = {k: policy[k] for k in ("workspace_ref", "max_in_flight")}
         if payload.keys() & fields.keys():
             raise TransitionError("Cannot overwrite model evidence")
@@ -170,21 +237,49 @@ class Attempt:
                                     {"attempt_id": self.attempt_id, "request_id": self.request_id})
 
     def advance(self, expected: str, state: str, **fields) -> None:
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=self.run_id) as conn:
             self.advance_tx(conn, expected, state, **fields)
+
+    @contextmanager
+    def dispatch_scope(self):
+        observation = {}
+        token = _dispatch.set(self)
+        meter = _observation.set((self, observation))
+        try:
+            yield observation
+        finally:
+            _observation.reset(meter)
+            _dispatch.reset(token)
 
     def dispatch(self, fn):
         # BEGIN IMMEDIATE and the expected-state comparison select the sole caller.
         self.advance("PREPARED", "DISPATCHED")
+        with self.dispatch_scope() as observed:
+            try:
+                return fn()
+            except Exception as exc:
+                code = diagnostic(exc)
+                self.advance("DISPATCHED", "UNKNOWN", diagnostic=code, **observed)
+                raise TransitionError("Model dispatch outcome unknown: " + code) from None
+
+    def check_return(self, result, check, *, observed=None):
+        """Preserve this response as uncertain when post-dispatch admission is lost."""
         try:
-            return fn()
-        except Exception as exc:
-            self.advance("DISPATCHED", "UNKNOWN")
-            raise TransitionError("Model dispatch outcome unknown: " + type(exc).__name__) from None
+            return check()
+        except Exception:
+            from gateforge.core.metering import projection
+            evidence = {"request_id": self.request_id, "invocation_id": self.attempt_id,
+                        "verified": False, "completed": False}
+            if result is not None:
+                evidence["meter"] = projection(result)
+            elif observed:
+                evidence.update(observed.get("verification", {}))
+            self.advance("DISPATCHED", "UNKNOWN", verification=evidence)
+            raise
 
     def receipt(self, evidence: dict, *, candidate_id=None):
         """Idempotently project a durable result into the existing receipts interface."""
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=self.run_id) as conn:
             self.guard(conn)
             rows = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND receipt_type='model_verification'",
                                 (self.run_id,))

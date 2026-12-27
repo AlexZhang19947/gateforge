@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from gateforge.core.metering import event_counts, projection
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.opencode_runtime import selector, validate_steps
 
@@ -59,7 +60,7 @@ def verify_invocation(slot: dict[str, Any], result: EngineInvocationResult, *, r
         "completed": result.exit_code == 0 and not result.timed_out,
         "slot": role, "declared_model": model, "requested_variant": effort,
         "actual_model": result.actual_model, "session_id": result.session_id,
-        "observed_events": result.observed_events,
+        "observed_events": event_counts(result.observed_events), "meter": projection(result),
         "native_steps": list(result.native_steps), "source": result.evidence_source,
         "vendor": None, "billing": "UNKNOWN", "observability": "observed_steps_only",
         "identity_status": status, "verified": status == "VERIFIED", "track": track,

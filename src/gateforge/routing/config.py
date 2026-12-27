@@ -346,8 +346,9 @@ def detect_local_models_config(
         return copy.deepcopy(fallback_template), []
 
     first_pool = next(iter(pools.keys()))
-    coder_pool = "opencode" if "opencode" in pools else ("codex" if "codex" in pools else first_pool)
-    auditor_pool = "codex" if "codex" in pools else ("claude_cli" if "claude_cli" in pools else first_pool)
+    # Only a new recommendation. init_project_files preserves an existing selection.
+    coder_pool = next((name for name in ("codex", "orca_host") if name in pools), first_pool)
+    auditor_pool = next((name for name in ("codex", "orca_host", "claude_cli") if name in pools), coder_pool)
     coord_pool = "orca_host" if "orca_host" in pools else ("antigravity" if "antigravity" in pools else auditor_pool)
 
     slots = {
@@ -385,7 +386,14 @@ def explain_model_assignments(
             continue
         pool_name = str(slot_cfg.get("pool") or "")
         pool_info = pools.get(pool_name) if isinstance(pools.get(pool_name), dict) else {}
+        channel = str(slot_cfg.get("model","")).split("/", 1)[0]
+        blocked = (channel in ("opencode-go","opencode")
+                   or any(cfg.get(key) in ("opencode","opencode-go","deepseek","opencode_cli")
+                          for cfg in (slot_cfg,pool_info) for key in ("provider","adapter","engine","provider_id")))
         slot_rationale[slot_name] = {
+            "availability": "BLOCKED" if blocked else "NOT_CHECKED",
+            "restriction": ("GO_HOST_CUSTODY_UNAVAILABLE" if channel == "opencode-go"
+                            else "OPENCODE_ISOLATION_REQUIRED") if blocked else None,
             "pool": pool_name,
             "provider": pool_info.get("provider", "unknown"),
             "family": pool_info.get("family", "unknown"),
@@ -412,6 +420,8 @@ def explain_model_assignments(
             "evidence-only VERIFY. Add a second model family in models.json to unlock cross-family blind review."
         )
 
+    if any(slot["availability"] == "BLOCKED" for slot in slot_rationale.values()):
+        diversity_note = "Configured families only. OpenCode execution is blocked. Review the roles before starting."
     undetected = [tool for tool in KNOWN_DETECTABLE_TOOLS if tool not in set(detected_tools)]
     resolved_state = str(state_root) if state_root is not None else "~/.local/state/gateforge"
     return {

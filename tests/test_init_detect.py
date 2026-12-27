@@ -51,13 +51,18 @@ class TestSmartInit(unittest.TestCase):
             fallback_template=fallback,
             which_fn=lambda name: f"/usr/bin/{name}" if name in {"opencode", "codex"} else None,
         )
+        self.assertEqual(cross_cfg["slots"]["slot:coder"]["pool"],"codex")
+        self.assertIn("opencode", cross_cfg["pools"])
+        cross_cfg["slots"]["slot:coder"] = dict(pool="opencode",model="opencode-go/demo",effort="high")
         cross_exp = explain_model_assignments(
             models_cfg=cross_cfg,
             detected_tools=cross_detected,
             config_root=Path("/tmp/gf-cfg"),
         )
         self.assertEqual(cross_exp["diversity_tier"], "cross_family")
-        self.assertIn("slot:coder", cross_exp["slot_rationale"])
+        self.assertEqual(cross_exp["slot_rationale"]["slot:coder"]["availability"],"BLOCKED")
+        self.assertEqual(cross_exp["slot_rationale"]["slot:coder"]["restriction"],"GO_HOST_CUSTODY_UNAVAILABLE")
+        self.assertEqual(cross_cfg["slots"]["slot:coder"]["pool"],"opencode")
         self.assertIn("slot:auditor", cross_exp["slot_rationale"])
         self.assertEqual(cross_exp["footprint"]["repo_files_added"], 0)
         self.assertIn("claude", cross_exp["undetected_tools"])
@@ -72,6 +77,16 @@ class TestSmartInit(unittest.TestCase):
             config_root=Path("/tmp/gf-cfg"),
         )
         self.assertEqual(single_exp["diversity_tier"], "same_family")
+
+    def test_orca_and_opencode_recommend_supported_roles_and_warn_on_existing_alias(self):
+        cfg, tools = detect_local_models_config(fallback_template={},
+            which_fn=lambda name: name if name in ("orca","opencode") else None)
+        self.assertEqual({s["pool"] for s in cfg["slots"].values()},{"orca_host"})
+        for provider in ("deepseek","opencode_cli"):
+            cfg["pools"]["opencode"]["provider"] = provider
+            cfg["slots"]["slot:coder"] = dict(pool="opencode", model="legacy")
+            info = explain_model_assignments(models_cfg=cfg,detected_tools=tools,config_root=Path("local"))
+            self.assertEqual(info["slot_rationale"]["slot:coder"]["availability"],"BLOCKED")
 
     def test_cli_init_prints_assigned_slots_and_next_steps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

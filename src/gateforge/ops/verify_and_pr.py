@@ -283,7 +283,7 @@ def _run_post_verify_crossproof(
                     }
                 )
             raise CrossproofUnavailableError(
-                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+                f"Crossproof CLI is unavailable ({avail.reason}); CROSSPROOF_ISOLATION_REQUIRED"
             )
 
     xray_targets = tuple(str(t).strip() for t in (crossproof_xray_targets or ()) if str(t).strip())
@@ -446,7 +446,9 @@ def run_independent_verify(
     st_root = Path(state_root)
     repo_root = Path(repo_path)
     store = ControlPlaneStore(st_root / "state.db")
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
+    from gateforge.adapters.go_runtime import require_route_custody
+    require_route_custody(run, "slot:auditor")
     live_epoch = int(run["owner_epoch"])
     if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
         raise EpochConflictError(
@@ -459,6 +461,28 @@ def run_independent_verify(
         raise ValueError(f"Run {run_id} has no execution_handoff.v1 contract")
     handoff = handoff_contracts[-1]
     task_contract = _latest_contract(store, run_id, "task_contract.v1")
+
+    eff_profile = profile
+    if eff_profile is None and config_root is not None and run.get("project_id"):
+        try:
+            eff_profile = load_project_profile(str(run["project_id"]), config_root=config_root)
+        except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
+            eff_profile = None
+
+    cp_policy = resolve_crossproof_policy(
+        profile=eff_profile,
+        stage="verify",
+        tier=str(task_contract.get("tier") or ""),
+        risk=str(task_contract.get("risk") or ""),
+        cli_verifier=verifier,
+        cli_bin=crossproof_bin,
+    )
+    verifier_mode = _normalize_verify_verifier(cp_policy["verifier"])
+    eff_crossproof_bin = str(cp_policy["bin"])
+    eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
+
+    from gateforge.adapters.crossproof import check_verifier
+    check_verifier(verifier_mode, eff_crossproof_bin, crossproof_runner)
 
     candidate = handoff.get("candidate") or {}
     base_sha = str(candidate.get("base_sha") or "")
@@ -476,9 +500,11 @@ def run_independent_verify(
         if extra_pre_commit_check:
             extra_pre_commit_check(conn)
 
-    def check_input() -> None:
-        with store.transaction() as conn:
+    def check_input(returning=None) -> None:
+        from gateforge.routing.quota import require_capacity
+        with store.transaction(run_id=run_id) as conn:
             review_guard(conn)
+            require_capacity(conn, None, returning=returning)
         if run.get("worktree_path") and Path(run["worktree_path"]).resolve() != repo_root.resolve():
             raise VerifyGitError("Different review worktree")
         if (_git_bytes(repo_root, ["rev-parse", "HEAD"]).decode().strip() != head_sha
@@ -529,7 +555,7 @@ def run_independent_verify(
             invocation = attempt.dispatch(lambda: _invoke_reviewer_adapter(
                 adapter, prompt=prompt, cwd=repo_root, model=declared_model, effort=effort,
             ))
-            check_input()
+            attempt.check_return(invocation, lambda: check_input(returning=attempt))
             verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
             verification_payload.update(runtime=runtime_evidence(adapter), invocation_id=attempt.attempt_id, request_id=attempt.request_id)
             if uncertain(invocation) or invocation.exit_code or not verification_payload["verified"]:
@@ -573,25 +599,6 @@ def run_independent_verify(
         current_human_authored=bool(handoff.get("human_authored", False)),
         triggered_by_infra_rerun=(triage.category == "INFRA_FLAKY"),
     )
-
-    eff_profile = profile
-    if eff_profile is None and config_root is not None and run.get("project_id"):
-        try:
-            eff_profile = load_project_profile(str(run["project_id"]), config_root=config_root)
-        except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
-            eff_profile = None
-
-    cp_policy = resolve_crossproof_policy(
-        profile=eff_profile,
-        stage="verify",
-        tier=str(task_contract.get("tier") or ""),
-        risk=str(task_contract.get("risk") or ""),
-        cli_verifier=verifier,
-        cli_bin=crossproof_bin,
-    )
-    verifier_mode = _normalize_verify_verifier(cp_policy["verifier"])
-    eff_crossproof_bin = str(cp_policy["bin"])
-    eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
 
     check_input()
     crossproof_evidence = _run_post_verify_crossproof(
@@ -727,10 +734,12 @@ def open_pr_with_wal(
     pre_dispatch_tx_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Create a PR through the external WAL with ownership and branch/prod gates."""
+    from gateforge.routing.quota import check_unscoped_launch
+    check_unscoped_launch(Path(state_root))
     st_root = Path(state_root)
     store = ControlPlaneStore(st_root / "state.db")
     wal = ExternalWAL(store)
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     live_epoch = int(run["owner_epoch"])
     if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
         raise EpochConflictError(
@@ -749,6 +758,7 @@ def open_pr_with_wal(
         legacy_kwargs: dict[str, Any] = {"repo_id": repo_id, "branch_name": branch_name}
         if run.get("external_pr_number") is not None:
             legacy_kwargs["pr_number"] = run.get("external_pr_number")
+        check_unscoped_launch(st_root)
         legacy_guard.assert_not_legacy_owned(**legacy_kwargs)
 
     check_branch_and_production_gate(
@@ -773,16 +783,20 @@ def open_pr_with_wal(
     key = f"pr_create:{repo_id}:{branch_name}"
 
     def before_write(conn: Any) -> None:
+        from gateforge.routing.quota import require_capacity
+        require_capacity(conn, None)
         guard_tx(conn, run, "MERGE", own_operation=key)
         verified = require_release(conn, run, head=request.get("head_sha"))
         if pre_dispatch_tx_check:
             pre_dispatch_tx_check(conn)
+            require_capacity(conn, None)
         for field in ("base_sha", "head_sha", "merge_tree_sha"):
             request[field] = verified[field]
 
-    with store.transaction() as conn:
+    with store.transaction(run_id=run_id) as conn:
         before_write(conn)
     if run.get("worktree_path"):
+        check_unscoped_launch(st_root)
         wt = Path(run["worktree_path"])
         if _git_bytes(wt, ["rev-parse", "HEAD"]).decode().strip() != request["head_sha"]:
             raise VerifyGitError("PR head drift")
@@ -793,7 +807,8 @@ def open_pr_with_wal(
         op_type="pr_create",
         idempotency_key=f"pr_create:{repo_id}:{branch_name}",
         request=request,
-        dispatch_fn=pr_dispatch_fn,
+        # Bind execution to the original epoch without changing legacy WAL fingerprints.
+        dispatch_fn=lambda payload: pr_dispatch_fn({**payload, "owner_epoch":epoch}),
         pre_dispatch_tx_check=before_write,
     )
 

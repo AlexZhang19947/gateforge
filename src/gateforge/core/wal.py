@@ -87,12 +87,14 @@ class ExternalWAL:
         idempotency_key: str,
         request: dict[str, Any],
     ) -> dict[str, Any]:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValueError("Nonempty idempotency key required")
         if op_type not in WAL_ALLOWED_OP_TYPES:
             raise ValueError(f"Unsupported WAL op_type: {op_type!r}")
         now = utc_now_iso()
         req_json = json.dumps(redact_obj(request), sort_keys=True)
         expected_fp = compute_request_fingerprint(run_id=run_id, op_type=op_type, request_json=req_json)
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
@@ -127,6 +129,20 @@ class ExternalWAL:
             ).fetchone()
             return self._row_to_dict(created)
 
+    def _handoff(self, operation, epoch, state, check):
+        # Revalidate after committing the claim and before invoking client code.
+        # No database transaction is held across external I/O.
+        run_id = operation["run_id"]
+        with self.store.transaction(run_id=run_id) as conn:
+            row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if not row or row[0] != epoch:
+                raise EpochConflictError("Stale WAL controller")
+            claim = conn.execute("SELECT owner_epoch,state FROM wal_ops WHERE op_id=? AND run_id=?",
+                                 (operation["op_id"],run_id)).fetchone()
+            if not claim or tuple(claim) != (epoch,state):
+                raise WALStateConflictError("WAL dispatch claim changed")
+            check(conn)
+
     def execute_with_wal(
         self,
         *,
@@ -138,7 +154,9 @@ class ExternalWAL:
         dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]],
         pre_dispatch_tx_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        """Record intent, enforce strict idempotency & state guards, claim dispatch right, and confirm."""
+        """Claim and revalidate before dispatch. Transaction checks must be repeatable and free of external effects."""
+        from gateforge.routing.quota import check_store_launch, require_capacity
+        check_store_launch(self.store)
         op = self.plan_and_record_intent(
             run_id=run_id,
             owner_epoch=owner_epoch,
@@ -158,6 +176,12 @@ class ExternalWAL:
                 f"WAL op {idempotency_key!r} is in state {state!r}; reconcile remote truth before re-dispatching"
             )
 
+        def check_dispatch(db):
+            require_capacity(db, None)
+            if pre_dispatch_tx_check is not None:
+                pre_dispatch_tx_check(db)
+                require_capacity(db, None)
+
         # Atomically verify any caller-supplied in-tx guard (e.g. merge lock TTL) and claim dispatch ownership.
         self._transition_state(
             op["op_id"],
@@ -165,9 +189,11 @@ class ExternalWAL:
             owner_epoch,
             "DISPATCHED",
             expected_state="INTENT_RECORDED",
-            pre_commit_check=pre_dispatch_tx_check,
+            pre_commit_check=check_dispatch,
         )
         try:
+            check_store_launch(self.store)
+            self._handoff(op, owner_epoch, "DISPATCHED", check_dispatch)
             result = dispatch_fn(request)
         except Exception as exc:
             self._transition_state(
@@ -231,6 +257,8 @@ class ExternalWAL:
         serializes concurrent reconcile attempts per op via an exclusive lease lock
         re-verified before committing the terminal state.
         """
+        from gateforge.routing.quota import check_store_launch, require_capacity
+        check_store_launch(self.store)
         reconciled: list[dict[str, Any]] = []
         for op in self.list_pending_reconcile(run_id):
             op_id = int(op["op_id"])
@@ -244,6 +272,7 @@ class ExternalWAL:
             lease_expires_mono = lease_acquired_mono + reconcile_lease_seconds
 
             def _claim_reconcile_lock(conn: Any) -> None:
+                require_capacity(conn, None)
                 now_m = time.monotonic()
                 conn.execute("DELETE FROM locks WHERE lock_key = ? AND expires_mono <= ?", (lock_key, now_m))
                 existing = conn.execute("SELECT owner_run_id FROM locks WHERE lock_key = ?", (lock_key,)).fetchone()
@@ -260,6 +289,7 @@ class ExternalWAL:
                 )
 
             def _verify_reconcile_lock(conn: Any) -> None:
+                require_capacity(conn, None)
                 now_m = time.monotonic()
                 row = conn.execute(
                     "SELECT owner_run_id, owner_epoch, acquired_mono, expires_mono FROM locks WHERE lock_key = ?",
@@ -285,6 +315,8 @@ class ExternalWAL:
                 pre_commit_check=_claim_reconcile_lock,
             )
             try:
+                check_store_launch(self.store)
+                self._handoff(op, owner_epoch, "RECONCILE", _verify_reconcile_lock)
                 outcome = probe_fn(op)
                 updated = self._transition_state(
                     op_id,
@@ -298,7 +330,7 @@ class ExternalWAL:
                 )
                 reconciled.append(updated)
             finally:
-                with self.store.transaction() as conn:
+                with self.store.transaction(run_id=run_id) as conn:
                     conn.execute(
                         """
                         DELETE FROM locks
@@ -323,7 +355,7 @@ class ExternalWAL:
         now = utc_now_iso()
         res_json = json.dumps(redact_obj(result), sort_keys=True) if result is not None else None
         err = redact_text(error_text) if error_text is not None else None
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")

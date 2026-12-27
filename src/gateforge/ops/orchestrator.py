@@ -18,6 +18,7 @@ from gateforge.routing.quota import check_capacity
 from gateforge.adapters.orca_host import OrcaHostAdapter
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core import model_invocation as models
+from gateforge.core.metering import diagnostic, tokens
 from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, TransitionError, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
@@ -38,6 +39,7 @@ from gateforge.routing.policy import (
     RoutingPolicyError,
     build_frozen_routing_snapshot,
     evaluate_and_record_pool_switch,
+    select_fallback,
 )
 from gateforge.verification.pre_handoff import (
     LocalCheckResult,
@@ -103,10 +105,21 @@ def delivery_adapter(slot, cfg_root, state_root, project, role, override=None):
     if slot.get("subscription_policy"):
         if override is not None:
             raise RoutingPolicyError("Cannot override a subscription-bound adapter")
-        adapter = GoRuntime(slot, cfg_root, project, role)
+        adapter = GoRuntime(slot, cfg_root, project, role, state_root=state_root)
+        check_capacity(state_root, slot["subscription_policy"])
         adapter.preflight()
         check_capacity(state_root, slot["subscription_policy"])
         return adapter
+    return _unbound_adapter(slot, override)
+
+
+def _unbound_adapter(slot, override):
+    if (slot.get("adapter") == "opencode_cli" or slot.get("engine") == "opencode_cli"
+            or slot.get("provider") in ("opencode", "opencode-go", "deepseek", "opencode_cli")
+            or str(slot.get("model", "")).startswith(("opencode/", "opencode-go/"))):
+        if str(slot.get("model", "")).startswith("opencode-go/"):
+            raise RoutingPolicyError("GO_BINDING_REQUIRED")
+        raise RoutingPolicyError("OPENCODE_ISOLATION_REQUIRED")
     if override is not None:
         return override
     return select_adapter_for_slot(slot)
@@ -231,7 +244,7 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
     tree, paths = frozen
     if not paths:
         return
-    with attempt.store.transaction() as conn:
+    with attempt.store.transaction(run_id=attempt.run_id) as conn:
         attempt.guard(conn)
         _run_git(worktree_path, ["--literal-pathspecs", "add", "--", *paths])
     if (_git_text(worktree_path, ["write-tree"]).strip() != tree
@@ -240,7 +253,7 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
             or _git_text(worktree_path, ["rev-parse", "HEAD"]).strip() != input_head):
         raise OrchestratorGitError("Staged tree differs from frozen output")
     check()
-    with attempt.store.transaction() as conn:
+    with attempt.store.transaction(run_id=attempt.run_id) as conn:
         attempt.guard(conn)
         _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
                                  "commit", "-m", f"gateforge: deliver {run_id}", "-m",
@@ -293,7 +306,7 @@ def _save_result(attempt, evidence, invocation, wt, input_head):
         state = "RESULT"
     fields = {}
     if state == "RESULT":
-        tree, paths = _freeze_output(wt, input_head)
+        tree, paths = attempt.check_return(invocation, lambda: _freeze_output(wt, input_head))
         fields = {"tree": tree, "paths_digest": execution.digest(paths), "changed": bool(paths)}
     evidence["request_id"] = attempt.request_id
     attempt.advance("DISPATCHED", state, verification=evidence, **fields)
@@ -444,7 +457,25 @@ def _is_executor_confirmed_stopped(invocation: EngineInvocationResult) -> bool:
     return False
 
 
-@models.serialize_run
+def _check_new_route(options):
+    """No run row exists yet. Select the coder before creating a lock file."""
+    from gateforge.adapters.go_runtime import require_route_custody
+    from gateforge.core.probe_guard import reserved, refuse
+    config = options.get("config_root") or default_config_root()
+    profile = load_project_profile(options["project_id"], config_root=config)
+    repos = profile.get("repos") or {}
+    repo = repos.get(options.get("repo_key") or next(iter(repos), None)) or {}
+    if reserved(options["run_id"], repo.get("repo_id")):
+        refuse()
+    track = determine_initial_track(tier=options.get("tier","M"), risk=options.get("risk","normal"),
+                                    expected_paths=list(options.get("expected_paths") or []),
+                                    high_risk_paths=list(profile.get("high_risk_paths") or []))
+    routing = build_frozen_routing_snapshot(models_cfg=load_models_config(config_root=config),
+                                            profile=profile, track=track)
+    require_route_custody({"routing_snapshot":routing}, "slot:coder")
+
+
+@models.serialize_run(role="slot:coder", before_lock=_check_new_route)
 def run_delivery_pipeline(
     *,
     project_id: str,
@@ -479,6 +510,14 @@ def run_delivery_pipeline(
     if chosen_key not in repos:
         raise ValueError(f"Unknown repo key {chosen_key!r}; available: {sorted(repos.keys())}")
     repo_cfg = repos[chosen_key]
+    from gateforge.core.probe_guard import reserved, refuse
+    if reserved(run_id or "", repo_cfg["repo_id"]):
+        refuse()
+    if run_id and (st_root / "state.db").exists():
+        from contextlib import closing
+        with closing(ControlPlaneStore(st_root / "state.db", read_only=True)._connect()) as db:
+            if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                raise TransitionError("RUN_ID_ALREADY_REGISTERED")
     repo_path = Path(repo_cfg["local_path"])
     base_branch = repo_cfg.get("default_base_branch", "main")
     expected = list(expected_paths or [])
@@ -506,13 +545,6 @@ def run_delivery_pipeline(
     resolved_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
     branch_name = f"gateforge/{resolved_run_id}"
     worktree_path = st_root / "worktrees" / resolved_run_id
-    base_sha = create_isolated_worktree(
-        repo_path=repo_path,
-        base_branch=base_branch,
-        branch_name=branch_name,
-        worktree_path=worktree_path,
-    )
-
     task_contract = make_task_contract(
         run_id=resolved_run_id,
         project_id=project_id,
@@ -536,6 +568,27 @@ def run_delivery_pipeline(
         routing_snapshot=routing,
         branch_name=branch_name,
         worktree_path=str(worktree_path),
+        pending_worktree=True,
+    )
+    reservation = run
+
+    def check_reservation(conn):
+        current = store.decode_runs(conn.execute("SELECT * FROM runs WHERE run_id=?", (resolved_run_id,)))
+        if (reservation["phase"] != "SCOUT" or reservation["status"] != "BLOCKED"
+                or reservation["owner_epoch"] != 1 or current != [reservation]):
+            raise TransitionError("WORKTREE_RESERVATION_CHANGED")
+
+    with store.transaction(run_id=resolved_run_id) as conn:
+        check_reservation(conn)
+        from gateforge.routing.quota import require_capacity
+        require_capacity(conn, None)
+    # The primary key reserves the ID across every creator before touching Git.
+    # Failed or interrupted setup stays BLOCKED for manual inspection.
+    base_sha = create_isolated_worktree(
+        repo_path=repo_path,
+        base_branch=base_branch,
+        branch_name=branch_name,
+        worktree_path=worktree_path,
     )
     epoch = int(run["owner_epoch"])
     run = fsm.transition(
@@ -544,6 +597,7 @@ def run_delivery_pipeline(
         phase="IMPLEMENT",
         status="RUNNING",
         event_type="IMPLEMENT_STARTED",
+        pre_commit_check=check_reservation,
         event_payload={
             "branch_name": branch_name,
             "worktree_path": str(worktree_path),
@@ -603,22 +657,26 @@ def run_delivery_pipeline(
         attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter)
         invocation_id = attempt.attempt_id
         execution.guard(store, run, "IMPLEMENT")
+        failure_code = None
         invocation_error: str | None = None
         attempt.advance("PREPARED", "DISPATCHED")
         try:
-            invocation = _invoke_adapter(
-                adapter,
-                prompt=prompt,
-                cwd=worktree_path,
-                model=declared_model,
-                effort=effort,
-                timeout_seconds=effective_timeout,
-            )
+            with attempt.dispatch_scope() as observed:
+                invocation = _invoke_adapter(
+                    adapter,
+                    prompt=prompt,
+                    cwd=worktree_path,
+                    model=declared_model,
+                    effort=effort,
+                    timeout_seconds=effective_timeout,
+                )
         except Exception as exc:  # pragma: no cover - defensive path for adapter failures
             invocation = None
-            invocation_error = "executor_error: " + type(exc).__name__
+            failure_code = diagnostic(exc)
+            invocation_error = "executor_error: " + failure_code
 
-        execution.guard(store, run, "IMPLEMENT")
+        attempt.check_return(invocation, lambda: execution.guard(store, run, "IMPLEMENT", returning=attempt),
+                             observed=observed)
         model_verified = False
         model_verification_blocked = False
         verification_payload: dict[str, Any]
@@ -631,10 +689,12 @@ def run_delivery_pipeline(
         else:
             verification_reason = invocation_error or "executor invocation failed"
             verification_payload = {
+                **observed.get("verification", {}),
                 "declared_model": declared_model,
                 "actual_model": None,
                 "verified": False,
                 "reason": verification_reason,
+                "diagnostic": failure_code,
                 "track": run["track"],
             }
 
@@ -698,7 +758,7 @@ def run_delivery_pipeline(
                 "declared_model": invocation.declared_model,
                 "actual_model": invocation.actual_model,
                 "timeout_seconds": effective_timeout,
-                "usage": invocation.usage if isinstance(invocation.usage, dict) else None,
+                "usage": tokens(invocation.usage) or None,
             },
         )
 
@@ -714,7 +774,10 @@ def run_delivery_pipeline(
                     and not declared_model.startswith("opencode-go/")
                     and partial_files == [] and not inv_timed_out and stopped):
                 try:
+                    proposed = select_fallback(run["routing_snapshot"], "slot:coder")
+                    alternative = _unbound_adapter(proposed, fallback_adapter_override)
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
+                        expected_slot=proposed, prepared_adapter=alternative,
                         store=store,
                         run_id=resolved_run_id,
                         owner_epoch=epoch,
@@ -729,11 +792,7 @@ def run_delivery_pipeline(
                     slot_cfg = dict(new_slot_cfg)
                     declared_model = str(slot_cfg.get("model", ""))
                     effort = str(slot_cfg.get("effort", "medium"))
-                    adapter = (
-                        fallback_adapter_override
-                        if fallback_adapter_override is not None
-                        else select_adapter_for_slot(slot_cfg)
-                    )
+                    adapter = alternative
                     continue
                 except PoolSwitchDeniedError:
                     pass
@@ -816,6 +875,7 @@ def run_delivery_pipeline(
         cwd=worktree_path,
         cas=cas,
         require_isolation=bool(slot_cfg.get("subscription_policy")),
+        before_launch=lambda: execution.guard(store,run,"IMPLEMENT"),
     )
 
     round_num = max(1, int(run.get("round") or 0) + 1)
@@ -925,9 +985,20 @@ def resume_run_pipeline(
 ) -> dict[str, Any]:
     """Reload a run and reconcile all non-terminal WAL ops before continuing."""
     st_root = Path(state_root)
+    if run_id.startswith("probe_"):
+        from gateforge.ops.inspection import probe_index
+        probes, _ = probe_index(st_root, run_id=run_id)
+        if run_id not in probes:
+            raise TransitionError("PROBE_NOT_FOUND")
+        entry = probes[run_id]
+        return {"model_invocation": entry, "needs_probe": False,
+                "blocked_by_manual_wal": entry["action"] != "CLOSED", "read_only": True}
+    if probe_fn is not None:
+        from gateforge.routing.quota import check_unscoped_launch
+        check_unscoped_launch(st_root)
     store = ControlPlaneStore(st_root / "state.db", read_only=probe_fn is None)
     wal = ExternalWAL(store)
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     pending_before = wal.list_pending_reconcile(run_id)
 
     reconciled: list[dict[str, Any]] = []

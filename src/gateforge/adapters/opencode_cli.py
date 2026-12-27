@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Generator
 
+from gateforge.core.metering import stream_meter, tokens
 from gateforge.adapters.base import EngineInvocationResult
-from gateforge.adapters.process_utils import call_runner
+from gateforge.adapters.process_utils import ProcessResult
 from gateforge.adapters.opencode_runtime import observed_events, parse_stream, read_steps, selector
+
+
+# Set before first prompt admission. A default or empty title starts a second
+# model preparation in OpenCode 2.6.7 even with a fixed title hook result.
+GO_TITLE = "GateForge"
 
 
 class OpenCodeCliAdapter:
@@ -23,48 +29,61 @@ class OpenCodeCliAdapter:
         executable: str | None = None,
         opencode_bin: str | None = None,
     ) -> None:
-        self._runner = runner
+        # Keep constructor compatibility. A runner never grants native access.
         self._binary = opencode_bin or executable or binary
 
     def build_command(self, *, prompt: str, model: str, effort: str, read_only: bool = False) -> list[str]:
         if read_only:
             raise RuntimeError("UNSUPPORTED: OpenCode read-only isolation is not established")
         name, variant = selector(model, effort)
-        return [self._binary, "run", "--standalone", "--format", "json",
-                "--model", f"{name}#{variant}", "--", prompt]
+        args = [self._binary, "run", "--standalone", "--format", "json",
+                "--model", f"{name}#{variant}"]
+        if name.startswith("opencode-go/"):
+            args.extend(["--title", GO_TITLE])
+        return [*args, "--", prompt]
 
     def invoke(
         self, *, prompt: str, cwd: str, model: str, effort: str,
         read_only: bool = False, timeout_seconds: float = 600.0,
     ) -> EngineInvocationResult:
-        if self._runner is None and model.startswith("opencode-go/"):
+        self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
+        # Unscoped OpenCode inherits HOME, OPENCODE_DB and potentially a live
+        # service. Do not fall back to a personal store or trust a caller runner.
+        if model.startswith("opencode-go/"):
             raise RuntimeError("GO_BINDING_REQUIRED")
-        cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
+        raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
+
+    def protocol(self, *, prompt: str, model: str, effort: str, timeout_seconds: float = 600.0
+                 ) -> Generator[tuple[list[str], float], ProcessResult, EngineInvocationResult]:
+        """Yield command data and parse replies. Only GoRuntime owns transport."""
+        cmd = self.build_command(prompt=prompt, model=model, effort=effort)
         deadline = time.monotonic() + timeout_seconds
-        raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
+        raw = yield cmd, timeout_seconds
         counts = observed_events(raw.stdout)
-        session = actual = usage = None
+        costs = {}
+        session = actual = None
         text, steps = "", ()
         if not raw.timed_out and raw.exit_code == 0:
             try:
-                session, ids, text, usage = parse_stream(raw.stdout)
+                session, ids, text = parse_stream(raw.stdout)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError()
                 lookup = [self._binary, "api", "--standalone", "--log-level", "none",
                           "session.message.list", "--param", "sessionID=" + session,
                           "--param", "type=assistant", "--param", "order=asc"]
-                page = call_runner(self._runner, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
+                page = yield lookup, min(30, remaining)
                 if page.exit_code or page.timed_out:
                     raise ValueError("native lookup incomplete")
-                steps = read_steps(page.stdout, session, ids, text, counts)
+                steps = read_steps(page.stdout, session, ids, text, counts, costs)
                 actual = steps[-1]["provider"] + "/" + steps[-1]["model"]
             except (ValueError, TypeError, KeyError, AttributeError, OSError):
                 # Never upgrade stdout, tool input or selected defaults to identity proof.
                 steps, text = (), ""
+        meter = stream_meter(raw.stdout, costs if steps else None)
         return EngineInvocationResult(
             exit_code=raw.exit_code, stdout=text, stderr=raw.stderr,
-            declared_model=model, actual_model=actual, session_id=session, usage=usage,
+            declared_model=model, actual_model=actual, session_id=session, usage=tokens(meter) or None, meter=meter,
             timed_out=raw.timed_out, exit_reason=raw.exit_reason, cleanup_receipt=raw.cleanup_receipt,
             observed_events=counts,
             native_steps=steps, evidence_source="native_assistant_message" if steps else "unknown",

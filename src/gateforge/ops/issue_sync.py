@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from gateforge.adapters.integrations.github import (
@@ -10,7 +11,8 @@ from gateforge.adapters.integrations.github import (
     parse_github_repo_id,
     resolve_github_token,
 )
-from gateforge.core.store import ControlPlaneStore
+from gateforge.core.fsm import TransitionError
+from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
 
 DEFAULT_IN_PROGRESS_LABELS: tuple[str, ...] = (
@@ -55,20 +57,29 @@ def check_issue_claim_status(
     issue_number: int,
     client: GitHubClient | None = None,
     current_login: str | None = None,
+    state_root: Path | None = None,
     in_progress_labels: tuple[str, ...] = DEFAULT_IN_PROGRESS_LABELS,
 ) -> dict[str, Any]:
     """Read-only check whether a GitHub issue is already claimed by someone else."""
     parsed = parse_github_repo_id(repo_id)
     if parsed is None:
         return {"status": "SKIPPED_NON_GITHUB", "issue_number": issue_number}
+    from gateforge.routing.config import default_state_root
+    from gateforge.routing.quota import check_unscoped_preview
+    root = state_root or default_state_root()
+    check_unscoped_preview(root)
     gh = _build_client(client)
     if gh is None:
         return {"status": "SKIPPED_NO_AUTH", "issue_number": issue_number}
 
     owner, repo = parsed
     try:
+        check_unscoped_preview(root)
         issue = gh.get_issue(owner, repo, issue_number)
+        check_unscoped_preview(root)
         login = current_login or gh.get_authenticated_login()
+    except TransitionError:
+        raise
     except (GitHubAPIError, OSError, RuntimeError) as exc:
         return {"status": "CHECK_ERROR", "issue_number": issue_number, "error": str(exc)}
 
@@ -130,6 +141,22 @@ def claim_github_issue(
     if parsed is None:
         return {"claimed": False, "status": "SKIPPED_NON_GITHUB", "issue_number": issue_number}
 
+    run = store.business_run(run_id)
+    if run["repo_id"] != repo_id:
+        raise TransitionError("ISSUE_REPOSITORY_MISMATCH")
+    store.assert_epoch(run_id, owner_epoch)
+    from gateforge.routing.quota import check_store_launch
+    def require_current():
+        check_store_launch(store)
+        current = store.business_run(run_id)
+        if current["owner_epoch"] != owner_epoch:
+            raise EpochConflictError("Stale issue owner")
+        if (current["phase"] not in ("SCOUT","IMPLEMENT") or current["status"] not in ("READY","RUNNING")
+                or any(current[k] != run[k] for k in ("phase","status","repo_id","branch_name","active_candidate_id"))
+                or current["branch_name"] not in (None, branch_name)):
+            raise TransitionError("ISSUE_AUTHORITY_CHANGED")
+
+    require_current()
     gh = _build_client(client)
     if gh is None:
         return {"claimed": False, "status": "SKIPPED_NO_AUTH", "issue_number": issue_number}
@@ -139,8 +166,12 @@ def claim_github_issue(
     in_progress_label = gh_cfg.get("in_progress_label")
 
     try:
+        require_current()
         target_assignee = str(default_assignee).strip() if default_assignee else gh.get_authenticated_login()
+        require_current()
         issue = gh.get_issue(owner, repo, issue_number)
+    except (TransitionError, EpochConflictError):
+        raise
     except (GitHubAPIError, OSError, RuntimeError) as exc:
         return {
             "claimed": False,
@@ -174,17 +205,21 @@ def claim_github_issue(
 
     def _dispatch(_request: dict[str, Any]) -> dict[str, Any]:
         if target_assignee.lower() not in {a.lower() for a in assignees}:
+            require_current()
             gh.add_assignees(owner, repo, issue_number, [target_assignee])
         added_label: str | None = None
         if isinstance(in_progress_label, str) and in_progress_label.strip():
             added_label = in_progress_label.strip()
+            require_current()
             gh.add_labels(owner, repo, issue_number, [added_label])
         body = (
             f"Status: **In Progress** (claimed by @{target_assignee})\n"
             f"- Working branch: `{branch_name}` (target base: `{base_branch}`)\n"
             f"- Delivery run: `{run_id}`"
         )
-        gh.upsert_idempotent_issue_linkback(owner, repo, issue_number, run_id, body)
+        require_current()
+        options = {"before_write":require_current} if isinstance(gh, GitHubClient) else {}
+        gh.upsert_idempotent_issue_linkback(owner, repo, issue_number, run_id, body, **options)
         return {
             "claimed": True,
             "status": "CLAIMED",
@@ -202,6 +237,8 @@ def claim_github_issue(
             request=req,
             dispatch_fn=_dispatch,
         )
+    except (TransitionError, EpochConflictError):
+        raise
     except (GitHubAPIError, OSError, RuntimeError) as exc:
         receipt = {
             "claimed": False,

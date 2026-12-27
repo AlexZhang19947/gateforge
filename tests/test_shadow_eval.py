@@ -122,7 +122,7 @@ class TestShadowEval(unittest.TestCase):
             self.assertEqual(_git(repo, "status", "--porcelain"), "")
 
             report = evaluate_git_diff_shadow(
-                repo_path=repo,
+                repo_path=repo, state_root=repo.parent/"state",
                 base_ref="develop",
                 head_ref="HEAD",
                 high_risk_paths=["alembic/", ".github/"],
@@ -148,7 +148,7 @@ class TestShadowEval(unittest.TestCase):
             self.assertIn("tests/test_app.py::test_removed", removed["items"])
 
             second = evaluate_git_diff_shadow(
-                repo_path=repo,
+                repo_path=repo, state_root=repo.parent/"state",
                 base_ref="develop",
                 head_ref="HEAD",
                 high_risk_paths=["alembic/"],
@@ -158,7 +158,7 @@ class TestShadowEval(unittest.TestCase):
             self.assertEqual(second["canonical_diff_sha256"], report["canonical_diff_sha256"])
 
             triaged = evaluate_git_diff_shadow(
-                repo_path=repo,
+                repo_path=repo, state_root=repo.parent/"state",
                 base_ref="develop",
                 head_ref="HEAD",
                 high_risk_paths=["alembic/"],
@@ -170,7 +170,7 @@ class TestShadowEval(unittest.TestCase):
             self.assertEqual(triaged["ci_triage"]["status"], "FAILED")
 
             passed = evaluate_git_diff_shadow(
-                repo_path=repo,
+                repo_path=repo, state_root=repo.parent/"state",
                 base_ref="develop",
                 head_ref="HEAD",
                 ci_exit_code=0,
@@ -270,7 +270,7 @@ class TestShadowEval(unittest.TestCase):
             _git(repo, "commit", "-q", "-m", "add benign test config")
 
             report = evaluate_git_diff_shadow(
-                repo_path=repo,
+                repo_path=repo, state_root=repo.parent/"state",
                 base_ref="develop",
                 head_ref="HEAD",
                 protected_test_paths=["tests/"],
@@ -292,7 +292,7 @@ class TestShadowEval(unittest.TestCase):
             _git(repo, "commit", "-q", "-m", "add leaked token to test")
 
             report = evaluate_git_diff_shadow(
-                repo_path=repo,
+                repo_path=repo, state_root=repo.parent/"state",
                 base_ref="develop",
                 head_ref="HEAD",
                 protected_test_paths=["tests/"],

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import shutil
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
+from gateforge.core.metering import unique_fields
 from gateforge.adapters.process_utils import call_runner
 
 
 def _one_turn(stdout: str) -> tuple[str, dict[str, Any], str]:
     """Decode exactly one CLI thread and completed turn. No recovery from broken JSONL."""
-    events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    events = [json.loads(line, object_pairs_hook=unique_fields) for line in stdout.splitlines() if line.strip()]
     if len(events) < 3 or not all(isinstance(event, dict) for event in events):
         raise ValueError("Missing turn")
     if (events[0]["type"] != "thread.started" or events[1]["type"] != "turn.started"
@@ -53,6 +55,9 @@ class CodexCliAdapter:
     ) -> None:
         self._runner = runner
         self._binary = executable or binary
+
+    def is_available(self) -> bool:
+        return self._runner is not None or shutil.which(self._binary) is not None
 
     def build_command(self, *, prompt: str, model: str, effort: str, read_only: bool = False) -> list[str]:
         cmd = [

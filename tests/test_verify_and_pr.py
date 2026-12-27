@@ -224,6 +224,54 @@ class TestVerifyAndPr(unittest.TestCase):
         fsm.submit_handoff(run_id, int(run["owner_epoch"]), handoff, high_risk_paths=[])
         return handoff
 
+    def test_empty_wal_key_cannot_exempt_unresolved_work(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.core.wal import ExternalWAL
+        from unittest.mock import Mock, patch
+        rid = "empty-key"
+        self._start_run(rid)
+        self._submit_handoff(rid)
+        store = self._store()
+        epoch = store.get_run(rid)["owner_epoch"]
+        wal = ExternalWAL(store)
+        for key in ("","  "):
+            with self.assertRaisesRegex(ValueError,"Nonempty"):
+                wal.plan_and_record_intent(run_id=rid,owner_epoch=epoch,op_type="pr_create",
+                                           idempotency_key=key,request={})
+        self.assertEqual(wal.list_ops(rid),[])
+        with store.transaction(run_id=rid) as db:
+            db.execute("INSERT INTO wal_ops(run_id,owner_epoch,op_type,idempotency_key,state,request_json,"
+                       "created_at,updated_at) VALUES (?,?,'pr_create','','DISPATCHED','{}','x','x')",(rid,epoch))
+        reviewer = Mock()
+        with patch("gateforge.ops.verify_and_pr._git_bytes") as git, self.assertRaises(TransitionError):
+            run_independent_verify(run_id=rid,state_root=self.state_root,repo_path=self.repo,
+                                   ci_exit_code=0,reviewer_adapter_override=reviewer)
+        self.assertFalse(reviewer.mock_calls)
+        git.assert_not_called()
+        with store.transaction(run_id=rid) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM model_invocations").fetchone()[0],0)
+
+    def test_review_drift_after_reply_preserves_only_usage(self):
+        from gateforge.ops.usage import usage_report
+        from gateforge.ops.verify_and_pr import VerifyGitError
+        rid = "review-drift"
+        self._start_run(rid)
+        self._submit_handoff(rid)
+        reviewer = MockReviewerAdapter(findings=[])
+        original = reviewer.invoke
+        def drift(**kwargs):
+            result = original(**kwargs)
+            (self.repo/"unexpected").write_text("change")
+            return result
+        reviewer.invoke = drift
+        with self.assertRaisesRegex(VerifyGitError,"Review input drift"):
+            run_independent_verify(run_id=rid,state_root=self.state_root,repo_path=self.repo,
+                                   ci_exit_code=0,reviewer_adapter_override=reviewer)
+        row, = usage_report(self.state_root,rid)["attempts"]
+        self.assertEqual((row["state"],row["tokens"]["input"]),("UNKNOWN",5))
+        self.assertEqual(len(reviewer.calls),1)
+        self.assertEqual(self._store().get_run(rid)["phase"],"VERIFY")
+
     def test_upheld_transitions_verify_to_merge_with_prompt_isolation(self) -> None:
         run_id = "run_upheld"
         self._start_run(run_id)
@@ -524,6 +572,8 @@ class TestVerifyAndPr(unittest.TestCase):
                 self.assertFalse(ExternalWAL(self._store()).list_ops(tag))
 
     def test_ac40_68_wrong_provider_or_effort_never_upheld(self) -> None:
+        from offline_adapters import allow_recorded_opencode
+        allow_recorded_opencode(self)
         from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
         self.models_cfg["pools"]["auditor_pool"].update(provider="opencode", family="deepseek")
         self.profile["allowed_providers"].append("opencode")

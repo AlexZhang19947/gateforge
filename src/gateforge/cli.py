@@ -60,8 +60,9 @@ def compute_dry_run_plan(
     config_root: Path | None = None,
     repo_root: Path | None = None,
     github_client: Any = None,
+    state_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Pure plan computation: performs zero file writes, zero external calls, zero model invocations."""
+    """Plan locally, with an optional guarded read of issue ownership."""
     models_cfg = load_models_config(config_root=config_root)
     profile = load_project_profile(project_id, repo_root=repo_root, config_root=config_root)
     repos = profile.get("repos", {})
@@ -106,6 +107,7 @@ def compute_dry_run_plan(
                 repo_id=repo_cfg["repo_id"],
                 issue_number=gh_issue,
                 client=github_client,
+                state_root=state_root,
             )
     return plan
 
@@ -186,6 +188,7 @@ def _resolve_open_pr_base_branch(
 
 def _build_pr_dispatch_fn(
     *,
+    state_root: Path,
     run_id: str,
     title: str | None = None,
     body: str | None = None,
@@ -194,6 +197,21 @@ def _build_pr_dispatch_fn(
     """Build a stdlib-only GitHub PR dispatcher; credentials are read lazily at dispatch time."""
 
     def dispatch(request: dict[str, Any]) -> dict[str, Any]:
+        from gateforge.core.fsm import TransitionError
+        from gateforge.routing.quota import check_store_launch
+        store = ControlPlaneStore(state_root / "state.db", read_only=True)
+
+        def require_current():
+            check_store_launch(store)
+            current = store.business_run(run_id)
+            if (request.get("run_id") != run_id or current["owner_epoch"] != request.get("owner_epoch")
+                    or current["phase"] != "MERGE" or current["status"] not in ("READY", "RUNNING")
+                    or current["active_candidate_id"] != request.get("candidate_id")
+                    or current["repo_id"] != request.get("repo_id")
+                    or current["branch_name"] != request.get("branch_name")):
+                raise TransitionError("PR_AUTHORITY_CHANGED")
+
+        require_current()
         token = resolve_github_token()
         if not token:
             raise RuntimeError("open-pr --execute requires GITHUB_TOKEN, GH_TOKEN, or `gh auth login`")
@@ -208,8 +226,10 @@ def _build_pr_dispatch_fn(
         repo = repo.strip()
         branch = str(request.get("branch_name") or request.get("branch") or "")
         base = str(request.get("base_branch") or "main")
+        require_current()
         client = GitHubClient(token=token)
         expected = request.get("head_sha")
+        require_current()
         if not expected or client.branch_sha(owner, repo, branch) != expected:
             raise RuntimeError("Remote head differs from verified candidate")
 
@@ -219,6 +239,7 @@ def _build_pr_dispatch_fn(
                 raise RuntimeError("PR head, base or state drift")
             return pr
 
+        require_current()
         existing = client.find_pr_by_head(owner, repo, branch)
         if existing is not None:
             return validate_pr(existing)
@@ -227,6 +248,7 @@ def _build_pr_dispatch_fn(
         if gh_issue is not None:
             default_body = f"Refs #{gh_issue}\n\n{default_body}"
         pr_body = body or default_body
+        require_current()
         return validate_pr(client.create_pull_request(
             owner,
             repo,
@@ -285,14 +307,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, default=None, help="Override ~/.local/state/gateforge")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Incrementally initialize project config without overwriting models.json")
+    p_init = sub.add_parser("init", help="Initialize without overwriting models.json. Live OpenCode is blocked in this build.")
     p_init.add_argument("--project", required=True)
+
+    invocation = sub.add_parser("invocation", help="Read invocation evidence offline")
+    operations = invocation.add_subparsers(dest="operation", required=True)
+    inspect = operations.add_parser("inspect")
+    inspect.add_argument("attempt", help="Attempt ID or redacted attempt_ref from usage")
+    inspect.add_argument("--native-snapshot", type=Path, help="Quiescent, private OpenCode snapshot")
+
+    resolve = operations.add_parser("resolve", help="Preview an UNKNOWN probe without changing state")
+    resolve.add_argument("attempt", help="Attempt ID or redacted attempt_ref")
+    resolve.add_argument("--native-snapshot", type=Path)
+    resolve.add_argument("--evidence", type=Path, help="Optional private, untrusted evidence manifest")
+    resolve.add_argument("--decision", help="Requested historical decision for comparison only")
+    resolve.add_argument("--apply", action="store_true", help="Unavailable in this build")
+    resolve.add_argument("--approval", type=Path, help=argparse.SUPPRESS)
+    resolve.add_argument("--risk-approval", type=Path, help=argparse.SUPPRESS)
+
+    usage = sub.add_parser("usage", help="Read redacted model accounting for one run")
+    usage.add_argument("run_id")
+    usage.add_argument("--rates", type=Path, help="USD rates.v1, regular file up to 1 MiB")
+    usage.add_argument("--billing", type=Path, help="Private billing.v1 (0600, up to 1 MiB). Probe amounts remain unverified.")
 
     p_doc = sub.add_parser("doctor", help="Run environment and configuration self-check")
     p_doc.add_argument("--project", default=None)
     levels = p_doc.add_mutually_exclusive_group()
-    levels.add_argument("--runtime", action="store_true", help="Check subscription metadata without inference")
-    levels.add_argument("--probe", action="store_true", help="Authorize one metered synthetic OK invocation")
+    levels.add_argument("--runtime", action="store_true", help="Check metadata eligibility (live Go requires independent host custody)")
+    levels.add_argument("--probe", action="store_true", help="Check probe eligibility (live Go requires independent host custody)")
     p_doc.add_argument("--slot", choices=("coder", "auditor"), default="coder")
 
     p_run = sub.add_parser("run", help="Plan or start a delivery run")
@@ -472,9 +514,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    from gateforge.core.fsm import TransitionError
     parser = build_parser()
     args = parser.parse_args(argv)
     config_root = args.config_root or default_config_root()
+
+    if args.command in ("drive", "verify", "run", "open-pr") and not args.dry_run and (
+            args.command != "run" or args.execute):
+        from gateforge.routing.quota import check_unscoped_launch
+        check_unscoped_launch(args.state_root or default_state_root())
 
     if args.command == "init":
         examples_dir = Path(__file__).resolve().parents[2] / "profiles.example"
@@ -517,6 +565,27 @@ def _main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
+    if args.command == "invocation":
+        if args.operation == "resolve":
+            from gateforge.ops.resolution import preview
+            result = preview(args.state_root or default_state_root(), args.attempt,
+                             native_snapshot=args.native_snapshot, evidence_file=args.evidence,
+                             decision=args.decision, apply=args.apply,
+                             approval_supplied=args.approval is not None or args.risk_approval is not None)
+        else:
+            from gateforge.ops.inspection import inspect_invocation
+            result = inspect_invocation(args.state_root or default_state_root(), args.attempt,
+                                        native_snapshot=args.native_snapshot)
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
+
+    if args.command == "usage":
+        from gateforge.ops.usage import usage_report
+        report = usage_report(args.state_root or default_state_root(), args.run_id,
+                              rates=args.rates, billing=args.billing)
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+
     if args.command == "doctor":
         if args.runtime or args.probe:
             report = runtime_report(project_id=args.project, config_root=config_root,
@@ -539,6 +608,7 @@ def _main(argv: list[str] | None = None) -> int:
                 gh_issue=args.gh_issue,
                 timeout_seconds=args.timeout,
                 config_root=config_root,
+                state_root=args.state_root,
             )
             print(json.dumps(plan, indent=2))
             return 0
@@ -585,10 +655,14 @@ def _main(argv: list[str] | None = None) -> int:
             report = reconcile_runs_readonly(state_root=state_root, project_id=args.project)
             print(json.dumps(report, indent=2))
             return 0
-        path = state_root / "state.db"
-        runs = ControlPlaneStore(path, read_only=True).list_runs(args.project) if path.exists() else []
+        from gateforge.ops.inspection import inventory
+        _, runs, _ = inventory(state_root, project_id=args.project)
         print(json.dumps({"runs": runs}, indent=2))
         return 0
+
+    if args.command in ("abort", "supersede", "open-pr", "drive", "verify") and args.run_id.startswith("probe_") \
+            and not (args.command == "drive" and args.dry_run):
+        raise TransitionError("PROBE_RUN_RESERVED")
 
     if args.command == "abort":
         store = _store(args.state_root)
@@ -624,6 +698,7 @@ def _main(argv: list[str] | None = None) -> int:
             if item not in protected_paths:
                 protected_paths.append(item)
         report = evaluate_git_diff_shadow(
+            state_root=args.state_root or default_state_root(),
             repo_path=repo_path,
             base_ref=base_ref,
             head_ref=args.head,
@@ -656,6 +731,7 @@ def _main(argv: list[str] | None = None) -> int:
                 cli_bin=args.crossproof_bin,
             )
             artifact = build_rfc_with_verifier(
+                state_root=state_root,
                 external_authorization=args.external_authorization,
                 topic=args.topic,
                 verifier=cp_policy["verifier"],
@@ -687,7 +763,7 @@ def _main(argv: list[str] | None = None) -> int:
                 return 1
         try:
             pr_dispatch = (
-                _build_pr_dispatch_fn(run_id=args.run_id)
+                _build_pr_dispatch_fn(state_root=state_root, run_id=args.run_id)
                 if (not args.dry_run and args.until in {"pr", "merge", "staging", "done"})
                 else None
             )
@@ -894,6 +970,7 @@ def _main(argv: list[str] | None = None) -> int:
                 if isinstance(last_payload, dict) and last_payload.get("issue_number"):
                     linked_issue = int(last_payload["issue_number"])
             dispatch = _build_pr_dispatch_fn(
+                state_root=state_root,
                 run_id=args.run_id,
                 title=args.title,
                 body=args.body,

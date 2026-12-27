@@ -134,6 +134,7 @@ _PHASE_ORDER: dict[str, int] = {
 
 DRIVE_STOP_STATUSES: frozenset[str] = frozenset(
     {
+        "SEALED",
         "WAITING_HUMAN",
         "BLOCKED",
         "UNKNOWN",
@@ -183,13 +184,13 @@ def _acquire_driver_lease(
     lock_key = f"drive:{run_id}"
     now = time.monotonic()
     expires = now + ttl_seconds
-    with store.transaction() as conn:
+    with store.transaction(run_id=run_id) as conn:
         row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise KeyError(f"Run not found: {run_id}")
         if int(row["owner_epoch"]) != owner_epoch:
             raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
-        conn.execute("DELETE FROM locks WHERE expires_mono <= ?", (now,))
+        conn.execute("DELETE FROM locks WHERE expires_mono <= ? AND lock_key=?", (now, lock_key))
         existing = conn.execute("SELECT owner_run_id, owner_epoch FROM locks WHERE lock_key = ?", (lock_key,)).fetchone()
         if existing is not None and str(existing["owner_run_id"]) != driver_id:
             raise LockContentionError(
@@ -206,7 +207,7 @@ def _acquire_driver_lease(
 
 
 def _release_driver_lease(store: ControlPlaneStore, *, lock_key: str, driver_id: str) -> None:
-    with store.transaction() as conn:
+    with store.transaction(run_id=lock_key.removeprefix("drive:")) as conn:
         conn.execute("DELETE FROM locks WHERE lock_key = ? AND owner_run_id = ?", (lock_key, driver_id))
 
 
@@ -350,7 +351,7 @@ def _resolve_repo_path_for_drive(
     return None
 
 
-@models.serialize_run
+@models.serialize_run(role="slot:coder")
 def _execute_implement_step(
     *,
     run: dict[str, Any],
@@ -505,6 +506,7 @@ def _execute_implement_step(
             event_type="DRIVE_IMPLEMENT_STARTED",
             event_payload={"worktree_path": str(worktree_path), "branch_name": branch_name},
         )
+        execution.guard(store, run, "IMPLEMENT", guard)
         try:
             base_sha = create_isolated_worktree(
                 repo_path=Path(source_repo),
@@ -532,7 +534,8 @@ def _execute_implement_step(
             adapter, prompt=prompt, cwd=worktree_path, model=declared_model,
             effort=effort, timeout_seconds=effective_timeout,
         ))
-        execution.guard(store, run, "IMPLEMENT", guard)
+        attempt.check_return(invocation,
+                             lambda: execution.guard(store, run, "IMPLEMENT", guard, returning=attempt))
         evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
         evidence.update(runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
                         owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
@@ -552,7 +555,8 @@ def _execute_implement_step(
         attempt.advance("COMMITTED", "CHECKING")
         cas = RedactedCAS(Path(state_root) / "cas")
         local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas,
-                                        require_isolation=bool(coder_slot.get("subscription_policy")))
+                                        require_isolation=bool(coder_slot.get("subscription_policy")),
+                                        before_launch=lambda: execution.guard(store,run,"IMPLEMENT",guard))
         round_num = max(1, int(run.get("round") or 0) + 1)
 
         # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
@@ -688,6 +692,13 @@ def drive_run_pipeline(
     lock-free CI/approval reconciliation, in-lock live remote verification, and mandatory
     human confirmation halt at `GATE_DONE` (never setting `human_confirmed=True`).
     """
+    from gateforge.ops.inspection import probe_index
+    if run_id.startswith("probe_"):
+        if dry_run:
+            probes, _ = probe_index(Path(state_root) if state_root is not None else default_state_root(), run_id=run_id)
+            return {"ok": True, "dry_run": True, "side_effects": "none", "planned_phases": [],
+                    "halt_reason": "PROBE_RUN_RESERVED", "probe": probes.get(run_id)}
+        raise TransitionError("PROBE_RUN_RESERVED")
     norm_until = normalize_drive_until(until)
     target_phase = _UNTIL_TO_PHASE[norm_until]
     target_order = _PHASE_ORDER[target_phase]
@@ -711,7 +722,7 @@ def drive_run_pipeline(
                 "target_phase": target_phase,
             }
         ro_store = ControlPlaneStore(db_path, read_only=True)
-        run = ro_store.get_run(run_id)
+        run = ro_store.business_run(run_id)
         wal = ExternalWAL(ro_store)
         halt_reason = _check_halt_reason(run=run, owner_epoch=int(run["owner_epoch"]), wal=wal)
         cur_order = _PHASE_ORDER.get(str(run["phase"]), 99)
@@ -753,13 +764,43 @@ def drive_run_pipeline(
             "human_confirmed": False,
         }
 
+    from gateforge.routing.quota import check_unscoped_launch
+    try:
+        check_unscoped_launch(st_root)
+    except TransitionError as exc:
+        return {"ok": False, "stop_reason": str(exc), "steps_executed": 0, "steps": []}
+    from gateforge.adapters.go_runtime import require_route_custody
+    from gateforge.routing.policy import RoutingPolicyError
+
+    def static_gate(current):
+        # Validate every reachable model stage before taking the driver lease.
+        start = _PHASE_ORDER.get(current["phase"], 0)
+        if start <= _PHASE_ORDER["IMPLEMENT"] <= target_order:
+            require_route_custody(current, "slot:coder")
+        if start <= _PHASE_ORDER["VERIFY"] <= target_order:
+            require_route_custody(current, "slot:auditor")
+
+    if (st_root / "state.db").exists():
+        initial = ControlPlaneStore(st_root / "state.db", read_only=True).business_run(run_id)
+        try:
+            static_gate(initial)
+        except RoutingPolicyError as exc:
+            return {"ok": False, "stop_reason": str(exc), "steps_executed": 0, "steps": []}
     store = ControlPlaneStore(st_root / "state.db")
     fsm = RunStateMachine(store)
     wal = ExternalWAL(store)
 
-    initial_run = store.get_run(run_id)
+    initial_run = store.business_run(run_id)
+    static_gate(initial_run)
     owner_epoch = int(initial_run["owner_epoch"])
     profile, profile_error = _load_profile_strict(str(initial_run.get("project_id") or ""), cfg_root)
+
+    if _PHASE_ORDER.get(initial_run["phase"], 0) <= _PHASE_ORDER["VERIFY"] <= target_order:
+        from gateforge.adapters.crossproof import check_verifier
+        tier, risk = _resolve_run_tier_risk(store, run_id, initial_run)
+        selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier, risk=risk,
+                                             cli_verifier=verifier, cli_bin=crossproof_bin)
+        check_verifier(selected["verifier"], selected["bin"], crossproof_runner)
 
     driver_id = f"{run_id}:drv:{uuid.uuid4().hex[:12]}"
     try:
@@ -794,6 +835,7 @@ def drive_run_pipeline(
 
     try:
         while len(steps) < max_steps:
+            check_unscoped_launch(st_root)
             run = store.get_run(run_id)
             halt = _check_halt_reason(run=run, owner_epoch=owner_epoch, wal=wal)
             if halt is not None:
@@ -946,6 +988,7 @@ def drive_run_pipeline(
                     step_record["action"] = "advance_to_implement"
 
                 elif current_phase == "IMPLEMENT":
+                    static_gate(run)
                     if implement_fn is not None:
                         impl_res = implement_fn(run=run, store=store, fsm=fsm, owner_epoch=owner_epoch)
                     else:
@@ -972,6 +1015,7 @@ def drive_run_pipeline(
                         step_record["detail"] = redact_obj(impl_res)
 
                 elif current_phase == "VERIFY":
+                    static_gate(run)
                     active_cid = run.get("active_candidate_id")
                     if verify_fn is not None:
                         ver_res = verify_fn(run=run, store=store, fsm=fsm, owner_epoch=owner_epoch)
@@ -989,6 +1033,7 @@ def drive_run_pipeline(
                         eff_ci_code: int | None
                         eff_ci_log: str
                         if ci_runner is not None:
+                            check_unscoped_launch(st_root)
                             eff_ci_code, eff_ci_log = ci_runner(eff_repo)
                         elif ci_exit_code is not None:
                             # Bind static ci_exit_code strictly to one candidate_id (never reuse across candidates).
@@ -1191,6 +1236,7 @@ def drive_run_pipeline(
                         legacy_kwargs: dict[str, Any] = {"repo_id": repo_id, "branch_name": head_branch}
                         if run.get("external_pr_number") is not None:
                             legacy_kwargs["pr_number"] = run.get("external_pr_number")
+                        check_unscoped_launch(st_root)
                         legacy_guard.assert_not_legacy_owned(**legacy_kwargs)
 
                     # Step B: Lock-free CI & approval reconciliation (never hold merge lock while waiting).
@@ -1238,7 +1284,7 @@ def drive_run_pipeline(
                                 existing_merge_op.get("result") or {},
                                 candidate_id=active_cid,
                             )
-                        DomainClaimRegistry(store).release_all(run_id)
+                        DomainClaimRegistry(store).release_all(run_id, owner_epoch=owner_epoch)
                         merge_op = existing_merge_op
                     else:
                         if remote_state_fn is None:
@@ -1252,6 +1298,7 @@ def drive_run_pipeline(
 
                         phase_results = run.get("phase_results") or {}
                         is_high_risk = (run.get("track") == "heavy") or (phase_results.get("HIGH_RISK_GATE") is not None)
+                        check_unscoped_launch(st_root)
                         pre_remote = remote_state_fn()
                         readiness = evaluate_remote_merge_readiness(
                             profile=profile,
@@ -1418,6 +1465,7 @@ def drive_run_pipeline(
                     merge_receipts = store.list_receipts(run_id, "merge_receipt")
                     latest_merge = merge_receipts[-1] if merge_receipts else None
                     try:
+                        check_unscoped_launch(st_root)
                         raw_outcome = staging_verify_fn(run=run, store=store, merge_receipt=latest_merge)
                     except DeploymentMismatchError as exc:
                         results = dict(run.get("phase_results") or {})

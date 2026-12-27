@@ -223,6 +223,8 @@ class RecoveryTests(unittest.TestCase):
 
 
     def test_ac49_confirmed_quota_error_cannot_leave_go(self):
+        from offline_adapters import allow_recorded_opencode
+        allow_recorded_opencode(self)
         from gateforge.adapters.base import EngineInvocationResult
         from gateforge.ops.orchestrator import run_delivery_pipeline
         from unittest.mock import Mock

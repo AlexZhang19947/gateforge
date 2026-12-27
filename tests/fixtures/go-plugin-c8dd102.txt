@@ -1,0 +1,90 @@
+
+import {writeFileSync,readFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {execFileSync} from 'node:child_process'
+const sha = text => createHash('sha256').update(text).digest('hex')
+export default {
+  id: 'gateforge-constraints',
+  async setup(ctx) {
+    const deny = () => process.exit(76)
+    const dispatch = !!process.env.GF_PRIMARY && !process.env.GF_CATALOG
+    const probe = process.env.GF_MODE === 'probe'
+    let count = 0, requests = 0, transfers = 0, approved = false, session
+    await ctx.session.hook('retry', deny)
+    await ctx.session.hook('title', e => { e.result = 'GateForge' })
+    await ctx.session.hook('compaction', deny)
+    await ctx.session.hook('generate', deny)
+    const check = async () => {
+        const env = process.env
+        const integrations = (await ctx.integration.list()).data
+        const connections = integrations.filter(i => i.id === 'opencode').flatMap(i => i.connections)
+        // Usage is a server API, absent from the 2.6 plugin SDK. Ask the same
+        // approved executable under the inherited sandbox and isolated DB.
+        const current = JSON.parse(execFileSync(process.execPath,
+          ['api','experimental.usage.limits','--standalone','--log-level','none'], {
+            timeout: 12000, maxBuffer: 65536, stdio: ['ignore','pipe','ignore'],
+            env: {...env, GF_CATALOG: '', GF_PRIMARY: '', GF_HTTP: ''}
+          })).data
+        if (connections.length !== 1 || connections[0].type !== 'credential' ||
+            connections[0].method !== 'oauth' ||
+            sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT ||
+            sha(current.workspace.id) !== env.GF_WORKSPACE || ('active' in current.go && current.go.active !== true)) deny()
+        for (const settings of [current,current.go]) {
+          for (const key of ['useBalance','allowPaidFallback','autoPurchase'])
+            if (key in settings && settings[key] !== false) deny()
+        }
+        for (const key of ['rolling','weekly','monthly']) {
+          const w = current.go[key]
+          if (w.limited !== false || !Number.isFinite(w.percent) || w.percent < 0 ||
+              100 - w.percent < Number(env.GF_MIN_REMAINING)) deny()
+        }
+        if (!(Date.now() < Number(env.GF_EXPIRY) * 1000) ||
+            sha(readFileSync(env.GF_PROOF)) !== env.GF_PROOF_HASH) deny()
+    }
+    const primary = e => e.kind === 'primary' && e.model.providerID === 'opencode-go' &&
+        e.model.id === process.env.GF_MODEL && e.model.variant === process.env.GF_VARIANT
+    await ctx.session.hook('model.request', async e => {
+      try {
+        const env = process.env
+        if (!dispatch || !primary(e) || !session || session !== e.sessionID ||
+            (probe && ++requests !== 1)) deny()
+        await check()
+        writeFileSync(env.GF_PRIMARY, 'primary', {mode: 0o600, flag: env.GF_MODE === 'probe' ? 'wx' : 'w'})
+        approved = true
+      } catch { deny() }
+    })
+    await ctx.session.hook('http.request', async e => {
+      try {
+        if (!dispatch || !approved || !primary(e) || session !== e.sessionID) deny()
+        if (probe) {
+          if (++transfers !== 1) deny()
+          await check()
+          writeFileSync(process.env.GF_HTTP, 'http', {mode: 0o600, flag: 'wx'})
+        }
+      } catch { deny() }
+    })
+    await ctx.session.hook('context', e => {
+      if (!dispatch || !e.sessionID || (session && session !== e.sessionID)) deny()
+      if (probe) {
+        if (++count > 1) deny()
+        e.system.length = 0
+        e.options.maxTokens = 128
+      }
+      const tools = probe ? [] : ['read','glob','grep']
+      if (process.env.GF_MODE === 'implement') tools.push('write','edit','apply_patch')
+      for (const k of Object.keys(e.tools)) if (!tools.includes(k)) delete e.tools[k]
+      if (probe && (Object.keys(e.tools).length || e.system.length || e.options.maxTokens !== 128)) deny()
+      approved = false
+      session = e.sessionID
+    })
+    if (process.env.GF_CATALOG) {
+      try {
+        await check()
+        const models = (await ctx.model.list()).data
+          .filter(m => m.providerID === 'opencode-go' && m.id === process.env.GF_MODEL)
+          .map(({providerID,id,variants}) => ({providerID,id,variants}))
+        writeFileSync(process.env.GF_CATALOG, JSON.stringify({data: models}), {mode: 0o600, flag: 'wx'})
+      } catch { deny() }
+    }
+  }
+}

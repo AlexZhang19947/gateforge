@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from gateforge.adapters.base import EngineInvocationResult
+from gateforge.core.metering import unique_fields
 
 # Supported selectors, not a claim about entitlement or the current remote catalog.
 VARIANTS = {"low", "medium", "high", "max"}
@@ -40,22 +41,23 @@ def observed_events(stdout: str) -> dict[str, int]:
     return counts
 
 
-def parse_stream(stdout: str) -> tuple[str, list[str], str, dict[str, int]]:
+def parse_stream(stdout: str) -> tuple[str, list[str], str]:
     """Accept a closed sequence of unique steps from one fresh CLI invocation."""
     session = ""
     steps: list[str] = []
     active = None
     text: list[str] = []
-    usage: dict[str, int] = {}
     stopped = False
     for line in stdout.splitlines():
         if not line.strip():
             continue
-        event = json.loads(line)
+        event = json.loads(line, object_pairs_hook=unique_fields)
         kind, sid, part = event["type"], event["sessionID"], event["part"]
         if stopped or not re.fullmatch(r"ses_[\w-]+", sid) or (session and session != sid):
             raise ValueError("mixed or trailing events")
         session = sid
+        if any(obj.get("kind", "primary") != "primary" for obj in (event, part)):
+            raise ValueError("unexpected auxiliary step")
         mid = part["messageID"]
         if not isinstance(mid, str) or not mid or part.get("sessionID", sid) != sid:
             raise ValueError("missing or inconsistent step identity")
@@ -72,23 +74,22 @@ def parse_stream(stdout: str) -> tuple[str, list[str], str, dict[str, int]]:
         elif kind == "step_finish":
             if part["reason"] not in ("tool-calls", "stop"):
                 raise ValueError("unexpected finish")
+            if part.get("tokens") is not None and not isinstance(part["tokens"], dict):
+                raise ValueError("malformed step metadata")
             active = None
             stopped = part["reason"] == "stop"
-            for key in ("input", "output", "reasoning"):
-                count = (part.get("tokens") or {}).get(key)
-                if type(count) is int and count >= 0:
-                    usage[key] = usage.get(key, 0) + count
         elif kind != "reasoning" and not (
             kind == "tool_use" and part.get("tool") not in (None, "task", "agent")
         ):
             raise ValueError("unsupported auxiliary, subagent or retry event")
     if not stopped or not "".join(text).strip():
         raise ValueError("missing final step or output")
-    return session, steps, "".join(text), usage
+    return session, steps, "".join(text)
 
 
-def read_steps(payload: str, session: str, steps: list[str], final_text: str, counts: dict[str, int]) -> tuple[dict[str, str], ...]:
-    page = json.loads(payload)
+def read_steps(payload: str, session: str, steps: list[str], final_text: str, counts: dict[str, int],
+               costs: dict | None = None) -> tuple[dict[str, str], ...]:
+    page = json.loads(payload, object_pairs_hook=unique_fields)
     if not isinstance(page["cursor"], dict) or any(page["cursor"].get(k) for k in ("next", "previous")):
         raise ValueError("incomplete native message history")
     records = []
@@ -110,6 +111,8 @@ def read_steps(payload: str, session: str, steps: list[str], final_text: str, co
             text = "".join(part["text"] for part in content if part["type"] == "text")
             if text != final_text:
                 raise ValueError("native output differs from stream")
+        if costs is not None:
+            costs[row["id"]] = row.get("cost")
         m = row["model"]
         records.append(dict(message_id=row["id"], provider=m["providerID"], model=m["id"],
                             variant=m["variant"], finish=row["finish"]))

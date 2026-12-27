@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
 from gateforge.ops.discuss import run_discuss
@@ -34,7 +34,8 @@ def history():
 def replay(stream, page):
     run = Mock(side_effect=[(0, "\n".join(map(json.dumps, stream)), ""),
                             (0, json.dumps(page), "")])
-    result = OpenCodeCliAdapter(runner=run).invoke(prompt="test", cwd=".", model=MODEL, effort="high")
+    from offline_adapters import replay_recording
+    result = replay_recording(OpenCodeCliAdapter(), run, prompt="test", cwd=".", model=MODEL, effort="high")
     return result, run
 
 
@@ -126,15 +127,26 @@ class Identity(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     def test_ac41_untrusted_participant_excluded(self):
-        stream, page = history()
-        page["data"][0]["model"]["variant"] = "low"
-        result, _ = replay(stream, page)
+        args = dict(topic="review",participants=[dict(SLOT, family="deepseek")])
         with tempfile.TemporaryDirectory() as root:
-            artifact = run_discuss(topic="review", state_root=Path(root),
-                                   participants=[dict(SLOT, family="deepseek")],
-                                   adapter_factory=lambda participant: Mock(invoke=Mock(return_value=result)))
-        self.assertFalse(artifact["participant_reports"][0]["ok"])
-        self.assertEqual(artifact["families"], [])
+            factory = Mock()
+            refused = run_discuss(state_root=Path(root),adapter_factory=factory,**args)
+            factory.assert_not_called()
+            self.assertFalse(refused["participant_reports"][0]["ok"])
+            for variant in ("low","high"):
+                stream, page = history()
+                page["data"][0]["model"]["variant"] = variant
+                result, _ = replay(stream, page)
+                adapter = Mock(invoke=Mock(return_value=result))
+                with patch("gateforge.ops.discuss._make_adapter", return_value=adapter) as make, \
+                     patch("gateforge.ops.discuss.verify_invocation", wraps=verify_invocation) as verify:
+                    artifact = run_discuss(state_root=Path(root), **args)
+                make.assert_called_once()
+                adapter.invoke.assert_called_once()
+                verify.assert_called_once()
+                self.assertEqual(check(result)["identity_status"],"MISMATCH" if variant == "low" else "VERIFIED")
+                self.assertEqual(artifact["participant_reports"][0]["ok"],variant=="high")
+                self.assertEqual(artifact["families"],["deepseek"] if variant=="high" else [])
 
     def test_ac89_slot_conflicts_and_unavailable_policy_rejected_before_dispatch(self):
         from gateforge.routing.policy import build_frozen_routing_snapshot, RoutingPolicyError

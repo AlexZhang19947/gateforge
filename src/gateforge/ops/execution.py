@@ -26,18 +26,22 @@ def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = No
         "SELECT 1 FROM wal_ops WHERE run_id=? AND state IN "
         "('INTENT_RECORDED','DISPATCHED','UNKNOWN','RECONCILE','MANUAL_REQUIRED') "
         "AND NOT (op_type=? AND ? IN ('IMPLEMENT','VERIFY')) "
-        "AND NOT (idempotency_key=coalesce(?, '') AND state='INTENT_RECORDED')",
-        (run["run_id"], FENCE, phase, own_operation),
+        "AND NOT (? AND idempotency_key=? AND owner_epoch=? AND op_type IN ('pr_create','pr_merge') "
+        "AND state IN ('INTENT_RECORDED','DISPATCHED'))",
+        (run["run_id"], FENCE, phase, bool(phase=="MERGE" and own_operation and own_operation.strip()),
+         own_operation, run["owner_epoch"]),
     ).fetchone()
     if pending:
         raise TransitionError("Unresolved external operation")
 
 
-def guard(store: ControlPlaneStore, run: dict, phase: str, check=None) -> None:
-    with store.transaction() as conn:
+def guard(store: ControlPlaneStore, run: dict, phase: str, check=None, *, returning=None) -> None:
+    with store.transaction(run_id=run["run_id"]) as conn:
         guard_tx(conn, run, phase)
         if check:
             check(conn)
+        from gateforge.routing.quota import require_capacity
+        require_capacity(conn, None, returning=returning)
 
 
 def _verify_coder(conn, run, handoff, proof):
@@ -77,7 +81,7 @@ def bind_execution(store, run, handoff, evidence, input_head, invocation_id, *, 
         "files_digest": digest(handoff["control_plane_facts"]["changed_files"]),
         "verification_digest": digest(evidence),
     }
-    with store.transaction() as conn:
+    with store.transaction(run_id=run["run_id"]) as conn:
         guard_tx(conn, run, "IMPLEMENT")
         if (handoff["owner_epoch"] != run["owner_epoch"] or handoff["run_id"] != run["run_id"]
                 or handoff["round"] != run["round"] + 1):
