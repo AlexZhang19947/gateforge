@@ -218,7 +218,7 @@ def check_unscoped_preview(state_root):
         return check_unscoped_launch(state_root)
     path = state_root / "state.db"
     if not path.exists() and not path.is_symlink():
-        return
+        return check_unscoped_launch(state_root)
     try:
         with ledger_snapshot(path, legacy=True) as (db, _):
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:

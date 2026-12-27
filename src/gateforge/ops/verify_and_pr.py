@@ -807,7 +807,8 @@ def open_pr_with_wal(
         op_type="pr_create",
         idempotency_key=f"pr_create:{repo_id}:{branch_name}",
         request=request,
-        dispatch_fn=pr_dispatch_fn,
+        # Bind execution to the original epoch without changing legacy WAL fingerprints.
+        dispatch_fn=lambda payload: pr_dispatch_fn({**payload, "owner_epoch":epoch}),
         pre_dispatch_tx_check=before_write,
     )
 

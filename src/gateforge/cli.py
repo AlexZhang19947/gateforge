@@ -197,8 +197,21 @@ def _build_pr_dispatch_fn(
     """Build a stdlib-only GitHub PR dispatcher; credentials are read lazily at dispatch time."""
 
     def dispatch(request: dict[str, Any]) -> dict[str, Any]:
-        from gateforge.routing.quota import check_unscoped_launch
-        check_unscoped_launch(state_root)
+        from gateforge.core.fsm import TransitionError
+        from gateforge.routing.quota import check_store_launch
+        store = ControlPlaneStore(state_root / "state.db", read_only=True)
+
+        def require_current():
+            check_store_launch(store)
+            current = store.business_run(run_id)
+            if (request.get("run_id") != run_id or current["owner_epoch"] != request.get("owner_epoch")
+                    or current["phase"] != "MERGE" or current["status"] not in ("READY", "RUNNING")
+                    or current["active_candidate_id"] != request.get("candidate_id")
+                    or current["repo_id"] != request.get("repo_id")
+                    or current["branch_name"] != request.get("branch_name")):
+                raise TransitionError("PR_AUTHORITY_CHANGED")
+
+        require_current()
         token = resolve_github_token()
         if not token:
             raise RuntimeError("open-pr --execute requires GITHUB_TOKEN, GH_TOKEN, or `gh auth login`")
@@ -213,9 +226,10 @@ def _build_pr_dispatch_fn(
         repo = repo.strip()
         branch = str(request.get("branch_name") or request.get("branch") or "")
         base = str(request.get("base_branch") or "main")
-        check_unscoped_launch(state_root)
+        require_current()
         client = GitHubClient(token=token)
         expected = request.get("head_sha")
+        require_current()
         if not expected or client.branch_sha(owner, repo, branch) != expected:
             raise RuntimeError("Remote head differs from verified candidate")
 
@@ -225,7 +239,7 @@ def _build_pr_dispatch_fn(
                 raise RuntimeError("PR head, base or state drift")
             return pr
 
-        check_unscoped_launch(state_root)
+        require_current()
         existing = client.find_pr_by_head(owner, repo, branch)
         if existing is not None:
             return validate_pr(existing)
@@ -234,7 +248,7 @@ def _build_pr_dispatch_fn(
         if gh_issue is not None:
             default_body = f"Refs #{gh_issue}\n\n{default_body}"
         pr_body = body or default_body
-        check_unscoped_launch(state_root)
+        require_current()
         return validate_pr(client.create_pull_request(
             owner,
             repo,

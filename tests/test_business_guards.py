@@ -381,7 +381,8 @@ class BusinessGuards(unittest.TestCase):
 
     def test_pr_dispatch_stops_if_scope_changes_after_branch_read(self):
         from gateforge.cli import _build_pr_dispatch_fn
-        self.business()
+        store = self.business(phase="MERGE")
+        store.update_run_cas("business",1,branch_name="topic")
         def after(*args):
             seed_ledger(self.root)
             return "a"*40
@@ -390,7 +391,9 @@ class BusinessGuards(unittest.TestCase):
         fn=_build_pr_dispatch_fn(state_root=self.root,run_id="business")
         with patch("gateforge.cli.resolve_github_token",return_value="synthetic"), \
              patch("gateforge.cli.GitHubClient",return_value=client), self.assertRaises(TransitionError):
-            fn({"repo_id":"github:org/sample","branch_name":"topic","head_sha":"a"*40})
+            fn({"run_id":"business","owner_epoch":1,"repo_id":"github:org/sample",
+                "branch_name":"topic","head_sha":"a"*40})
+        client.branch_sha.assert_called_once()
         client.find_pr_by_head.assert_not_called()
         client.create_pull_request.assert_not_called()
 
@@ -470,11 +473,15 @@ class BusinessGuards(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0],0)
 
+    @unittest.skipUnless(os.name=="posix","POSIX directory permissions")
     def test_untrusted_empty_root_denied_without_chmod_or_lock(self):
         self.root.mkdir(mode=0o700)
         self.root.chmod(0o775)
         with self.assertRaisesRegex(TransitionError,"GO_SCOPE_UNVERIFIED"):
             check_unscoped_launch(self.root)
+        with patch("gateforge.ops.issue_sync._build_client") as client, self.assertRaises(TransitionError):
+            check_issue_claim_status(repo_id="github:org/sample",issue_number=1,state_root=self.root)
+        client.assert_not_called()
         self.assertEqual(self.root.stat().st_mode&0o777,0o775)
         self.assertFalse(list(self.root.iterdir()))
 
@@ -591,3 +598,59 @@ class BusinessGuards(unittest.TestCase):
                     partial_changed_files=[],expected_slot=fallback,prepared_adapter=target)
             self.assertEqual(store.get_run("business")["routing_snapshot"],original)
         drift.is_available.assert_called_once()
+
+    def test_pr_owner_change_after_lookup_never_creates(self):
+        from gateforge.cli import _build_pr_dispatch_fn
+        for outcome in ("cancel","takeover","normal"):
+            with self.subTest(outcome=outcome),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                store=ControlPlaneStore(root/"state.db")
+                store.create_run(run_id="business",project_id="demo",repo_id="github:org/sample",
+                                 branch_name="topic",phase="MERGE",status="RUNNING",track="standard")
+                client=Mock()
+                client.branch_sha.return_value="a"*40
+                client.create_pull_request.return_value={"state":"open","number":7,
+                    "head":{"sha":"a"*40},"base":{"ref":"main"}}
+                def change_owner(*args):
+                    fsm=RunStateMachine(store)
+                    if outcome=="cancel":
+                        fsm.abort("business",1)
+                    if outcome=="takeover":
+                        fsm.takeover("business",1,is_executor_stopped_fn=lambda _:True)
+                    return None
+                client.find_pr_by_head.side_effect=change_owner
+                wal=ExternalWAL(store)
+                fn=_build_pr_dispatch_fn(state_root=root,run_id="business")
+                def send():
+                    return wal.execute_with_wal(run_id="business",owner_epoch=1,op_type="pr_create",
+                        idempotency_key="topic",request={"run_id":"business","repo_id":"github:org/sample",
+                            "branch_name":"topic","base_branch":"main","head_sha":"a"*40},
+                        dispatch_fn=lambda r:fn({**r,"owner_epoch":1}))
+                with patch("gateforge.cli.resolve_github_token",return_value="synthetic"), \
+                     patch("gateforge.cli.GitHubClient",return_value=client):
+                    if outcome=="normal":
+                        self.assertEqual(send()["state"],"CONFIRMED")
+                        client.create_pull_request.assert_called_once()
+                    else:
+                        with self.assertRaises(EpochConflictError):
+                            send()
+                        client.create_pull_request.assert_not_called()
+                        self.assertEqual(wal.get_op_by_key("topic")["state"],"DISPATCHED")
+                client.find_pr_by_head.assert_called_once()
+
+    def test_portable_reconciliation_never_signals_a_process(self):
+        from types import SimpleNamespace
+        from gateforge.ops.reconcile import is_pid_alive
+        store=self.business()
+        store.update_run_cas("business",1,active_executor_pid=123)
+        forbidden=Mock(side_effect=AssertionError)
+        platform=SimpleNamespace(name="nt",kill=forbidden)
+        with patch("gateforge.ops.reconcile.os",platform), patch("gateforge.core.snapshot.os",platform), \
+             patch("gateforge.ops.inspection.os",platform),patch("gateforge.routing.quota.os",platform):
+            self.assertIsNone(is_pid_alive(123))
+            result=reconcile_runs_readonly(state_root=self.root,worktree_inspector=forbidden,
+                                           external_probe_fn=forbidden,pid_alive_fn=forbidden)
+        self.assertEqual(result["pid_state"],"UNKNOWN")
+        self.assertEqual(result["scope"],"STATIC_ONLY")
+        self.assertFalse(result["orphan_candidates"])
+        forbidden.assert_not_called()

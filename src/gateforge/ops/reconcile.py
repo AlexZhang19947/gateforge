@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-def is_pid_alive(pid: int | None) -> bool:
-    """Return True if a positive OS PID appears alive, False otherwise."""
+def is_pid_alive(pid: int | None) -> bool | None:
+    """Return unknown when zero-signal probing is not safe on this host."""
+    if os.name != "posix":
+        return None
     if pid is None or not isinstance(pid, int) or pid <= 0:
         return False
     try:
@@ -209,6 +211,10 @@ def reconcile_runs_readonly(
                 "running_runs": sum(r["status"] == "RUNNING" for r in probes.values()),
                 "sealed_runs": [r for r in probes.values() if r["action"] == "SEALED"],
                 "scope": "STATIC_ONLY", "orphan_candidates": manual, "runs": list(probes.values())}
+    if os.name != "posix":
+        return {"read_only":True, "side_effects":"none", "db_exists":True, "total_runs":count,
+                "running_runs":sum(r["status"] == "RUNNING" for r in runs),
+                "scope":"STATIC_ONLY", "pid_state":"UNKNOWN", "orphan_candidates":[], "runs":runs}
     orphan_candidates: list[dict[str, Any]] = []
     running_count = 0
 
