@@ -782,12 +782,16 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                 return ProcessResult(exit_code=0, stdout=json.dumps(payload), stderr="")
 
             artifact = build_rfc_with_verifier(
+                external_authorization="offline-fixture",
                 topic="Choose idempotent WAL reconciliation design",
                 verifier="crossproof",
                 must=["Prevent duplicate external PR creation"],
                 forbid=["Never skip WAL crash reconciliation"],
                 crossproof_runner=_mock_runner,
             )
+            self.assertEqual(artifact["verifier"]["billing_scope"], "external")
+            self.assertIsNone(artifact["verifier"]["cash_increment"])
+            self.assertNotIn("offline-fixture", json.dumps(artifact))
             self.assertIn("decide", captured_cmd)
             self.assertIn("--json", captured_cmd)
             self.assertEqual(artifact["verifier"]["used"], "crossproof")
@@ -832,6 +836,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                 return ProcessResult(exit_code=2, stdout=json.dumps(payload), stderr="")
 
             artifact = build_rfc_with_verifier(
+                external_authorization="offline-fixture",
                 topic="Choose idempotent WAL reconciliation design",
                 verifier="crossproof",
                 crossproof_runner=_mock_runner,
@@ -854,6 +859,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
         # 1. Unavailable executable -> fail-closed.
         with self.assertRaises(CrossproofUnavailableError):
             run_crossproof_decide(
+                external_authorization="offline-fixture",
                 question="Test question",
                 executable="/nonexistent/crossproof-cli",
             )
@@ -861,6 +867,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
         # 2. Timeout -> fail-closed.
         with self.assertRaises(CrossproofTimeoutError):
             run_crossproof_decide(
+                external_authorization="offline-fixture",
                 question="Test question",
                 runner=lambda cmd, **_: ProcessResult(exit_code=-9, stdout="", stderr="", timed_out=True),
             )
@@ -868,6 +875,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
         # 3. Abnormal exit code -> fail-closed.
         with self.assertRaises(CrossproofExecutionError):
             run_crossproof_decide(
+                external_authorization="offline-fixture",
                 question="Test question",
                 runner=lambda cmd, **_: ProcessResult(exit_code=1, stdout="", stderr="boom"),
             )
@@ -883,6 +891,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             state_root = Path(tmp) / "state"
             # Missing binary under --verifier auto -> GateForge stays 100% standalone.
             artifact_auto = build_rfc_with_verifier(
+                external_authorization="offline-fixture",
                 topic="Refactor helper module",
                 verifier="auto",
                 tier="M",
@@ -895,6 +904,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             # Tier S under --verifier auto -> skipped without invoking runner.
             called = []
             artifact_s = run_discuss(
+                external_authorization="offline-fixture",
                 topic="Fix typo in log message",
                 state_root=state_root,
                 participants=[],
@@ -958,6 +968,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
                 return ProcessResult(exit_code=2, stdout=json.dumps(payload), stderr="")
 
             artifact = build_rfc_with_verifier(
+                external_authorization="offline-fixture",
                 topic=f"Rotate credentials {secret}",
                 verifier="crossproof",
                 tier="L",
@@ -969,6 +980,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
 
             # Auto verifier fallback preserves caller tier L -> heavy.
             artifact_l = build_rfc_with_verifier(
+                external_authorization="offline-fixture",
                 topic="Large migration",
                 verifier="auto",
                 tier="L",
@@ -980,6 +992,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             # Error output redacts secrets from stderr.
             with self.assertRaises(CrossproofExecutionError) as cm:
                 run_crossproof_decide(
+                    external_authorization="offline-fixture",
                     question="Test",
                     runner=lambda cmd, **_: ProcessResult(exit_code=1, stdout="", stderr=f"failed with {secret}"),
                 )
@@ -1008,6 +1021,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             # On a winner RFC, tampering a non-winner item to status='approved' + decision_evidence={} must also fail.
             win_payload = _sample_crossproof_payload(trace_dir, ok=True)
             win_artifact = build_rfc_with_verifier(
+                external_authorization="offline-fixture",
                 topic="Winner RFC",
                 verifier="crossproof",
                 crossproof_runner=lambda *a, **kw: ProcessResult(exit_code=0, stdout=json.dumps(win_payload), stderr=""),

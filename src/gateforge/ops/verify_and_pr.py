@@ -35,7 +35,8 @@ from gateforge.core.model_invocation import Attempt, pending, serialize_run, unc
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
-from gateforge.ops.orchestrator import select_adapter_for_slot
+from gateforge.ops.orchestrator import delivery_adapter, runtime_evidence
+from gateforge.routing.config import default_config_root
 from gateforge.routing.config import ConfigError, load_project_profile, resolve_crossproof_policy
 from gateforge.contracts.schemas import canonical_diff_hash
 from gateforge.ops.execution import guard_tx, check_binding, require_release, digest
@@ -514,17 +515,15 @@ def run_independent_verify(
         if not isinstance(slot_cfg, dict):
             raise ValueError(f"Run {run_id} routing snapshot is missing frozen slot:auditor")
         slot_cfg = dict(slot_cfg)
-        adapter = (
-            reviewer_adapter_override
-            if reviewer_adapter_override is not None
-            else select_adapter_for_slot(slot_cfg)
-        )
+        adapter = delivery_adapter(slot_cfg, config_root or default_config_root(), st_root, run["project_id"],
+                                   "slot:auditor", reviewer_adapter_override)
         declared_model = str(slot_cfg.get("model", ""))
         effort = str(slot_cfg.get("effort", "medium"))
         if isinstance(adapter, OpenCodeCliAdapter):
             adapter.build_command(prompt=prompt, model=declared_model, effort=effort, read_only=True)
         attempt = Attempt.prepare(store, run, "slot:auditor",
-                                  {"prompt": digest(prompt), "head": head_sha}, review_guard)
+                                  {"prompt": digest(prompt), "head": head_sha,
+                                   "runtime_binding": runtime_evidence(adapter).get("binding")}, review_guard)
         state, checkpoint = attempt.read()
         if state == "PREPARED":
             invocation = attempt.dispatch(lambda: _invoke_reviewer_adapter(
@@ -532,7 +531,7 @@ def run_independent_verify(
             ))
             check_input()
             verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
-            verification_payload.update(invocation_id=attempt.attempt_id, request_id=attempt.request_id)
+            verification_payload.update(runtime=runtime_evidence(adapter), invocation_id=attempt.attempt_id, request_id=attempt.request_id)
             if uncertain(invocation) or invocation.exit_code or not verification_payload["verified"]:
                 failed = "UNKNOWN" if uncertain(invocation) else "REJECTED"
                 verification_payload["completed"] = False

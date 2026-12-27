@@ -21,7 +21,7 @@ from gateforge.ops.discuss import (
     promote_rfc_to_task_contracts,
     write_rfc_artifact,
 )
-from gateforge.ops.doctor import run_doctor
+from gateforge.ops.doctor import run_doctor, runtime_report
 from gateforge.ops.drive import ALLOWED_DRIVE_UNTIL, DEFAULT_MAX_STEPS, drive_run_pipeline
 from gateforge.ops.issue_sync import check_issue_claim_status
 from gateforge.ops.orchestrator import (
@@ -290,6 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Run environment and configuration self-check")
     p_doc.add_argument("--project", default=None)
+    levels = p_doc.add_mutually_exclusive_group()
+    levels.add_argument("--runtime", action="store_true", help="Check subscription metadata without inference")
+    levels.add_argument("--probe", action="store_true", help="Authorize one metered synthetic OK invocation")
+    p_doc.add_argument("--slot", choices=("coder", "auditor"), default="coder")
 
     p_run = sub.add_parser("run", help="Plan or start a delivery run")
     p_run.add_argument("--project", required=True)
@@ -341,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_shadow.add_argument("--write-report", action="store_true")
 
     p_discuss = sub.add_parser("discuss", help="Stage 0 blind multi-family RFC discussion")
+    p_discuss.add_argument("--external-authorization", help="Reference for separately authorized Crossproof spend")
     p_discuss.add_argument("--topic", required=True)
     p_discuss.add_argument("--project", default=None, help="Optional project profile ID for layered default Crossproof policy")
     p_discuss.add_argument("--write-rfc", action="store_true", help="Persist RFC artifact under <state_root>/rfcs")
@@ -456,6 +461,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from gateforge.adapters.isolation import IsolationError
+    from gateforge.routing.policy import RoutingPolicyError
+    from gateforge.core.fsm import TransitionError
+    try:
+        return _main(argv)
+    except (RoutingPolicyError, IsolationError, TransitionError) as exc:
+        print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
+        return 1
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config_root = args.config_root or default_config_root()
@@ -502,7 +518,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "doctor":
-        report = run_doctor(project_id=args.project, config_root=config_root)
+        if args.runtime or args.probe:
+            report = runtime_report(project_id=args.project, config_root=config_root,
+                                    state_root=args.state_root or default_state_root(),
+                                    slot_name="slot:" + args.slot, probe=args.probe)
+        else:
+            report = run_doctor(project_id=args.project, config_root=config_root)
+            report.update(mode="static", inference="NOT_STARTED")
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
 
@@ -634,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
                 cli_bin=args.crossproof_bin,
             )
             artifact = build_rfc_with_verifier(
+                external_authorization=args.external_authorization,
                 topic=args.topic,
                 verifier=cp_policy["verifier"],
                 tier=args.tier,
@@ -818,6 +841,7 @@ def main(argv: list[str] | None = None) -> int:
                 crossproof_xray_invariants=tuple(args.crossproof_xray_invariant or ()),
                 crossproof_bin=args.crossproof_bin,
                 crossproof_timeout=args.crossproof_timeout,
+                config_root=config_root,
                 profile=profile,
             )
         except Exception as exc:
