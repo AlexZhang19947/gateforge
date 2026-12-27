@@ -39,7 +39,8 @@ def resolve_adapter(slot: dict[str, Any]) -> str:
 
 def verify_invocation(slot: dict[str, Any], result: EngineInvocationResult, *, role: str, track: str) -> dict[str, Any]:
     model, effort = slot["model"], slot.get("effort", "medium")
-    if resolve_adapter(slot) == "opencode_cli":
+    adapter = resolve_adapter(slot)
+    if adapter == "opencode_cli":
         status = validate_steps(result, model, effort)
         if status == "VERIFIED" and result.evidence_source != "native_assistant_message":
             status = "UNVERIFIED"
@@ -47,7 +48,12 @@ def verify_invocation(slot: dict[str, Any], result: EngineInvocationResult, *, r
         status = "VERIFIED" if result.actual_model == model else ("MISMATCH" if result.actual_model else "UNVERIFIED")
     if result.declared_model != model:
         status = "MISMATCH"
-    if result.evidence_source not in {"adapter_metadata", "native_assistant_message", "codex_turn", "orca_read"}:
+    sources = {
+        "opencode_cli": {"native_assistant_message"},
+        "codex_cli": {"codex_turn", "adapter_metadata"},
+        "orca_host": {"orca_read", "adapter_metadata"},
+    }
+    if result.evidence_source not in sources[adapter]:
         status = "UNVERIFIED"
     return {
         "completed": result.exit_code == 0 and not result.timed_out,

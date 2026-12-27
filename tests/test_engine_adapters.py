@@ -54,6 +54,7 @@ class TestCodexCliAdapter(unittest.TestCase):
     def test_command_assembly_and_jsonl_metadata_parsing(self) -> None:
         event_lines = [
             {"type": "thread.started", "thread_id": "thr_123"},
+            {"type": "turn.started"},
             {"type": "turn.completed", "model": "gpt-5-codex", "usage": {"input_tokens": 12, "output_tokens": 8}},
         ]
         stdout = "\n".join(json.dumps(event) for event in event_lines)
@@ -119,6 +120,36 @@ class TestCodexCliAdapter(unittest.TestCase):
             result = CodexCliAdapter(runner=runner).invoke(prompt="review", cwd=".", model="gpt-test", effort="high")
             self.assertIsNone(result.actual_model)
             self.assertEqual(result.evidence_source, "unknown")
+
+
+    def test_codex_thread_order_truncation_and_sources(self):
+        from dataclasses import replace
+        from gateforge.routing.identity import verify_invocation
+
+        slot = {"provider": "openai", "model": "gpt-test", "effort": "high"}
+        first = json.dumps({"type": "thread.started", "thread_id": "A"})
+        start = json.dumps({"type": "turn.started"})
+        item = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": '{"findings":[]}'}})
+        end = json.dumps({"type": "turn.completed", "model": "gpt-test", "thread_id": "A"})
+
+        def run(lines):
+            adapter = CodexCliAdapter(runner=RecordingRunner([ProcessResult(0, "\n".join(lines), "")]))
+            return adapter.invoke(prompt="check", cwd=".", model="gpt-test", effort="high")
+
+        def valid(result):
+            return verify_invocation(slot, result, role="slot:auditor", track="heavy")["verified"]
+
+        good = run([first, start, item, end])
+        self.assertTrue(valid(good))
+        self.assertEqual(good.stdout, '{"findings":[]}')
+        for source in ("orca_read", "native_assistant_message", "synthetic_test"):
+            self.assertFalse(valid(replace(good, evidence_source=source)))
+        for lines in ([item, first, start, end], [first, start, item, end, '{"type":"turn.failed"'],
+                      [first, start, item, end.replace('"A"', '"B"')], [first, start, start, item, end],
+                      [first, start, item, '{"type":"turn.completed"}'], [first, start, "bad", item, end]):
+            result = run(lines)
+            self.assertFalse(valid(result))
+            self.assertIsNone(result.actual_model)
 
 
 class TestOpenCodeCliAdapter(unittest.TestCase):
@@ -269,7 +300,7 @@ class TestAdapterVerificationLinkage(unittest.TestCase):
             )
 
     def test_verification_passes_when_adapter_reports_actual_model(self) -> None:
-        stdout = json.dumps({"type": "thread.started", "thread_id": "thread"}) + "\n" + json.dumps(
+        stdout = json.dumps({"type": "thread.started", "thread_id": "thread"}) + '\n{"type":"turn.started"}\n' + json.dumps(
             {
                 "type": "turn.completed",
                 "model": "gpt-5-codex",

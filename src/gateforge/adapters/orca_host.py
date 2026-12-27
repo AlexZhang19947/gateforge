@@ -121,8 +121,12 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds,
             env=None,
         )
-        events = parse_json_events(read.stdout)
-        envelope = events[0] if len(events) == 1 else {}
+        try:
+            envelope = json.loads(read.stdout)
+        except ValueError:
+            envelope = {}
+        if not isinstance(envelope, dict) or envelope.get("ok") is False:
+            envelope = {}
         result = envelope.get("result", envelope)
         if not isinstance(result, dict):
             result = {}
