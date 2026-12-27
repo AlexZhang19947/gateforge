@@ -5,7 +5,7 @@ the independent verifier and witness live outside the installed package.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
 import os
@@ -15,7 +15,7 @@ import sqlite3
 import tempfile
 from threading import Lock
 import time
-from typing import Protocol
+from typing import Callable, ContextManager, Protocol
 
 from gateforge.core.model_invocation import digest
 from gateforge.core.resolution import (
@@ -23,7 +23,7 @@ from gateforge.core.resolution import (
     reference, require, validate_approval,
 )
 from gateforge.core.resolution_schema import VERSION, _install
-from gateforge.core.snapshot import UnstableSnapshot, _exclude_local_handles
+from gateforge.core.snapshot import UnstableSnapshot, _exclude_local_handles, pinned_connection
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.resolution import Target, target
 
@@ -37,6 +37,10 @@ class Witness(Protocol):
     Commit is idempotent only for the exact same operation and head.
     """
     def reserve(self, root: str, previous: str, operation: str, generation: int) -> str: ...
+    def protect(self, root: str, ticket: str, operation: str, generation: int) -> ContextManager[Callable[[], bool]]:
+        """Hold exclusion through commit. Yield a strictly local, nonblocking validity check."""
+        ...
+    def confirmed(self, root: str, ticket: str, operation: str, head: str) -> bool: ...
     def commit(self, root: str, ticket: str, operation: str, head: str) -> str: ...
     def current(self, root: str, head: str) -> bool: ...
     def freeze(self, root: str, operation: str, stop_ref: str) -> str: ...
@@ -128,7 +132,7 @@ def _chain(db, root):
                     and proof == digest(["ack", op, prior["proof_ref"]]), "AUDIT_CONFLICT")
         else:
             require(kind in ("REVOKED", "CONFLICT") and states.get(op) in ("PENDING_CONFIRM", "CONFIRMED")
-                    and op != events[0]["operation_ref"] and n == len(events), "AUDIT_CONFLICT")
+                    and op != events[0]["operation_ref"], "AUDIT_CONFLICT")
         states[op] = kind
         previous = row["event_ref"]
     require(not set(states.values()).intersection({"MIGRATED", "SEALED"})
@@ -156,6 +160,7 @@ class OfflineLedger:
         self._parent = self._root.stat()
         self.backup = None
         self._migration = Lock()
+        self._access = Lock()
 
     def close(self):
         self._tmp.cleanup()
@@ -172,20 +177,28 @@ class OfflineLedger:
                     "LAB_IDENTITY_CHANGED")
 
     @contextmanager
-    def _transaction(self, *, write=False, version=VERSION):
-        self._owned()
-        uri = self._path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
+    def _transaction(self, *, write=False, version=VERSION, valid=None):
+        # Serialize our own handles. A static receipt may never use SQLite
+        # recovery or update the shared-memory index, even on replay.
+        with self._access, ExitStack() as stack:
+            self._owned()
+            if not write and version == VERSION:
+                db, _, _ = stack.enter_context(pinned_connection(self._path))
+            else:
+                uri = self._path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+                db = stack.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)))
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA recursive_triggers=ON")
+
             def guard(action, table, column, schema, source):
                 if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
                     return sqlite3.SQLITE_DENY
                 if action == sqlite3.SQLITE_UPDATE and table == "runs" and source != "seal_target":
                     return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
+
             db.set_authorizer(guard)
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
@@ -193,13 +206,24 @@ class OfflineLedger:
                 if version == VERSION:
                     row = db.execute("SELECT root_ref,build_ref FROM resolution_root").fetchone()
                     require(row and tuple(row) == (self._root_id, self._build), "LAB_IDENTITY_CHANGED")
+                if valid is not None:
+                    require(valid() is True, "CUSTODY_LOST")
                 yield db
                 self._owned()
+                if valid is not None:
+                    require(valid() is True, "CUSTODY_LOST")
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
+
+    @contextmanager
+    def _protected_transaction(self, ticket, op, generation, *, version=VERSION):
+        with self._witness.protect(self._root_id, ticket, op, generation) as valid:
+            require(callable(valid), "CUSTODY_LOST")
+            with self._transaction(write=True, version=version, valid=valid) as db:
+                yield db
 
     def _backup(self):
         # A second reader sees committed WAL frames while the writer is frozen.
@@ -241,7 +265,7 @@ class OfflineLedger:
         op = digest(["migrate.v2", self._root_id, self._build])
         ticket = reference(self._witness.reserve(self._root_id, self._root_id, op, 0))
         self._exclude_handles()
-        with self._transaction(write=True, version=1) as db:
+        with self._protected_transaction(ticket, op, 0, version=1) as db:
             backup = self._backup()
             _install(db, self, backup)
             now = int(time.time())
@@ -274,11 +298,19 @@ class OfflineLedger:
             if pending["operation_ref"] != operation or pending["kind"] != "PENDING_CONFIRM":
                 prior = [e for e in history if e["operation_ref"] == operation and e["kind"] == "CONFIRMED"]
                 require(len(prior) == 1, "NO_PENDING_CONFIRMATION")
-                return prior[0]["event_ref"]
-            # Same deterministic commit reference after response loss.
-            ticket = pending["proof_ref"]
-            event = _event(pending["event_ref"], pending["seq"]+1, operation, "CONFIRMED",
-                           digest(["ack", operation, ticket]), pending["recorded_at"])
+                ticket = history[prior[0]["seq"]-2]["proof_ref"]
+                confirmed = prior[0]["event_ref"]
+            else:
+                confirmed = None
+                # Same deterministic commit reference after response loss.
+                ticket = pending["proof_ref"]
+                event = _event(pending["event_ref"], pending["seq"]+1, operation, "CONFIRMED",
+                               digest(["ack", operation, ticket]), pending["recorded_at"])
+        if confirmed:
+            require(self._witness.confirmed(self._root_id, ticket, operation, confirmed) is True
+                    and self._witness.current(self._root_id, pending["event_ref"]) is True,
+                    "WITNESS_UNAVAILABLE")
+            return confirmed
         require(self._witness.commit(self._root_id, ticket, operation, event[-1]) == event[-1],
                 "WITNESS_UNAVAILABLE")
         with self._transaction(write=True) as db:
@@ -286,6 +318,7 @@ class OfflineLedger:
             if current["event_ref"] != event[-1]:
                 require(current["event_ref"] == pending["event_ref"], "AUDIT_CONFLICT")
                 _append(db, event)
+                _chain(db, self._root_id)
         return event[-1]
 
     def _validate(self, request, now):
@@ -322,7 +355,7 @@ class OfflineLedger:
                                        (item.serial,)).fetchone(), "APPROVAL_ALREADY_USED")
         require(previous["kind"] == "CONFIRMED" and previous["recorded_at"] <= now, "AUDIT_CONFLICT")
         ticket = reference(self._witness.reserve(self._root_id, previous["event_ref"], op, facts["generation"]))
-        with self._transaction(write=True) as db:
+        with self._protected_transaction(ticket, op, facts["generation"]) as db:
             head = _chain(db, self._root_id)[-1]
             require(head["event_ref"] == previous["event_ref"], "AUDIT_CONFLICT")
             actual, _ = target(db, subject.attempt, self._root_id, self._build)
@@ -397,4 +430,5 @@ class OfflineLedger:
             if current["event_ref"] != event[-1]:
                 require(current["event_ref"] == head["event_ref"], "AUDIT_CONFLICT")
                 _append(db, event)
+                _chain(db, self._root_id)
         return event[-1]

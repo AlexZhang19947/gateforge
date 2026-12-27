@@ -1,6 +1,7 @@
 """Synthetic trust boundaries only. Nothing in this module ships with GateForge."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import hmac
@@ -41,6 +42,7 @@ class Witness:
         self.generation = 1
         self.reserved_generation = None
         self.stops = {}
+        self.confirmations = set()
 
     def current(self, root, head):
         with self.lock:
@@ -59,6 +61,24 @@ class Witness:
             self.pending = (root, ticket, operation)
             return ticket
 
+    @contextmanager
+    def protect(self, root, ticket, operation, generation):
+        # This test-only mutex models a control plane that holds custody.
+        # The callback reads memory only, never a service from a DB transaction.
+        with self.lock:
+            def valid():
+                return (self.online and not self.old_controller and not self.stops
+                        and self.pending == (root, ticket, operation)
+                        and self.generation == self.reserved_generation
+                        and generation == (0 if self.head is None else self.generation))
+            require(valid(), "CUSTODY_LOST")
+            yield valid
+
+    def confirmed(self, root, ticket, operation, head):
+        with self.lock:
+            return (self.online and not self.stops
+                    and (root, ticket, operation, head) in self.confirmations)
+
     def commit(self, root, ticket, operation, head):
         with self.lock:
             require(self.online and not self.stops, "WITNESS_UNAVAILABLE")
@@ -69,6 +89,7 @@ class Witness:
             self.pending = None
             self.head = (root, head)
             self.last = (root, ticket, operation, head)
+            self.confirmations.add(self.last)
             return head
 
 

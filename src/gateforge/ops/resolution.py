@@ -109,13 +109,21 @@ def preview(state_root: Path, attempt: str, *, decision=None, native_snapshot=No
             if native_snapshot is not None:
                 with snapshot(Path(native_snapshot), NATIVE_TABLES, private=True) as native:
                     observation = _native_evidence(native, slot)
+                    # Bind even a perfect look-alike to its own snapshot and
+                    # session. Keep identifiers and raw metadata out of output.
+                    meta = Path(native_snapshot).stat()
+                    rows = [tuple(r) for r in native.execute(
+                        "SELECT id,version,parent_id,time_suspended,time_busy,time_idle,"
+                        "resume_attempts,doorbell,model FROM session_v2 ORDER BY id LIMIT 2")]
+                    native_ref = digest([meta.st_dev, meta.st_ino, meta.st_ctime_ns, rows])
                 if observation["claim"] == "PRESENT":
                     gaps.append("NATIVE_CLAIM_PRESENT")
                 if observation.get("recovery_risk") == "PRESENT":
                     gaps.append("NATIVE_RECOVERY_UNRESOLVED")
-                if not observation.get("model_matches"):
-                    gaps.append("SESSION_BINDING_UNVERIFIED")
-                scope = digest([scope, observation])
+                gaps.append("SESSION_BINDING_UNVERIFIED")
+                if observation.get("model_matches") is False:
+                    gaps.append("NATIVE_MODEL_MISMATCH")
+                scope = digest([scope, native_ref, observation])
         manifest_ref = None
         if evidence_file is not None:
             manifest = evidence(_read_evidence(evidence_file), target=scope, start_ms=subject.start_ms,

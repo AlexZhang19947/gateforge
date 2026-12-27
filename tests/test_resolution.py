@@ -52,6 +52,7 @@ class PreviewTests(unittest.TestCase):
         result = self.view("--native-snapshot", self.native, "--decision", "CONFIRMED_NOT_SENT")
         self.assertEqual(result["resolution_state"], "STILL_UNRESOLVED")
         self.assertIn("NATIVE_CLAIM_PRESENT", result["gaps"])
+        self.assertIn("SESSION_BINDING_UNVERIFIED", result["gaps"])
         self.assertIn("NO_RELEASE_AUTHORITY", result["gaps"])
         self.assertIsNone(result["incremental_cash_usd"])
 
@@ -94,6 +95,19 @@ class PreviewTests(unittest.TestCase):
         self.view("--evidence", alias, code=1)
         self.view("--decision", "PRIVATE_BODY", code=1)
         self.view("--approval", path, code=1)
+
+    def test_native_session_change_invalidates_manifest(self):
+        from contextlib import closing
+        opts = ("--native-snapshot", self.native)
+        before = self.view(*opts)["target_ref"]
+        path = self.root / "manifest"
+        path.touch(mode=0o600)
+        path.write_bytes(manifest(before, 1, int(time.time())*1000+999))
+        with closing(sqlite3.connect(self.native, isolation_level=None)) as db:
+            db.execute("UPDATE session_v2 SET id='different'")
+            db.execute("UPDATE session_message SET session_id='different'")
+        self.assertNotEqual(self.view(*opts)["target_ref"], before)
+        self.assertEqual(self.view(*opts, "--evidence", path, code=1)["reason"], "EVIDENCE_TARGET_MISMATCH")
 
     def test_no_business_or_dispatched_target(self):
         with self.attempt.store.transaction() as db:
@@ -442,7 +456,7 @@ class ResolutionTests(unittest.TestCase):
         with self.assertRaises(Refused):
             self.lab.seal(request)
 
-    def test_no_approval_reuse_across_attempts(self):
+    def add_sibling(self):
         from gateforge.core.model_invocation import Attempt
         run = self.lab.fixture.get_run(self.attempt.run_id)
         route = run["routing_snapshot"]
@@ -454,6 +468,10 @@ class ResolutionTests(unittest.TestCase):
         other = Attempt.prepare(self.lab.fixture, sibling, "slot:coder", {"binding":"b"*64}, lambda c: None)
         other.advance("PREPARED", "DISPATCHED")
         other.advance("DISPATCHED", "UNKNOWN")
+        return other
+
+    def test_no_approval_reuse_across_attempts(self):
+        other = self.add_sibling()
         first = self.prepare()
         self.lab.seal(first)
         second = proposal(self.lab.review(other.attempt_id), self.keys)
@@ -664,4 +682,94 @@ else:
                 with self.subTest(table=table), self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE"):
                     db.execute(f"INSERT OR REPLACE INTO {table}(rowid,{','.join(cols)}) "
                                f"SELECT rowid,{','.join(projection)} FROM {table} LIMIT 1")
-            self.assertEqual(self.lab.receipt(self.key), expected)
+        self.assertEqual(self.lab.receipt(self.key), expected)
+
+    def test_independent_stops_keep_both_audits_readable(self):
+        sibling = self.add_sibling()
+        first = self.prepare()
+        self.lab.seal(first)
+        second = proposal(self.lab.review(sibling.attempt_id), self.keys)
+        self.lab.seal(second)
+        one = self.lab.stop(self.key, "REVOKED", "a"*64)
+        two = self.lab.stop(sibling.attempt_id, "CONFLICT", "b"*64)
+        self.assertEqual(self.lab.stop(self.key, "REVOKED", "a"*64), one)
+        self.assertEqual(self.lab.stop(sibling.attempt_id, "CONFLICT", "b"*64), two)
+        for req, expected in ((first, "REVOKED"), (second, "CONFLICT")):
+            self.assertEqual(self.lab.seal(req)["audit_state"], expected)
+            with self.assertRaisesRegex(Refused, "ALREADY_BLOCKED"):
+                self.lab.confirm(req.operation())
+        with self.lab._transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM resolution_events").fetchone()[0], 11)
+
+    def test_repeated_confirmation_needs_current_witness(self):
+        req = self.prepare()
+        original = self.lab.seal(req)
+        self.witness.online = False
+        with self.assertRaisesRegex(Refused, "WITNESS_UNAVAILABLE"):
+            self.lab.confirm(req.operation())
+        replay = self.lab.seal(req)
+        self.assertEqual(replay["audit_ref"], original["audit_ref"])
+        self.assertFalse(replay["witness_current"])
+
+    def test_pre_commit_custody_loss_cannot_consume(self):
+        req = self.prepare()
+        reserve = self.witness.reserve
+
+        def drift(*args):
+            ticket = reserve(*args)
+            self.witness.generation += 1
+            return ticket
+
+        with patch.object(self.witness, "reserve", side_effect=drift), self.assertRaises(Refused):
+            self.lab.seal(req)
+        self.assertIsNotNone(self.witness.pending)
+        with self.lab._transaction() as db:
+            self.assertEqual(tuple(db.execute("SELECT status,owner_epoch FROM runs").fetchone()), ("RUNNING", 1))
+            self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0], 0)
+
+    def test_local_ack_without_external_confirmation_never_replays_as_success(self):
+        from gateforge.ops.resolution_lab import _append, _event, digest
+        req = self.prepare()
+        with patch.object(self.witness, "commit", side_effect=OSError), self.assertRaises(OSError):
+            self.lab.seal(req)
+        with self.lab._transaction(write=True) as db:
+            last = db.execute("SELECT * FROM resolution_events ORDER BY seq DESC LIMIT 1").fetchone()
+            op = req.operation()
+            ack = _event(last["event_ref"], last["seq"]+1, op, "CONFIRMED",
+                         digest(["ack", op, last["proof_ref"]]), last["recorded_at"])
+            _append(db, ack)
+        with self.assertRaisesRegex(Refused, "WITNESS_UNAVAILABLE"):
+            self.lab.confirm(op)
+        self.assertFalse(self.lab.receipt(self.key)["witness_current"])
+        self.assertIsNotNone(self.witness.pending)
+
+    def test_replay_preserves_quiescent_ledger_and_sidecars(self):
+        req = self.prepare()
+        self.lab.seal(req)
+        root = self.lab.fixture.db_path.parent
+
+        def files():
+            return {p.name:(p.stat().st_mtime_ns, p.read_bytes()) for p in root.iterdir()}
+
+        before = files()
+        self.lab.seal(req)
+        self.lab.confirm(req.operation())
+        self.assertEqual(before, files())
+
+    def test_custody_loss_after_seal_insert_rolls_back_local_transaction(self):
+        req = self.prepare()
+        write = self.lab._seal_tx
+
+        def drift(*args):
+            write(*args)
+            self.witness.generation += 1
+
+        with patch.object(self.lab, "_seal_tx", side_effect=drift), self.assertRaisesRegex(Refused, "CUSTODY_LOST"):
+            self.lab.seal(req)
+        self.assertIsNone(self.lab.receipt(self.key))
+        self.assertIsNotNone(self.witness.pending)
+        with self.lab._transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM resolution_events").fetchone()[0], 3)
+            self.assertEqual(tuple(db.execute("SELECT status,owner_epoch FROM runs").fetchone()), ("RUNNING", 1))

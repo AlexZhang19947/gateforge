@@ -87,24 +87,8 @@ _reader_lock = threading.RLock()
 
 @contextmanager
 def snapshot(path: Path, tables: dict, *, private=False, version=None):
-    with _reader_lock, _snapshot(path, tables, private=private, version=version) as db:
-        yield db
-
-
-@contextmanager
-def _snapshot(path: Path, tables: dict, *, private=False, version=None):
     """A bounded projection over plain tables in a static, operator-supplied view."""
-    if os.name != "posix":
-        raise UnstableSnapshot
-    path = local_file(path, private=private)
-    before = _files(path, private)
-    _exclude_local_handles(before)
-    with ExitStack() as stack:
-        _pin(stack, path, before[""], 0x40000000, 2)
-        if "-shm" in before:
-            _pin(stack, Path(str(path) + "-shm"), before["-shm"], 120, 3)
-        db = stack.enter_context(closing(sqlite3.connect(
-            path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0, isolation_level=None)))
+    with pinned_connection(path, private=private) as (db, path, before):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")
@@ -139,5 +123,22 @@ def _snapshot(path: Path, tables: dict, *, private=False, version=None):
         if _files(path, private) != before:
             raise UnstableSnapshot
         yield db
+
+
+@contextmanager
+def pinned_connection(path: Path, *, private=False):
+    """Pin a static local SQLite file for immutable, sidecar-free reads."""
+    if os.name != "posix":
+        raise UnstableSnapshot
+    path = local_file(path, private=private)
+    with _reader_lock, ExitStack() as stack:
+        before = _files(path, private)
+        _exclude_local_handles(before)
+        _pin(stack, path, before[""], 0x40000000, 2)
+        if "-shm" in before:
+            _pin(stack, Path(str(path) + "-shm"), before["-shm"], 120, 3)
+        db = stack.enter_context(closing(sqlite3.connect(
+            path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0, isolation_level=None)))
+        yield db, path, before
         if _files(path, private) != before:
             raise UnstableSnapshot
