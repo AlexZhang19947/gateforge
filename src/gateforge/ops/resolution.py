@@ -26,6 +26,9 @@ class Target:
     target_ref: str
     project_ref: str
     binding: str
+    role: str
+    route_ref: str
+    frozen_route: bool
     origin: str | None = None
     native: str | None = None
     session: str | None = None
@@ -64,9 +67,12 @@ def target(db, key, root_ref, build_ref):
     require(set(checkpoint["input"]) == {"binding"}, "INELIGIBLE_INVOCATION")
     start = number(checkpoint["started_ns"]) // 1_000_000
     end = start + number(checkpoint["wall_ms"])
+    route = _json(r["routing_snapshot_json"])
+    frozen = (route.get("schema_version") == "routing_snapshot.v2" and route.get("track") == "standard"
+              and route.get("switch_history") == [])
     anchor = digest(["probe-target.v1", reference(root_ref), reference(build_ref), r, m, w, events])
     return Target(rid, key, m["request_id"], r["owner_epoch"], start, end, anchor,
-                  digest(r["project_id"]), checkpoint["input"]["binding"]), slot
+                  digest(r["project_id"]), checkpoint["input"]["binding"], m["role"], digest(route), frozen), slot
 
 
 def _read_evidence(path):

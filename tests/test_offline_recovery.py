@@ -48,6 +48,14 @@ class RecoveryTests(unittest.TestCase):
             return db.execute("SELECT count(*) FROM "+table).fetchone()[0]
 
     def test_r45_r26_both_source_versions_and_exact_session_among_twenty(self):
+        # Computed independently from each archived _binding and _probe expression.
+        self.clock = 1700000060
+        vectors = {
+            C8: ("98630465bcb4928b324d20bbb8427eb589a9ce261ba6950bf55217e32f5f1703",
+                 "98630465bcb4928b324d20bbb8427eb589a9ce261ba6950bf55217e32f5f1703"),
+            V769: ("4b44ebb03e717ce26950f6aa7ededd2c25de0a4f964c53c1da106b40a5abaae2",
+                   "b9cb36f64e34d303f96a37a24d39ec418790c7a891fa22ab25c157b0a6c932e2"),
+        }
         for revision in (C8, V769):
             with self.subTest(revision=revision):
                 self.fresh()
@@ -55,6 +63,8 @@ class RecoveryTests(unittest.TestCase):
                 self.lab.migrate()
                 subject = self.lab.review(a.attempt_id)
                 self.assertEqual(subject.matches, 1)
+                self.assertEqual((subject.binding, a.run_id[6:]), vectors[revision])
+                self.assertEqual(subject.route_ref, "002b29889c528d8c34404b77ff1b144dedd298ca8e001cb6eca63b711344ac88")
                 self.assertEqual(a.run_id == "probe_"+subject.binding, revision == C8)
                 self.assertEqual(len(self.witness.archive[self.lab._root_id, a.attempt_id].candidates), 20)
                 receipt = self.lab.seal(proposal(subject, self.keys, TERMINAL))
@@ -303,7 +313,7 @@ class RecoveryTests(unittest.TestCase):
             rehearse(self.lab,grant)
         self.assertEqual(self.witness.actions, [])
 
-    def test_r47_view_only_can_follow_handoff_with_verified_new_identity(self):
+    def test_r47_view_only_can_follow_handoff_with_same_identity(self):
         grant = self.prepare(sealed=True)
         with patch.object(self.witness, "origin", side_effect=AssertionError("archive reopened")):
             self.assertEqual(rehearse(self.lab, grant)["state"], "APPLIED")
@@ -340,3 +350,184 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(self.lab.receipt(self.other.attempt_id))
         self.assertEqual(self.count("resolution_consumptions"),2)
         self.assertEqual(self.witness.actions,[])
+
+    def test_r45_slot_and_route_rewrite_cannot_rebind_archived_origin(self):
+        for revision in (C8,V769):
+            for field in ("cap","slot","policy","version"):
+                with self.subTest(revision=revision, field=field):
+                    self.fresh()
+                    old = historical(self.lab,revision=revision)
+                    archive = self.witness.archive[self.lab._root_id,old.attempt_id]
+                    route = old.store.get_run(old.run_id)["routing_snapshot"]
+                    slot = route["frozen_slots"]["slot:coder"]
+                    ck = old.read()[1]
+                    if field == "cap":
+                        slot["subscription_policy"]["max_in_flight"] = 2
+                        ck["allowance"]["max_in_flight"] = 2
+                    elif field == "slot":
+                        slot["family"] = "other"
+                    elif field == "policy":
+                        slot["subscription_policy"]["min_remaining_pct"] = 9
+                    else:
+                        route["schema_version"] = "routing_snapshot.v1"
+                    _, binding = archive.reconstruct(slot)
+                    ck["input"]["binding"] = binding
+                    with old.store.transaction() as db:
+                        db.execute("UPDATE runs SET routing_snapshot_json=?", (json.dumps(route),))
+                        db.execute("UPDATE model_invocations SET checkpoint=?, fingerprint=?",
+                                   (json.dumps(ck), digest([route,"synthetic:probe",None,None,ck["input"]])))
+                    self.lab.migrate()
+                    with self.assertRaisesRegex(Refused,"FROZEN_ROUTE_MISMATCH"):
+                        self.lab.review(old.attempt_id)
+                    self.assertEqual(self.count("resolution_consumptions"),0)
+                    self.assertIsNone(self.witness.pending)
+
+    def test_r45_even_pinned_route_requires_complete_historical_policy(self):
+        from gateforge.core.probe_origin import _verify_policy
+        old = historical(self.lab)
+        for field in ("min_remaining_pct","allow_paid_fallback","permission_profile","identity_policy",
+                      "execution_policy","billing_policy"):
+            slot = old.store.get_run(old.run_id)["routing_snapshot"]["frozen_slots"]["slot:coder"]
+            if field == "min_remaining_pct":
+                del slot["subscription_policy"][field]
+            elif field == "allow_paid_fallback":
+                slot["subscription_policy"][field] = True
+            else:
+                del slot[field]
+            with self.subTest(field=field), self.assertRaisesRegex(Refused,"HISTORICAL_POLICY_INVALID"):
+                _verify_policy(slot,"slot:coder")
+
+    def test_r06_time_jump_during_approval_is_retained_before_preflight(self):
+        grant = self.prepare()
+        initial = self.clock
+        samples = iter((initial, initial+200))
+        with patch("time.time",side_effect=lambda:next(samples, initial+200)), self.assertRaises(Refused):
+            rehearse(self.lab,grant)
+        self.assertEqual(self.witness.floors[self.lab._root_id], initial+200)
+        self.clock += 6
+        with self.assertRaisesRegex(Refused,"CLOCK_ROLLBACK"):
+            rehearse(self.lab,grant)
+        self.assertEqual(self.count("probe_grants"),0)
+        self.assertEqual(self.witness.actions,[])
+
+    def test_r06_expiration_at_simulated_action_cannot_be_rolled_back(self):
+        grant = self.prepare()
+        simulate = self.witness.simulate
+        original = self.clock
+
+        def expire(*args):
+            self.clock += 200
+            return simulate(*args)
+        with patch.object(self.witness,"simulate",side_effect=expire), self.assertRaises(Refused):
+            rehearse(self.lab,grant)
+        self.clock = original+2
+        with self.assertRaisesRegex(Refused,"CLOCK_ROLLBACK"):
+            rehearse(self.lab,grant)
+        self.assertEqual(self.witness.actions,[])
+        self.assertEqual(self.count("probe_grants"),0)
+
+    def test_r44_r51_lost_http_confirmation_leaves_durable_unknown(self):
+        for committed in (False,True):
+            with self.subTest(committed=committed):
+                self.fresh()
+                grant = self.prepare()
+                confirm = self.lab.confirm
+                lost = []
+                def interrupt(op):
+                    with self.lab._transaction() as db:
+                        stage = db.execute("SELECT stage FROM probe_steps WHERE operation_ref=?", (op,)).fetchone()[0]
+                    if stage == "HTTP":
+                        lost.append(op)
+                        if committed:
+                            confirm(op)
+                        raise OSError("ack lost")
+                    return confirm(op)
+                with patch.object(self.lab,"confirm",side_effect=interrupt), self.assertRaises(OSError):
+                    rehearse(self.lab,grant)
+                self.assertEqual(len(lost),1)
+                for _ in range(2):
+                    status = probe_index(self.root)[0][grant.plan.rid]
+                    self.assertEqual(status["transport_outcome"],"UNKNOWN")
+                    self.assertTrue(status["capacity_held"])
+                    with self.lab._transaction() as db:
+                        row = db.execute("SELECT checkpoint FROM model_invocations WHERE run_id=?",
+                                         (grant.plan.rid,)).fetchone()
+                        self.assertEqual(json.loads(row[0])["transport_outcome"],"UNKNOWN")
+                    confirm(lost[0])
+                self.assertEqual(self.count("wal_ops"),2)
+                self.assertEqual(self.count("probe_grants"),1)
+                self.assertEqual(self.count("receipts"),0)
+                with self.assertRaisesRegex(Refused,"SERIAL_USED"):
+                    rehearse(self.lab,grant)
+                self.assertEqual([x for _,x in self.witness.actions].count("HTTP"),1)
+
+    def test_r47_last_control_point_requires_both_pins_even_after_restart(self):
+        for point in ("METADATA","HTTP"):
+            for missing in ("views", "sealed_views", "custody", "all"):
+                with self.subTest(point=point,missing=missing):
+                    self.fresh()
+                    grant = self.prepare(sealed=True)
+                    simulate = self.witness.simulate
+                    seen = []
+                    def lose(*args):
+                        if args[3] == point:
+                            seen.append(point)
+                            for field in ("views","sealed_views","custody"):
+                                if missing in (field,"all"):
+                                    getattr(self.witness,field).clear()
+                        return simulate(*args)
+                    with patch.object(self.witness,"simulate",side_effect=lose), self.assertRaises(Refused):
+                        rehearse(self.lab,grant)
+                    self.assertEqual(seen,[point])
+                    self.assertNotIn(point,[p for _,p in self.witness.actions])
+                    self.assertNotIn("HTTP",[p for _,p in self.witness.actions])
+
+    def test_r47_changed_credential_requires_current_principal_and_workspace(self):
+        for mapping in ("missing","principal","workspace","revoked","valid"):
+            with self.subTest(mapping=mapping):
+                self.fresh()
+                self.prepare(sealed=True)
+                new = digest("second-credential")
+                grant = paired(self.lab,self.keys,self.anchor,account=new)
+                p = grant.plan
+                self.witness.mappings[p.native] = (p.workspace,new,p.runtime,p.binary)
+                if mapping != "missing":
+                    self.witness.identities[new,p.workspace] = (
+                        digest("other" if mapping == "principal" else "principal"),
+                        digest("foreign") if mapping == "workspace" else p.workspace)
+                if mapping == "revoked":
+                    simulate = self.witness.simulate
+                    def revoke(*args):
+                        del self.witness.identities[new,p.workspace]
+                        return simulate(*args)
+                    self.witness.simulate = revoke
+                with patch("gateforge.ops.inspection._native_evidence") as native_read:
+                    if mapping == "valid":
+                        self.assertEqual(rehearse(self.lab,grant)["state"],"APPLIED")
+                        self.assertEqual([p for _,p in self.witness.actions].count("HTTP"),1)
+                    else:
+                        with self.assertRaises(Refused):
+                            rehearse(self.lab,grant)
+                        self.assertEqual(self.witness.actions,[])
+                        self.assertEqual(self.count("probe_grants"),0)
+                    native_read.assert_not_called()
+
+    def test_r50_risk_serial_is_shared_in_both_directions(self):
+        from gateforge.core.resolution import RISK
+        grant = self.prepare(sibling=True)
+        rehearse(self.lab,grant)
+        req = proposal(self.lab.review(self.other.attempt_id),self.keys,RISK)
+        with patch.object(self.witness,"reserve",wraps=self.witness.reserve) as reserve:
+            for serial in (grant.permit.serial,grant.limit.serial):
+                risk = self.keys.sign(req.risk.purpose,req.risk.subject,serial=serial)
+                with self.assertRaisesRegex(Refused,"APPROVAL_ALREADY_USED"):
+                    self.lab.seal(replace(req,risk=risk))
+            reserve.assert_not_called()
+        self.lab.seal(req)
+        before = list(self.witness.actions)
+        for key in ("permit_serial","limit_serial"):
+            duplicate = paired(self.lab,self.keys,self.anchor,**{key:req.risk.serial})
+            with self.assertRaisesRegex(Refused,"SERIAL_USED"):
+                rehearse(self.lab,duplicate)
+        self.assertEqual(self.witness.actions,before)
+        self.assertIsNone(self.witness.pending)

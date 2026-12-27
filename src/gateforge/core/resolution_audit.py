@@ -153,4 +153,11 @@ def static_index(db):
             "action": "CLOSED" if closed else "MANUAL_REQUIRED",
             "hold_reason": None if closed else ("PENDING_CONFIRM" if kind == "PENDING_CONFIRM" else stage),
         }
+        if stage in ("HTTP", "UNKNOWN"):
+            result[rid]["transport_outcome"] = "UNKNOWN"
+            result[rid]["hold_reason"] = "TRANSPORT_OUTCOME_UNKNOWN"
+        elif stage == "NOT_HANDED_OFF":
+            result[rid]["transport_outcome"] = stage
+        elif stage in ("RESULT", "APPLIED"):
+            result[rid]["transport_outcome"] = "RECEIPT_VERIFIED"
     return result

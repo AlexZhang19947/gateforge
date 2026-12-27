@@ -34,13 +34,14 @@ def _transfer(lab):
     # inherited interpreter lock crosses the process boundary.
     child = copy(lab)
     child._witness = copy(lab._witness)
-    del child._tmp, child._migration, child._access, child._step, child._witness.lock
+    del child._tmp, child._migration, child._access, child._step, child._witness.lock, child._witness.clock_lock
     return child
 
 
 def _open(lab):
     lab._migration, lab._access, lab._step = Lock(), Lock(), Lock()
     lab._witness.lock = RLock()
+    lab._witness.clock_lock = RLock()
     lab._owned()
 
 

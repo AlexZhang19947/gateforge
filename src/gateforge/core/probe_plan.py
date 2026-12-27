@@ -17,6 +17,7 @@ class ProbePlan:
     root: str
     build: str
     anchor: str
+    custody: str
     project: str
     workspace: str
     account: str
@@ -48,9 +49,9 @@ class PairedGrant:
         p = self.plan
         require(type(p) is ProbePlan and (p.root, p.build) == (lab._root_id, lab._build), "SCOPE_MISMATCH")
         for key, value in asdict(p).items():
-            if key not in ("generation", "cap", "runtime"):
+            if key not in ("generation", "cap", "runtime", "custody"):
                 reference(value)
-        require(number(p.generation) > 0 and 1 <= number(p.cap) <= 32
+        require(p.custody in ("CLEAN_NATIVE","SEALED_NATIVE") and number(p.generation) > 0 and 1 <= number(p.cap) <= 32
                 and isinstance(p.runtime, str) and re.fullmatch("[a-z0-9_-]{1,64}", p.runtime))
         limit_ref = validate_approval(self.limit, "LIMIT_PROOF", p.ref, lab._verifier, now)
         validate_approval(self.permit, "NEW_PROBE", digest([p.ref, limit_ref]), lab._verifier, now)
@@ -88,7 +89,7 @@ def eligible(db, grant, controller, previous):
     seals = sealed_index(db)
     anchor = db.execute("SELECT * FROM invocation_resolutions WHERE operation_ref=?", (p.anchor,)).fetchone()
     require(anchor and seals[anchor["run_id"]]["audit_state"] == "CONFIRMED"
-            and anchor["generation"] == p.generation, "ANCHOR_UNAVAILABLE")
+            and anchor["custody"] == p.custody and anchor["generation"] == p.generation, "ANCHOR_UNAVAILABLE")
     require(min(grant.limit.issued_at, grant.permit.issued_at) > anchor["committed_at"], "OLD_AUTHORITY")
     serials = (p.permit_serial, p.limit_serial)
     if not previous:
@@ -125,10 +126,12 @@ def eligible(db, grant, controller, previous):
             require(rid == anchor["run_id"] and historical["custody"] == "CLEAN_NATIVE", "NATIVE_SCOPE_CONFLICT")
         if rid == anchor["run_id"]:
             policy = policies[0]
-            require((policy["workspace_ref"], policy["account_ref"]) == (p.workspace, p.account)
-                    and (anchor["custody"] != "SEALED_NATIVE" or
-                         (policy["runtime_id"] != p.runtime and anchor["native_ref"] != p.native)),
-                    "SCOPE_MISMATCH")
+            # B can rotate credentials only with continuous, independent
+            # principal mapping at each witness handoff. A retains the exact ID.
+            require(policy["workspace_ref"] == p.workspace and
+                    ((anchor["custody"] == "CLEAN_NATIVE" and policy["account_ref"] == p.account)
+                     or (anchor["custody"] == "SEALED_NATIVE" and policy["runtime_id"] != p.runtime
+                         and anchor["native_ref"] != p.native)), "SCOPE_MISMATCH")
             cap = min(cap, policy["max_in_flight"])
             matched = True
         if rid == p.rid:
@@ -145,10 +148,10 @@ def eligible(db, grant, controller, previous):
             if policy["workspace_ref"] != p.workspace:
                 require(not same_native, "NATIVE_SCOPE_CONFLICT")
                 continue
-            require(policy["account_ref"] == p.account, "SCOPE_MISMATCH")
             # Other unresolved rows never acquire an exemption through this seal.
             if rid == anchor["run_id"]:
                 continue
+            require(policy["account_ref"] == p.account, "SCOPE_MISMATCH")
             require(row and not same_native and state != "UNKNOWN", "SCOPE_HELD")
             cap = min(cap, policy["max_in_flight"])
             peers.add(row['controller'])

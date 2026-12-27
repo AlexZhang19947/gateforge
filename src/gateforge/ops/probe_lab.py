@@ -62,19 +62,30 @@ def _verified_response(plan, transport, replies):
 
 
 def _advance(db, p, stage, now, response):
-    if stage in ("PRIMARY", "HTTP_READY", "HTTP", "NOT_HANDED_OFF"):
-        return  # Distinct handoffs, not extra model invocations.
-    before = {"DISPATCHED": "PREPARED", "RESULT": "DISPATCHED", "UNKNOWN": "DISPATCHED", "APPLIED": "RESULT"}
+    if stage in ("PRIMARY", "HTTP_READY", "NOT_HANDED_OFF"):
+        return
+    before = {"DISPATCHED": "PREPARED", "HTTP": "DISPATCHED", "RESULT": "DISPATCHED",
+              "UNKNOWN": "DISPATCHED", "APPLIED": "RESULT"}
     row = db.execute("SELECT * FROM model_invocations WHERE run_id=?", (p.rid,)).fetchone()
     require(row and row["state"] == before[stage], "INVALID_STEP")
     data = json.loads(row["checkpoint"])
     aid, request = row["attempt_id"], row["request_id"]
+    if stage == "HTTP":
+        # Bind the unknown outcome to the snapshot before confirmation.
+        # A transport acknowledgement alone cannot certify a model reply.
+        data["transport_outcome"] = "UNKNOWN"
+        require(db.execute("UPDATE model_invocations SET checkpoint=? WHERE attempt_id=? "
+                           "AND state='DISPATCHED' AND owner_epoch=1", (json.dumps(data), aid)).rowcount == 1)
+        return
     if stage == "DISPATCHED":
         data.update(started_ns=time.time_ns(), allowance={"workspace_ref": p.workspace, "max_in_flight": p.cap})
     elif stage in ("RESULT", "UNKNOWN"):
         data["wall_ms"] = (time.time_ns()-data["started_ns"]) // 1_000_000
+        if stage == "UNKNOWN":
+            data["transport_outcome"] = "UNKNOWN"
         if stage == "RESULT":
-            require(response, "MISSING_RECEIPT")
+            require(response and data.get("transport_outcome") == "UNKNOWN", "MISSING_RECEIPT")
+            data["transport_outcome"] = "RECEIPT_VERIFIED"
             data["verification"] = {"invocation_id": aid, "request_id": request, "declared_model": _MODEL,
                                     "requested_variant": "high", "identity_status": "VERIFIED", "verified": True,
                                     "completed": True, "source": "simulated_probe",
@@ -96,15 +107,16 @@ class _Controller:
         require(type(lab) is OfflineLedger and type(grant) is PairedGrant)
         self.lab, self.grant = lab, grant
         self.controller = secrets.token_hex(32)
-        lab._observe_time()
-        self.started, self.tick = time.time(), time.monotonic()
-        self.deadline = grant.verify(lab, int(self.started))
+        self.started, self.tick = lab._observe_time(), time.monotonic()
+        self.deadline = grant.verify(lab, self.started)
         self.previous = None
         self.response = self.transport = None
 
     def _fresh(self):
-        require(self.started <= time.time() < self.deadline
-                and 0 <= time.monotonic()-self.tick < self.deadline-self.started, "APPROVAL_EXPIRED")
+        now = self.lab._observe_time()
+        require(self.started <= now < self.deadline and 0 <= time.monotonic()-self.tick < self.deadline-self.started,
+                "APPROVAL_EXPIRED")
+        return now
 
     def _state(self, db):
         head = _chain(db, self.lab._root_id)[-1]
@@ -162,10 +174,12 @@ class _Controller:
                     _prepare(db, p, now)
                 else:
                     _advance(db, p, stage, now, self.response)
-                _record_step(db, p, stage, op, ticket, head, int(time.time()))
+                _record_step(db, p, stage, op, ticket, head, self._fresh())
                 self._fresh()
-            lab.confirm(op)
+            # Local durability can precede a lost acknowledgement. Eligibility
+            # still requires the independent confirmation before the next action.
             self.previous = stage
+            lab.confirm(op)
 
 
 def _record_step(db, plan, stage, op, ticket, head, stamp):

@@ -27,6 +27,7 @@ class CustodyView:
     session: str
     snapshot: str
     account: str
+    principal: str
     workspace: str
     generation: int
     observed: int
@@ -37,7 +38,7 @@ class CustodyView:
         return digest(["custody-view.v1", asdict(self)])
 
     def check(self, root, attempt, now):
-        for value in (self.holder, self.native, self.session, self.snapshot, self.account, self.workspace):
+        for value in (self.holder, self.native, self.session, self.snapshot, self.account, self.principal, self.workspace):
             reference(value)
         require(self.root == root and self.attempt == attempt and number(self.generation) > 0
                 and number(self.observed) <= now < number(self.expires) <= self.observed + 300,
@@ -50,6 +51,21 @@ class Candidate:
     session: str
     model: str
     effort: str
+
+
+def _verify_policy(slot, role):
+    # These two writers share the same compiler. Rebuild from the retained
+    # fields alone. Missing defaults in a supposedly frozen slot must fail.
+    from gateforge.routing.policy import RoutingPolicyError, build_frozen_routing_snapshot
+    try:
+        pool = {k:slot[k] for k in ("provider", "family", "engine", "subscription_policy")}
+        spec = {k:slot[k] for k in ("pool", "effort", "model")}
+        frozen = build_frozen_routing_snapshot(
+            models_cfg={"pools":{spec["pool"]:pool}, "slots":{role:spec}},
+            profile={"project_id":"offline", "data_tier":"public"}, track="standard")
+        require(digest(frozen["frozen_slots"][role]) == digest(slot), "HISTORICAL_POLICY_INVALID")
+    except (RoutingPolicyError, KeyError, TypeError, AttributeError):
+        require(False, "HISTORICAL_POLICY_INVALID")
 
 
 @dataclass(frozen=True)
@@ -72,6 +88,9 @@ class Origin:
     unique_roots: int
     view: CustodyView
     candidates: tuple[Candidate, ...]
+    slot_ref: str
+    route_ref: str
+    original_binding: str
 
     @property
     def ref(self):
@@ -108,7 +127,11 @@ class Origin:
         return "probe_" + suffix, binding
 
     def verify(self, subject, slot, root, now):
+        require(subject.frozen_route and self.route_ref == subject.route_ref and self.slot_ref == digest(slot),
+                "FROZEN_ROUTE_MISMATCH")
+        _verify_policy(slot, subject.role)
         run, binding = self.reconstruct(slot)
+        require(binding == self.original_binding, "ORIGIN_MISMATCH")
         require(subject.epoch == 1 and slot["model"] == "opencode-go/deepseek-v4.1-flash"
                 and (subject.run, subject.binding, subject.project_ref, subject.request)
                 == (run, binding, digest(self.project), self.request), "ORIGIN_MISMATCH")

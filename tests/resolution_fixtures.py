@@ -36,6 +36,7 @@ class Authorities:
 class Witness:
     def __init__(self):
         self.lock = RLock()
+        self.clock_lock = RLock()
         self.head = self.pending = self.last = None
         self.online = True
         self._old_controller = False
@@ -59,6 +60,9 @@ class Witness:
         self.views = {}
         self.ended = set()
         self.sealed_views = {}
+        self.custody = {}
+        # The old connection and the new one need independent provider mappings.
+        self.identities = {}
 
     def pin(self, root, attempt, origin_ref, operation, custody):
         key = (root, attempt)
@@ -67,9 +71,10 @@ class Witness:
             history = self.archive.get(key)
             return (self.online and history is not None and history.ref == self.origins.get(key) == origin_ref
                     and self.views.get(key) == history.view)
-        if custody == "SEALED_NATIVE":
-            with self.lock:
-                require(intact(), "ORIGIN_UNVERIFIED")
+        with self.lock:
+            require(intact(), "ORIGIN_UNVERIFIED")
+            self.custody[operation] = custody
+            if custody == "SEALED_NATIVE":
                 self.sealed_views[operation] = (key, self.views[key])
         return intact
 
@@ -84,24 +89,28 @@ class Witness:
     def view(self, root, attempt):
         with self.lock:
             view = self.views.get((root, attempt))
-            require(self._intact() and view and view.generation == self.generation, "CUSTODY_LOST")
+            require(self._intact() and view and view.generation == self.generation
+                    and self.identities.get((view.account, view.workspace)) == (view.principal, view.workspace),
+                    "CUSTODY_LOST")
             return view
 
     def observe_time(self, root, stamp):
-        with self.lock:
+        with self.clock_lock:
             require(self.online, "WITNESS_UNAVAILABLE")
             floor = max(self.floors.get(root, 0), stamp)
             self.floors[root] = floor
             return floor
 
-    def _timely(self, root):
+    def _now(self, root):
         now = int(time.time())
-        return self.observe_time(root, now) == now
+        require(self.observe_time(root, now) == now, "CLOCK_ROLLBACK")
+        return now
 
     @contextmanager
     def session(self, plan, controller, deadline):
         with self.lock:
-            require(self._timely(plan.root), "CLOCK_ROLLBACK")
+            now = self._now(plan.root)
+            require(now < deadline, "APPROVAL_EXPIRED")
             keys = {plan.native, plan.runtime, plan.permit_serial, plan.limit_serial}
             require(self._intact() and plan.anchor not in self.stops, "WITNESS_UNAVAILABLE")
             require(all(not keys.intersection(other[0]) for other in self.sessions.values()), "SCOPE_BUSY")
@@ -109,7 +118,7 @@ class Witness:
             require(self.mappings.get(plan.native) == (plan.workspace,plan.account,plan.runtime,plan.binary),
                     "UNTRUSTED_NATIVE")
             self.used_sessions.add(controller)
-            self.sessions[controller] = (keys, plan, deadline, time.monotonic(), time.time())
+            self.sessions[controller] = (keys, plan, deadline, time.monotonic(), now)
         try:
             yield
         finally:
@@ -121,13 +130,25 @@ class Witness:
         if controller not in self.sessions or controller in self.ended:
             return False
         _, plan, deadline, tick, started = self.sessions[controller]
-        if plan.anchor in self.sealed_views:
-            key, view = self.sealed_views[plan.anchor]
-            if (self.views.get(key) != view or not view.observed <= time.time() < view.expires
-                    or view.native == plan.native or (plan.account, plan.workspace) != (view.account, view.workspace)):
+        now = self._now(plan.root)
+        custody = self.custody.get(plan.anchor)
+        if custody != plan.custody:
+            return False
+        if custody == "SEALED_NATIVE":
+            pinned = self.sealed_views.get(plan.anchor)
+            if not pinned:
                 return False
-        return (self._timely(plan.root) and (expected is None or expected == plan) and plan.anchor not in self.stops
-                and self.generation == plan.generation and started <= time.time() < deadline
+            key, view = pinned
+            principal = (view.principal, view.workspace)
+            if (self.views.get(key) != view or not view.observed <= now < view.expires
+                    or view.native == plan.native or view.workspace != plan.workspace
+                    or self.identities.get((view.account, view.workspace)) != principal
+                    or self.identities.get((plan.account, plan.workspace)) != principal):
+                return False
+        elif custody != "CLEAN_NATIVE" or plan.anchor in self.sealed_views:
+            return False
+        return ((expected is None or expected == plan) and plan.anchor not in self.stops
+                and self.generation == plan.generation and started <= now < deadline
                 and 0 <= time.monotonic()-tick < deadline-started
                 and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary))
 
@@ -142,7 +163,7 @@ class Witness:
             require(stage in previous and self.committed.get(controller) == previous[stage], "INVALID_STEP")
             trail = self.controllers.get(controller)
             require(self.current(plan.root, head) and self._held(controller, plan)
-                    and time.time() < deadline and trail and trail[0] == plan.ref
+                    and deadline == self.sessions[controller][2] and trail and trail[0] == plan.ref
                     and len(trail[1]) == counts[stage]
                     and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary),
                     "CONTROL_LOST")
@@ -155,7 +176,7 @@ class Witness:
         with self.lock:
             require(self._held(controller, plan)
                     and self.current(plan.root, head) and self.generation == plan.generation
-                    and time.time() < deadline, "CONTROL_LOST")
+                    and deadline == self.sessions[controller][2], "CONTROL_LOST")
             require(all(self._held(peer) for peer in peers), "ORPHANED_PROBE")
             stages = {"METADATA":None, "CATALOG":None, "QUOTA":None, "FIXED_TITLE":"DISPATCHED",
                       "PRIMARY":"PRIMARY", "HTTP":"HTTP_READY", "READBACK":"HTTP", "REAPED":"HTTP"}
@@ -228,7 +249,7 @@ class Witness:
             require(self.head is None or self._intact(), "GENERATION_MISMATCH")
             expected = 0 if self.head is None else self.generation
             require(self.pending is None and generation == expected, "GENERATION_MISMATCH")
-            require(self._timely(root), "CLOCK_ROLLBACK")
+            self._now(root)
             self.reserved_generation = self.generation
             ticket = secrets.token_hex(32)
             self.pending = (root, ticket, operation)
@@ -241,7 +262,8 @@ class Witness:
         with self.lock:
             def valid():
                 step = self.transitions.get(operation)
-                return (self._intact() and self._timely(root) and self.pending == (root, ticket, operation)
+                self._now(root)
+                return (self._intact() and self.pending == (root, ticket, operation)
                         and (not step or (self._held(step[0]) and all(self._held(peer) for peer in step[2])))
                         and generation == (0 if self.head is None else self.generation))
             require(valid(), "CUSTODY_LOST")
@@ -331,6 +353,7 @@ def proposal(subject, authorities, decision=NOT_SENT, **changes):
 def paired(lab, keys, anchor, **changes):
     from gateforge.core.probe_plan import ProbePlan, PairedGrant
     facts = dict(root=lab._root_id, build=lab._build, anchor=anchor, project=digest("project"),
+                 custody=lab._witness.custody.get(anchor,"CLEAN_NATIVE"),
                  account="b"*64, workspace="a"*64, runtime="new", native=digest("new"), binary=digest("version"),
                  generation=1, cap=1, permit_serial=secrets.token_hex(32), limit_serial=secrets.token_hex(32))
     plan = ProbePlan(**{**facts, **changes})
@@ -349,9 +372,16 @@ def historical(lab, *, revision=None, project="PRIVATE_MARKER", workspace="a"*64
 
     store = LegacyStore(lab.fixture.db_path)
     account = "b"*64
-    policy = dict(account_ref=account, workspace_ref=workspace, runtime_id=runtime, max_in_flight=cap)
-    slot = dict(model="opencode-go/deepseek-v4.1-flash", provider_id="opencode-go",
-                model_id="deepseek-v4.1-flash", effort="high", subscription_policy=policy)
+    from gateforge.routing.policy import build_frozen_routing_snapshot
+    policy = dict(account_ref=account, workspace_ref=workspace, runtime_id=runtime, max_in_flight=cap,
+                  min_remaining_pct=1, required_provider="opencode-go", allow_paid_fallback=False,
+                  billing_mode="subscription_only")
+    route = build_frozen_routing_snapshot(
+        models_cfg={"pools":{"go":{"provider":"opencode-go","family":"deepseek","engine":"cli",
+                                   "subscription_policy":policy}},
+                    "slots":{"slot:coder":{"pool":"go","model":"opencode-go/deepseek-v4.1-flash","effort":"high"}}},
+        profile={"project_id":project,"data_tier":"public"}, track="standard")
+    slot = route["frozen_slots"]["slot:coder"]
     binary, directory = "/fixture/program", "/fixture/go/" + runtime
     device, inode = 7, 1 + int(digest([project, runtime])[:10], 16)
     binary_hash = digest("fixture-binary")
@@ -366,7 +396,7 @@ def historical(lab, *, revision=None, project="PRIVATE_MARKER", workspace="a"*64
     suffix = identity if rev == C8 else digest(["go-probe-v1", project, account, workspace, checked])
     run = store.create_run(run_id="probe_"+suffix, project_id=project, repo_id="synthetic:probe",
                            phase="IMPLEMENT", status="RUNNING", track="standard",
-                           routing_snapshot={"frozen_slots": {"slot:coder": slot}})
+                           routing_snapshot=route)
     attempt = Attempt.prepare(store, run, "slot:coder", {"binding":identity}, lambda conn: None)
     attempt.advance("PREPARED", "DISPATCHED")
     attempt.advance("DISPATCHED", "UNKNOWN")
@@ -374,13 +404,14 @@ def historical(lab, *, revision=None, project="PRIVATE_MARKER", workspace="a"*64
     session, snapshot = secrets.token_hex(32), secrets.token_hex(32)
     observed = max(stamp//1000, int(time.time()))
     view = CustodyView(lab._root_id, attempt.attempt_id, digest("custodian"), digest(["native.v1", device, inode]),
-                       session, snapshot, account, workspace, 1, observed, observed+300)
+                       session, snapshot, account, digest("principal"), workspace, 1, observed, observed+300)
     rows = tuple(Candidate(digest(["req", i]), session if i >= neighbors else digest(["other", i]),
                            slot["model"], "high") for i in range(matches+neighbors))
     claim = hashlib.sha256(rev.encode()).hexdigest() if rev == C8 else None
     history = Origin(rev, claim, project, directory, device, inode, binary, binary_hash, json.dumps(proof), plugin,
-                     attempt.request_id, stamp, session, snapshot, 1, view, rows)
+                     attempt.request_id, stamp, session, snapshot, 1, view, rows, digest(slot), digest(route), identity)
     key = (lab._root_id, attempt.attempt_id)
+    lab._witness.identities[(account, workspace)] = (view.principal, workspace)
     lab._witness.archive[key] = history
     lab._witness.origins[key] = history.ref
     lab._witness.views[key] = view

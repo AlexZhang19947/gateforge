@@ -403,3 +403,10 @@ controller can record `NOT_HANDED_OFF`. An uncertain handoff or missing
 response leaves the attempt held as `UNKNOWN`. If the witness is unreachable,
 local negative evidence remains unconfirmed. Never retry a transport or
 clear an unmatched reservation to repair the audit.
+
+For a changed credential, the simulation must independently map both
+credential references to the same provider principal and workspace at each
+handoff. The redacted view is pinned to its original interval. Renewal is
+unsupported and expiry blocks further actions. A pending transport audit
+retains `transport_outcome=UNKNOWN` across confirmation recovery until a
+verified receipt arrives within the original uninterrupted execution.

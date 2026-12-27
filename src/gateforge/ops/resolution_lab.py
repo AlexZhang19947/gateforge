@@ -40,12 +40,12 @@ class Witness(Protocol):
     Commit is idempotent only for the exact same operation and head.
     """
     def origin(self, root: str, attempt: str) -> Origin: ...
-    def pin(self, root: str, attempt: str, origin_ref: str) -> Callable[[], bool]:
+    def pin(self, root: str, attempt: str, origin_ref: str, operation: str, custody: str) -> Callable[[], bool]:
         """Return a local validity check under the same exclusion as protect()."""
         ...
     def view(self, root: str, attempt: str) -> CustodyView: ...
     def observe_time(self, root: str, stamp: int) -> int:
-        """Atomically advance and return the independent, non-decreasing time floor."""
+        """Atomic local witness clock read. Must never block on a service or acquire a DB handle."""
         ...
     def session(self, plan, controller: str, deadline: int) -> ContextManager[None]: ...
     def close_transport(self, plan, controller: str) -> str:
@@ -243,7 +243,7 @@ class OfflineLedger:
         with self._protected_transaction(ticket, op, 0, version=1) as db:
             backup = self._backup()
             _install(db, self, backup)
-            now = int(time.time())
+            now = self._observe_time()
             first = _event(self._root_id, 1, op, "MIGRATED", backup, now)
             _append(db, first)
             _append(db, _event(first[-1], 2, op, "PENDING_CONFIRM", ticket, now))
@@ -394,14 +394,14 @@ class OfflineLedger:
             actual, slot = target(db, subject.attempt, self._root_id, self._build)
             require(intact() is True and history.verify(actual, slot, self._root_id, now) == subject,
                     "STALE_TARGET")
-            stamp = int(time.time())
+            stamp = self._observe_time()
             elapsed = time.monotonic() - tick
             require(now <= stamp < deadline and 0 <= elapsed < deadline-now, "APPROVAL_EXPIRED")
             history.view.check(self._root_id, subject.attempt, stamp)
             self._seal_tx(db, request, facts, op, ticket, head, stamp)
             require(intact() is True, "CUSTODY_LOST")
             deadline = min(deadline, history.view.expires)
-            require(stamp <= time.time() < deadline and elapsed <= time.monotonic()-tick < deadline-now,
+            require(stamp <= self._observe_time() < deadline and elapsed <= time.monotonic()-tick < deadline-now,
                     "APPROVAL_EXPIRED")
         self.confirm(op)
         return self.receipt(subject.attempt)
