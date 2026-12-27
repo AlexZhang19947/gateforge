@@ -277,14 +277,21 @@ class BusinessGuards(unittest.TestCase):
         from types import SimpleNamespace
         self.business()
         platform=SimpleNamespace(name="nt")
-        with patch("gateforge.core.snapshot.os",platform),patch("gateforge.ops.inspection.os",platform):
+        with patch("gateforge.core.snapshot.os",platform), patch("gateforge.ops.inspection.os",platform), \
+             patch("gateforge.routing.quota.os",platform), \
+             patch.object(ControlPlaneStore,"_connect",side_effect=AssertionError("live connection")):
             check_unscoped_launch(self.root)
             self.assertEqual(probe_index(self.root),({},1))
-            seed_ledger(self.root)
+        seed_ledger(self.root)
+        before={p:p.read_bytes() for p in self.root.iterdir()}
+        with patch("gateforge.core.snapshot.os",platform), patch("gateforge.ops.inspection.os",platform), \
+             patch("gateforge.routing.quota.os",platform), \
+             patch.object(ControlPlaneStore,"_connect",side_effect=AssertionError("live connection")):
             with self.assertRaises(TransitionError):
                 probe_index(self.root)
             with self.assertRaises(TransitionError):
                 check_unscoped_launch(self.root)
+        self.assertEqual(before,{p:p.read_bytes() for p in self.root.iterdir()})
 
     def test_no_recovery_claim_or_callback_in_a_mixed_root(self):
         from gateforge.ops.orchestrator import resume_run_pipeline
@@ -462,3 +469,125 @@ class BusinessGuards(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM locks").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0],0)
+
+    def test_untrusted_empty_root_denied_without_chmod_or_lock(self):
+        self.root.mkdir(mode=0o700)
+        self.root.chmod(0o775)
+        with self.assertRaisesRegex(TransitionError,"GO_SCOPE_UNVERIFIED"):
+            check_unscoped_launch(self.root)
+        self.assertEqual(self.root.stat().st_mode&0o777,0o775)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_replaced_business_file_cannot_invoke_old_callbacks(self):
+        from gateforge.ops import inspection
+        self.business()
+        other=ControlPlaneStore(self.root/"alternate.db")
+        inventory=inspection.inventory
+        def swap(*args,**kwargs):
+            view=inventory(*args,**kwargs)
+            os.replace(other.db_path,self.db)
+            return view
+        callback=Mock(side_effect=AssertionError)
+        with patch.object(inspection,"inventory",side_effect=swap):
+            view=reconcile_runs_readonly(state_root=self.root,worktree_inspector=callback,
+                                         pid_alive_fn=callback,external_probe_fn=callback)
+        self.assertEqual(view["scope"],"STATIC_ONLY")
+        callback.assert_not_called()
+
+    def test_discussion_rechecks_after_factory_and_between_participants(self):
+        from gateforge.ops.discuss import run_discuss
+        for phase in ("factory","first"):
+            root=self.root/phase
+            adapter=Mock()
+            def factory(participant):
+                if phase=="factory":
+                    seed_ledger(root)
+                return adapter
+            def respond(**kwargs):
+                seed_ledger(root)
+                return {"actual_model":"demo","exit_code":0,"stdout":"{}","stderr":""}
+            adapter.invoke.side_effect=respond
+            with self.assertRaisesRegex(TransitionError,"GO_ALLOWANCE_UNRESOLVED"):
+                run_discuss(topic="offline",state_root=root,
+                            participants=[{"model":"demo","id":str(i)} for i in range(2)],adapter_factory=factory)
+            self.assertEqual(adapter.invoke.call_count,int(phase=="first"))
+
+    def test_no_git_or_checks_after_late_unknown(self):
+        from test_batch3_drive_and_crossproof import _setup_workspace, _StubCoderAdapter
+        from gateforge.ops.orchestrator import run_delivery_pipeline
+        from gateforge.ops.usage import usage_report
+        from dataclasses import replace
+        _,cfg,state,_,_=_setup_workspace(self.root.parent)
+        def invoke(**kwargs):
+            result=_StubCoderAdapter().invoke(**kwargs)
+            seed_ledger(state)
+            return replace(result,usage={"input_tokens":7})
+        adapter=Mock()
+        adapter.invoke.side_effect=invoke
+        effects=Mock(side_effect=AssertionError("external action after lost admission"))
+        with patch("gateforge.ops.orchestrator._freeze_output",effects), \
+             patch("gateforge.ops.orchestrator.run_local_checks",effects), \
+             self.assertRaisesRegex(TransitionError,"GO_ALLOWANCE_UNRESOLVED"):
+            run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="test",run_id="late",
+                                  state_root=state,config_root=cfg,adapter_override=adapter)
+        effects.assert_not_called()
+        reported=usage_report(state,"late")
+        self.assertEqual(reported["attempts"][0]["state"],"UNKNOWN")
+        self.assertEqual(reported["observed"]["tokens"]["input"],7)
+
+    def test_issue_comment_read_cannot_authorize_later_post(self):
+        from gateforge.ops.issue_sync import claim_github_issue
+        from gateforge.adapters.integrations.github import GitHubClient
+        store=self.business()
+        client=GitHubClient(token="synthetic")
+        client.get_issue=Mock(return_value={"assignees":[{"login":"demo"}],"labels":[]})
+        client.get_authenticated_login=Mock(return_value="demo")
+        def request(method,*args):
+            self.assertEqual(method,"GET")
+            seed_ledger(self.root)
+            return []
+        client._request=Mock(side_effect=request)
+        with self.assertRaisesRegex(TransitionError,"GO_ALLOWANCE_UNRESOLVED"):
+            claim_github_issue(store=store,run_id="business",owner_epoch=1,repo_id="github:org/sample",
+                               issue_number=1,branch_name="topic",base_branch="main",
+                               profile={"integrations":{"github":{"enabled":True}}},client=client)
+        self.assertEqual(client._request.call_count,1)
+
+    def test_issue_assignment_then_cancel_stops_remaining_writes(self):
+        from gateforge.ops.issue_sync import claim_github_issue
+        store=self.business()
+        client=Mock()
+        client.get_issue.return_value={"assignees":[],"labels":[]}
+        client.get_authenticated_login.return_value="demo"
+        client.add_assignees.side_effect=lambda *args:RunStateMachine(store).abort("business",1)
+        with self.assertRaises(EpochConflictError):
+            claim_github_issue(store=store,run_id="business",owner_epoch=1,repo_id="github:org/sample",
+                               issue_number=1,branch_name="topic",base_branch="main",
+                               profile={"integrations":{"github":{"enabled":True,"in_progress_label":"busy"}}},
+                               client=client)
+        client.add_assignees.assert_called_once()
+        client.add_labels.assert_not_called()
+        client.upsert_idempotent_issue_linkback.assert_not_called()
+        self.assertEqual(ExternalWAL(store).list_ops("business")[0]["state"],"DISPATCHED")
+
+    def test_unavailable_or_changed_scope_preserves_fallback_budget(self):
+        from gateforge.routing.policy import PoolSwitchDeniedError,evaluate_and_record_pool_switch
+        from gateforge.adapters.orca_host import OrcaHostAdapter
+        fallback=dict(pool="backup",provider="orca",engine="cli",model="demo",effort="high")
+        store=self.business(slot=dict(pool="primary",provider="openai",model="demo",fallback_pools=[fallback]))
+        original=store.get_run("business")["routing_snapshot"]
+        missing=OrcaHostAdapter(binary="offline-missing",which_fn=lambda name:"orca" if name=="orca" else None)
+        broken=Mock()
+        broken.is_available.side_effect=OSError
+        drift=Mock()
+        def change():
+            seed_ledger(self.root)
+            return True
+        drift.is_available.side_effect=change
+        for target in (missing,broken,drift):
+            with self.assertRaises(PoolSwitchDeniedError):
+                evaluate_and_record_pool_switch(store=store,run_id="business",owner_epoch=1,slot_name="slot:coder",
+                    phase="IMPLEMENT",candidate_id=None,failure_reason="timeout",original_executor_stopped=True,
+                    partial_changed_files=[],expected_slot=fallback,prepared_adapter=target)
+            self.assertEqual(store.get_run("business")["routing_snapshot"],original)
+        drift.is_available.assert_called_once()

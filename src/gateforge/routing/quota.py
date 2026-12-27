@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import time
+import os
 from typing import Any, Callable
 
 from gateforge.core.store import ControlPlaneStore, utc_now_iso
@@ -119,7 +120,7 @@ def independent_slot(slot):
         return False
 
 
-def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
+def require_capacity(conn, policy: dict, *, owner=None, preparing=None, returning=None) -> None:
     """Check the frozen route as well as the checkpoint, including legacy rows."""
     import json
     import re
@@ -169,6 +170,10 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
             checkpoint = json.loads(raw, object_pairs_hook=unique_fields)
             scope = checkpoint.get("allowance")
             frozen = slot.get("subscription_policy")
+            if (external and returning is not None and state == "DISPATCHED" and repo != "synthetic:probe"
+                    and not rid.startswith("probe_") and aid == returning.attempt_id and rid == returning.run_id
+                    and request == returning.request_id and epoch == current == returning.epoch):
+                continue  # Only this exact delivery result can be recorded.
             if scope is None and repo != "synthetic:probe" and not rid.startswith("probe_") and independent_slot(slot):
                 continue
             if (not frozen or not scope or not re.fullmatch("[a-z0-9_-]{1,64}", frozen.get("runtime_id", ""))
@@ -205,7 +210,6 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
 
 def check_unscoped_preview(state_root):
     """Use a pinned read for issue lookups. Never create SQLite sidecars."""
-    import os
     import sqlite3
     from gateforge.core.fsm import TransitionError
     from gateforge.ops.inspection import ledger_snapshot
@@ -249,10 +253,17 @@ def _check_path(path, policy, *, owner, allow_missing):
 
     import sqlite3
     from gateforge.core.fsm import TransitionError
-    import os
     from gateforge.core.snapshot import ledger_path, portable_business_reader
 
     if not path.exists() and not path.is_symlink() and allow_missing:
+        if os.name == "posix":
+            import stat
+            try:
+                parent = path.parent.lstat()
+            except FileNotFoundError:
+                return
+            if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+                raise TransitionError("GO_SCOPE_UNVERIFIED")
         return
     try:
         path = ledger_path(path)

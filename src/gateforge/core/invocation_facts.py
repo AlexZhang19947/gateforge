@@ -44,6 +44,9 @@ def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
     proof = ck["verification"]
     policy = slot["subscription_policy"]
     binding = ck["input"]["binding"]
+    if (ck.get("diagnostic") or proof.get("diagnostic") or (proof.get("runtime") or {}).get("diagnostic")
+            or proof.get("timed_out") or ck.get("timed_out")):
+        return False
     if not (proof["invocation_id"] == aid and proof["request_id"] == req
             and proof["verified"] is True and proof["completed"] is True
             and proof["identity_status"] == "VERIFIED" and proof["declared_model"] == slot["model"]

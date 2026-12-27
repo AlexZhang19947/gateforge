@@ -673,7 +673,7 @@ def run_delivery_pipeline(
             failure_code = diagnostic(exc)
             invocation_error = "executor_error: " + failure_code
 
-        execution.guard(store, run, "IMPLEMENT")
+        attempt.check_return(invocation, lambda: execution.guard(store, run, "IMPLEMENT", returning=attempt))
         model_verified = False
         model_verification_blocked = False
         verification_payload: dict[str, Any]
@@ -871,6 +871,7 @@ def run_delivery_pipeline(
         cwd=worktree_path,
         cas=cas,
         require_isolation=bool(slot_cfg.get("subscription_policy")),
+        before_launch=lambda: execution.guard(store,run,"IMPLEMENT"),
     )
 
     round_num = max(1, int(run.get("round") or 0) + 1)

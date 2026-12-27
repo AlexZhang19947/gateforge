@@ -186,6 +186,21 @@ def reconcile_runs_readonly(
         }
 
     from gateforge.ops.inspection import inventory
+    try:
+        initial = db_path.stat()
+    except OSError:
+        raise TransitionError("EVIDENCE_UNSTABLE") from None
+
+    def before_callback():
+        check_unscoped_preview(db_path.parent)
+        try:
+            current = db_path.stat()
+        except OSError:
+            raise TransitionError("EVIDENCE_UNSTABLE") from None
+        if (not os.path.samestat(initial, current) or initial.st_ctime_ns != current.st_ctime_ns
+                or initial.st_mtime_ns != current.st_mtime_ns):
+            raise TransitionError("EVIDENCE_UNSTABLE")
+
     probes, runs, facts = inventory(Path(state_root), project_id=project_id, details=True)
     count = len(runs)
     if probes:
@@ -205,14 +220,14 @@ def reconcile_runs_readonly(
         # Recheck at callback boundaries. Never read another inventory or
         # hand a newly protected scope to a Git/PID/remote callback.
         try:
-            check_unscoped_preview(db_path.parent)
+            before_callback()
         except TransitionError:
             return {"read_only": True, "side_effects":"none", "db_exists":True, "total_runs":count,
                     "running_runs":sum(r["status"] == "RUNNING" for r in runs),
                     "scope":"STATIC_ONLY", "orphan_candidates":[], "runs":runs}
         pid = run.get("active_executor_pid")
         pid_alive = bool(pid_alive_fn(pid))
-        check_unscoped_preview(db_path.parent)
+        before_callback()
         worktree = worktree_inspector(run.get("worktree_path"))
         pending_wal, manual_wal, receipts, model = facts[run_id]
 
@@ -228,7 +243,7 @@ def reconcile_runs_readonly(
                 break
 
         if external_probe_fn is not None:
-            check_unscoped_preview(db_path.parent)
+            before_callback()
         external_state = external_probe_fn(run, receipts) if external_probe_fn is not None else None
         classification, recommendation = _classify_running_run(
             run=run,

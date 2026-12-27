@@ -504,7 +504,7 @@ class InspectTests(unittest.TestCase):
         from gateforge.ops.usage import usage_report
         from gateforge.routing.quota import check_capacity, check_unscoped_launch
         for mutation in ("valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
-                         "wrong-model", "missing-session", "missing-message"):
+                         "wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
             with self.subTest(mutation=mutation):
                 root = self.root / mutation
                 attempt = seed_ledger(root, "RESULT", verified=mutation != "no-proof")
@@ -514,10 +514,14 @@ class InspectTests(unittest.TestCase):
                     pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
                     require_no_blocking_wal=True)
                 with attempt.store.transaction() as db:
-                    if mutation in ("wrong-model", "missing-session", "missing-message"):
+                    if mutation in ("wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
                         ck = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
                         v = ck["verification"]
-                        if mutation == "wrong-model":
+                        if mutation == "denial":
+                            v["runtime"]["diagnostic"] = "HTTP_REQUEST_DENIED"
+                        elif mutation == "unreaped":
+                            ck["diagnostic"] = "PROCESS_GROUP_UNRESOLVED"
+                        elif mutation == "wrong-model":
                             v["actual_model"] = "other"
                         elif mutation == "missing-session":
                             del v["session_id"]

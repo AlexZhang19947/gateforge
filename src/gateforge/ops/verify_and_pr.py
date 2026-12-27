@@ -500,9 +500,11 @@ def run_independent_verify(
         if extra_pre_commit_check:
             extra_pre_commit_check(conn)
 
-    def check_input() -> None:
+    def check_input(returning=None) -> None:
+        from gateforge.routing.quota import require_capacity
         with store.transaction(run_id=run_id) as conn:
             review_guard(conn)
+            require_capacity(conn, None, returning=returning)
         if run.get("worktree_path") and Path(run["worktree_path"]).resolve() != repo_root.resolve():
             raise VerifyGitError("Different review worktree")
         if (_git_bytes(repo_root, ["rev-parse", "HEAD"]).decode().strip() != head_sha
@@ -553,7 +555,7 @@ def run_independent_verify(
             invocation = attempt.dispatch(lambda: _invoke_reviewer_adapter(
                 adapter, prompt=prompt, cwd=repo_root, model=declared_model, effort=effort,
             ))
-            check_input()
+            attempt.check_return(invocation, lambda: check_input(returning=attempt))
             verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
             verification_payload.update(runtime=runtime_evidence(adapter), invocation_id=attempt.attempt_id, request_id=attempt.request_id)
             if uncertain(invocation) or invocation.exit_code or not verification_payload["verified"]:

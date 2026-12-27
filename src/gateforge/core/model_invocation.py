@@ -241,6 +241,19 @@ class Attempt:
             self.advance("DISPATCHED", "UNKNOWN", diagnostic=code)
             raise TransitionError("Model dispatch outcome unknown: " + code) from None
 
+    def check_return(self, result, check):
+        """Preserve this response as uncertain when post-dispatch admission is lost."""
+        try:
+            check()
+        except TransitionError:
+            from gateforge.core.metering import projection
+            evidence = {"request_id": self.request_id, "invocation_id": self.attempt_id,
+                        "verified": False, "completed": False}
+            if result is not None:
+                evidence["meter"] = projection(result)
+            self.advance("DISPATCHED", "UNKNOWN", verification=evidence)
+            raise
+
     def receipt(self, evidence: dict, *, candidate_id=None):
         """Idempotently project a durable result into the existing receipts interface."""
         with self.store.transaction(run_id=self.run_id) as conn:

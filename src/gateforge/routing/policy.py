@@ -308,21 +308,40 @@ def evaluate_and_record_pool_switch(
     if partial_changed_files is None:
         raise PoolSwitchDeniedError("Automatic pool switch requires inventoried partial_changed_files")
 
-    if expected_slot is None:
-        expected_slot = select_fallback(store.business_run(run_id)["routing_snapshot"], slot_name)
-    if prepared_adapter is None:
-        kind = resolve_adapter(expected_slot)
-        program = {"codex_cli":"codex","orca_host":"orca"}.get(kind)
-        if not program or not shutil.which(program):
-            raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
-    else:
-        available = getattr(prepared_adapter, "is_available", None)
-        if callable(available) and available() is not True:
-            raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
-        if not any(callable(getattr(prepared_adapter, method, None)) for method in ("invoke", "launch_agent")):
-            raise PoolSwitchDeniedError("FALLBACK_EXECUTOR_UNAVAILABLE")
+    from gateforge.core.fsm import TransitionError
+    from gateforge.routing.quota import check_store_launch, require_capacity
+
+    initial = store.business_run(run_id)
+    if initial["owner_epoch"] != owner_epoch:
+        raise EpochConflictError("Stale fallback owner")
+    if (initial["status"] not in ("READY", "RUNNING") or initial["phase"] != phase
+            or initial["active_candidate_id"] != candidate_id):
+        raise PoolSwitchDeniedError("Inactive fallback scope")
+    candidate = select_fallback(initial["routing_snapshot"], slot_name)
+    if expected_slot is not None and candidate != expected_slot:
+        raise PoolSwitchDeniedError("Frozen fallback changed before selection")
+    try:
+        check_store_launch(store)
+        if prepared_adapter is None:
+            program = {"codex_cli":"codex","orca_host":"orca"}[resolve_adapter(candidate)]
+            if not shutil.which(program):
+                raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
+        else:
+            available = getattr(prepared_adapter, "is_available", None)
+            if callable(available) and available() is not True:
+                raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
+            if not any(callable(getattr(prepared_adapter, method, None)) for method in ("invoke", "launch_agent")):
+                raise PoolSwitchDeniedError("FALLBACK_EXECUTOR_UNAVAILABLE")
+    except PoolSwitchDeniedError:
+        raise
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        raise PoolSwitchDeniedError("FALLBACK_UNAVAILABLE") from exc
 
     with store.transaction(run_id=run_id) as conn:
+        try:
+            require_capacity(conn, None)
+        except TransitionError as exc:
+            raise PoolSwitchDeniedError("FALLBACK_SCOPE_CHANGED") from exc
         row = conn.execute(
             "SELECT owner_epoch, phase, status, active_candidate_id, routing_snapshot_json FROM runs WHERE run_id = ?",
             (run_id,),
@@ -331,7 +350,7 @@ def evaluate_and_record_pool_switch(
             raise KeyError(f"Run not found: {run_id}")
         if int(row["owner_epoch"]) != owner_epoch:
             raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
-        if row["status"] not in ("RUNNING", "READY"):
+        if row["status"] != initial["status"]:
             raise PoolSwitchDeniedError("Run is not active")
         db_phase = str(row["phase"])
         db_candidate_id = row["active_candidate_id"]
@@ -358,7 +377,7 @@ def evaluate_and_record_pool_switch(
 
         frozen_slots = snapshot.get("frozen_slots") or {}
         new_slot_cfg = select_fallback(snapshot, slot_name)
-        if expected_slot != new_slot_cfg:
+        if candidate != new_slot_cfg or snapshot != initial["routing_snapshot"]:
             raise PoolSwitchDeniedError("Frozen fallback changed before commit")
         slot_cfg = frozen_slots[slot_name]
         from_pool = str(slot_cfg.get("pool") or "")

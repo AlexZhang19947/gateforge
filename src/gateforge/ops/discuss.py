@@ -27,6 +27,7 @@ from gateforge.contracts.schemas import make_task_contract
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.metering import tokens
 from gateforge.core.store import utc_now_iso
+from gateforge.core.fsm import TransitionError
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.routing.identity import verify_invocation
@@ -595,6 +596,7 @@ def run_discuss(
         effort = str(participant.get("effort") or "medium")
 
         invocation: dict[str, Any]
+        check_unscoped_launch(state)
         try:
             adapter = _make_adapter(
                 factory=adapter_factory,
@@ -602,6 +604,7 @@ def run_discuss(
                 repo_path=repo_path,
                 state_root=state,
             )
+            check_unscoped_launch(state)
             invocation = _invoke_participant(
                 adapter,
                 prompt=prompt,
@@ -609,6 +612,8 @@ def run_discuss(
                 model=declared_model,
                 effort=effort,
             )
+        except TransitionError:
+            raise
         except Exception as exc:  # collect failed participant without leaking siblings
             invocation = {
                 "exit_code": 1,
@@ -681,6 +686,7 @@ def run_discuss(
         "proposed_items": proposed_items,
         "promoted_contract_ids": [],
     }
+    check_unscoped_launch(state)
     cp_result, verifier_meta = _run_optional_crossproof(
         topic=topic,
         verifier=verifier_mode,

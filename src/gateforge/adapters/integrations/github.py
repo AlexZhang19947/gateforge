@@ -150,10 +150,13 @@ class GitHubClient:
             {"labels": list(labels)},
         )
 
-    def upsert_idempotent_issue_linkback(self, owner: str, repo: str, issue_number: int, run_id: str, body: str) -> dict[str, Any]:
+    def upsert_idempotent_issue_linkback(self, owner: str, repo: str, issue_number: int, run_id: str,
+                                         body: str, *, before_write=None) -> dict[str, Any]:
         tag = f"{LINKBACK_MARKER} <!-- run:{run_id} -->"
         full_body = f"{tag}\n{body}"
         comments = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}/comments")
+        if before_write is not None:
+            before_write()
         if isinstance(comments, list):
             for c in comments:
                 if tag in str(c.get("body", "")):

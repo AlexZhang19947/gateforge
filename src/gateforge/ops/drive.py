@@ -533,7 +533,8 @@ def _execute_implement_step(
             adapter, prompt=prompt, cwd=worktree_path, model=declared_model,
             effort=effort, timeout_seconds=effective_timeout,
         ))
-        execution.guard(store, run, "IMPLEMENT", guard)
+        attempt.check_return(invocation,
+                             lambda: execution.guard(store, run, "IMPLEMENT", guard, returning=attempt))
         evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
         evidence.update(runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
                         owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
@@ -553,7 +554,8 @@ def _execute_implement_step(
         attempt.advance("COMMITTED", "CHECKING")
         cas = RedactedCAS(Path(state_root) / "cas")
         local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas,
-                                        require_isolation=bool(coder_slot.get("subscription_policy")))
+                                        require_isolation=bool(coder_slot.get("subscription_policy")),
+                                        before_launch=lambda: execution.guard(store,run,"IMPLEMENT",guard))
         round_num = max(1, int(run.get("round") or 0) + 1)
 
         # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.

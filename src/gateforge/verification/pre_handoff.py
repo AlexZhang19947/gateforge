@@ -10,7 +10,7 @@ from gateforge.adapters.isolation import sandbox, clean_env
 from gateforge.core.redactor import redact_text
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from gateforge.contracts.schemas import canonical_diff_hash, compute_candidate_id
 from gateforge.core.cas import RedactedCAS
@@ -51,6 +51,7 @@ def run_local_checks(
     cas: RedactedCAS,
     timeout_seconds: float = 300.0,
     require_isolation: bool = False,
+    before_launch: Callable[[], None] | None = None,
 ) -> list[LocalCheckResult]:
     error = validate_local_checks(commands)
     if error:
@@ -62,6 +63,8 @@ def run_local_checks(
             argv = ["/bin/sh", "-c", cmd]
             if sys.platform == "darwin" or require_isolation:
                 argv = sandbox(argv, home=home, work=cwd, mode="check")
+            if before_launch:
+                before_launch()
             proc = subprocess.run(argv, cwd=str(cwd), env=clean_env(home), stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=timeout_seconds)
         combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")

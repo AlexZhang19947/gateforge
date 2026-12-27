@@ -37,10 +37,8 @@ class OrcaHostAdapter:
         self._binary = executable or binary
 
     def is_available(self) -> bool:
-        found = self._which_fn(self._binary)
-        if not found and self._binary != "orca":
-            found = self._which_fn("orca")
-        return bool(found)
+        # Availability must describe the exact executable used by launch_agent.
+        return bool(self._which_fn(self._binary))
 
     def _require_available(self) -> None:
         if not self.is_available():

@@ -33,11 +33,13 @@ def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = No
         raise TransitionError("Unresolved external operation")
 
 
-def guard(store: ControlPlaneStore, run: dict, phase: str, check=None) -> None:
+def guard(store: ControlPlaneStore, run: dict, phase: str, check=None, *, returning=None) -> None:
     with store.transaction(run_id=run["run_id"]) as conn:
         guard_tx(conn, run, phase)
         if check:
             check(conn)
+        from gateforge.routing.quota import require_capacity
+        require_capacity(conn, None, returning=returning)
 
 
 def _verify_coder(conn, run, handoff, proof):
