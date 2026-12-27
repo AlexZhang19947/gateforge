@@ -4,6 +4,8 @@ All notable changes to GateForge are documented in this file.
 
 ## Unreleased
 
+- Keep resource release and cancellation atomic, reconcile one consistent inventory and validate completion evidence before ignoring old probe holds.
+- Disable external Crossproof execution on all platforms until independent isolation is available. Guard issue lookups and delivery dispatches and validate the fallback before switching pools.
 - Block live Go startup without independent host custody. Preserve sealed attempts in static reports and rehearse paired approval, capacity and crash recovery on disposable ledgers.
 - Preview evidence for an unresolved Go probe with `invocation resolve`. The CLI keeps all holds in place. Migration, approval consumption and seal recovery are exercised only on disposable test ledgers.
 - Inspect model attempts from offline snapshots and reject unresolved Go scope before metadata startup. Unmanaged OpenCode now refuses inherited native execution.

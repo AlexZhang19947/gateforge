@@ -242,6 +242,44 @@ def switch_scope_key(*, run_id: str, candidate_id: str | None, phase: str) -> st
     return f"{run_id}:{candidate_id or 'pre_candidate'}:{phase}"
 
 
+def select_fallback(snapshot: dict[str, Any], slot_name: str) -> dict[str, Any]:
+    """Resolve the first unused fallback without changing policy or budget."""
+    switch_history = snapshot.get("switch_history") or []
+    frozen_slots = snapshot.get("frozen_slots") or {}
+    slot_cfg = frozen_slots.get(slot_name)
+    if not isinstance(slot_cfg, dict):
+        raise PoolSwitchDeniedError(f"Frozen routing snapshot missing slot {slot_name!r}")
+
+    fallbacks = list(slot_cfg.get("fallback_pools") or [])
+    used_pools = {slot_cfg.get("pool")} | {
+        item.get("from_pool") for item in switch_history if isinstance(item, dict)
+    } | {
+        item.get("to_pool") for item in switch_history if isinstance(item, dict)
+    }
+    chosen: dict[str, Any] | None = None
+    remaining_fallbacks: list[dict[str, Any]] = []
+    for fb in fallbacks:
+        if chosen is None and isinstance(fb, dict) and fb.get("pool") and fb.get("pool") not in used_pools:
+            chosen = dict(fb)
+        else:
+            remaining_fallbacks.append(fb)
+    if chosen is None:
+        raise PoolSwitchDeniedError(f"No frozen same-tier fallback pool available for slot {slot_name!r}")
+
+    # Resolve the exact frozen candidate before spending the one switch.
+    # An override cannot turn a blocked channel into an eligible fallback.
+    try:
+        kind = resolve_adapter(chosen)
+    except (ValueError, TypeError, AttributeError):
+        raise PoolSwitchDeniedError("FALLBACK_ROUTE_UNAVAILABLE") from None
+    if (not chosen.get("model") or kind not in ("codex_cli", "orca_host")
+            or any(key in chosen for key in UNSUPPORTED_POLICIES)):
+        raise PoolSwitchDeniedError("FALLBACK_ROUTE_UNAVAILABLE")
+    if remaining_fallbacks:
+        chosen["fallback_pools"] = remaining_fallbacks
+    return chosen
+
+
 def evaluate_and_record_pool_switch(
     *,
     store: ControlPlaneStore,
@@ -253,6 +291,7 @@ def evaluate_and_record_pool_switch(
     failure_reason: str,
     original_executor_stopped: bool,
     partial_changed_files: list[str] | None,
+    expected_slot: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Enforce persistent, non-resettable bounded pool switching (max 1 per run/candidate/phase)."""
     norm_reason = str(failure_reason or "").strip().lower()
@@ -269,13 +308,15 @@ def evaluate_and_record_pool_switch(
 
     with store.transaction(run_id=run_id) as conn:
         row = conn.execute(
-            "SELECT owner_epoch, phase, active_candidate_id, routing_snapshot_json FROM runs WHERE run_id = ?",
+            "SELECT owner_epoch, phase, status, active_candidate_id, routing_snapshot_json FROM runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
         if row is None:
             raise KeyError(f"Run not found: {run_id}")
         if int(row["owner_epoch"]) != owner_epoch:
             raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
+        if row["status"] not in ("RUNNING", "READY"):
+            raise PoolSwitchDeniedError("Run is not active")
         db_phase = str(row["phase"])
         db_candidate_id = row["active_candidate_id"]
         if phase != db_phase:
@@ -300,30 +341,11 @@ def evaluate_and_record_pool_switch(
             )
 
         frozen_slots = snapshot.get("frozen_slots") or {}
-        slot_cfg = frozen_slots.get(slot_name)
-        if not isinstance(slot_cfg, dict):
-            raise PoolSwitchDeniedError(f"Frozen routing snapshot missing slot {slot_name!r}")
-
-        fallbacks = list(slot_cfg.get("fallback_pools") or [])
-        used_pools = {slot_cfg.get("pool")} | {
-            item.get("from_pool") for item in switch_history if isinstance(item, dict)
-        } | {
-            item.get("to_pool") for item in switch_history if isinstance(item, dict)
-        }
-        chosen: dict[str, Any] | None = None
-        remaining_fallbacks: list[dict[str, Any]] = []
-        for fb in fallbacks:
-            if chosen is None and isinstance(fb, dict) and fb.get("pool") and fb.get("pool") not in used_pools:
-                chosen = dict(fb)
-            else:
-                remaining_fallbacks.append(fb)
-        if chosen is None:
-            raise PoolSwitchDeniedError(f"No frozen same-tier fallback pool available for slot {slot_name!r}")
-
+        new_slot_cfg = select_fallback(snapshot, slot_name)
+        if expected_slot is not None and expected_slot != new_slot_cfg:
+            raise PoolSwitchDeniedError("Frozen fallback changed before commit")
+        slot_cfg = frozen_slots[slot_name]
         from_pool = str(slot_cfg.get("pool") or "")
-        new_slot_cfg = dict(chosen)
-        if remaining_fallbacks:
-            new_slot_cfg["fallback_pools"] = remaining_fallbacks
         frozen_slots[slot_name] = new_slot_cfg
         snapshot["frozen_slots"] = frozen_slots
 
@@ -335,9 +357,9 @@ def evaluate_and_record_pool_switch(
             "phase": db_phase,
             "slot": slot_name,
             "from_pool": from_pool,
-            "to_pool": str(chosen["pool"]),
+            "to_pool": str(new_slot_cfg["pool"]),
             "from_model": slot_cfg.get("model"),
-            "to_model": chosen.get("model"),
+            "to_model": new_slot_cfg.get("model"),
             "reason": norm_reason,
             "partial_changed_files": list(partial_changed_files),
             "switched_at": now,

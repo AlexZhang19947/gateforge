@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import shutil
 import os
 import tempfile
 import subprocess
@@ -39,6 +40,7 @@ from gateforge.routing.policy import (
     RoutingPolicyError,
     build_frozen_routing_snapshot,
     evaluate_and_record_pool_switch,
+    select_fallback,
 )
 from gateforge.verification.pre_handoff import (
     LocalCheckResult,
@@ -758,7 +760,16 @@ def run_delivery_pipeline(
                     and not declared_model.startswith("opencode-go/")
                     and partial_files == [] and not inv_timed_out and stopped):
                 try:
+                    proposed = select_fallback(run["routing_snapshot"], "slot:coder")
+                    alternative = _unbound_adapter(proposed, fallback_adapter_override)
+                    if fallback_adapter_override is None:
+                        binary = {"codex_cli":"codex", "orca_host":"orca"}[resolve_adapter(proposed)]
+                        if not shutil.which(binary):
+                            raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
+                    if not any(callable(getattr(alternative, method, None)) for method in ("invoke", "launch_agent")):
+                        raise PoolSwitchDeniedError("FALLBACK_EXECUTOR_UNAVAILABLE")
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
+                        expected_slot=proposed,
                         store=store,
                         run_id=resolved_run_id,
                         owner_epoch=epoch,
@@ -773,7 +784,7 @@ def run_delivery_pipeline(
                     slot_cfg = dict(new_slot_cfg)
                     declared_model = str(slot_cfg.get("model", ""))
                     effort = str(slot_cfg.get("effort", "medium"))
-                    adapter = _unbound_adapter(slot_cfg, fallback_adapter_override)
+                    adapter = alternative
                     continue
                 except PoolSwitchDeniedError:
                     pass

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from gateforge.adapters.process_utils import ProcessResult, run_in_process_group
+from gateforge.adapters.process_utils import ProcessResult
 from gateforge.core.redactor import redact_obj, redact_text
 
 
@@ -493,16 +493,23 @@ def parse_crossproof_decide_output(
 
 
 def _external_process(cmd, *, cwd, timeout_seconds):
-    """Never expose the host OpenCode database or config to a verifier."""
-    import tempfile
-    from gateforge.adapters.isolation import clean_env
+    """No host launcher is available until cross-platform isolation is proven."""
+    raise CrossproofUnavailableError("CROSSPROOF_ISOLATION_REQUIRED")
 
-    with tempfile.TemporaryDirectory(prefix="gf-verifier-") as tmp:
-        home = Path(tmp).resolve()
-        env = clean_env(home)
-        env.update(OPENCODE_DB=str(home / "isolated.db"), OPENCODE_DISABLE_PROJECT_CONFIG="true",
-                   OPENCODE_DISABLE_AUTOUPDATE="true", OPENCODE_DISABLE_CLAUDE_CODE="true")
-        return run_in_process_group(cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+
+def _transport(runner):
+    # A caller-supplied executor is not an isolation authority. Offline tests
+    # replace this function, never the production launcher via an option.
+    raise CrossproofUnavailableError("CROSSPROOF_ISOLATION_REQUIRED")
+
+
+def check_verifier(mode, executable, runner=None):
+    """Stop before spending work on an explicitly unavailable verifier."""
+    if mode == "none":
+        return
+    if mode == "auto" and runner is None and not detect_crossproof(executable).available:
+        return
+    _transport(runner)
 
 
 def run_crossproof_decide(
@@ -537,7 +544,7 @@ def run_crossproof_decide(
         avail = detect_crossproof(executable)
         if not avail.available or not avail.resolved_path:
             raise CrossproofUnavailableError(
-                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+                f"Crossproof CLI is unavailable ({avail.reason}); CROSSPROOF_ISOLATION_REQUIRED"
             )
         resolved_exe = avail.resolved_path
     if not isinstance(external_authorization, str) or not external_authorization.strip():
@@ -560,7 +567,7 @@ def run_crossproof_decide(
         demo_scripted=demo_scripted,
     )
 
-    exec_fn = runner or _external_process
+    exec_fn = _transport(runner)
     try:
         proc = exec_fn(
             cmd,
@@ -798,7 +805,7 @@ def run_crossproof_verify(
         avail = detect_crossproof(executable)
         if not avail.available or not avail.resolved_path:
             raise CrossproofUnavailableError(
-                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+                f"Crossproof CLI is unavailable ({avail.reason}); CROSSPROOF_ISOLATION_REQUIRED"
             )
         resolved_exe = avail.resolved_path
 
@@ -808,7 +815,7 @@ def run_crossproof_verify(
         offline=offline,
         verifier_plugin=verifier_plugin,
     )
-    exec_fn = runner or _external_process
+    exec_fn = _transport(runner)
     try:
         proc = exec_fn(
             cmd,
@@ -951,7 +958,7 @@ def run_crossproof_xray(
         avail = detect_crossproof(executable)
         if not avail.available or not avail.resolved_path:
             raise CrossproofUnavailableError(
-                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+                f"Crossproof CLI is unavailable ({avail.reason}); CROSSPROOF_ISOLATION_REQUIRED"
             )
         resolved_exe = avail.resolved_path
 
@@ -963,7 +970,7 @@ def run_crossproof_xray(
         discrete_x_cols=tuple(redact_text(str(c)) for c in discrete_x_cols),
         trace_root=redact_text(str(trace_root)) if trace_root is not None else None,
     )
-    exec_fn = runner or _external_process
+    exec_fn = _transport(runner)
     try:
         proc = exec_fn(
             cmd,

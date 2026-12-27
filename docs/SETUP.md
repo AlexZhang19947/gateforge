@@ -4,6 +4,13 @@ Configure GateForge for your own AI subscriptions and repositories in under 2 mi
 
 ---
 
+**Development build restrictions.** Live Go is unavailable without host custody.
+Crossproof decide, verify and xray execution is disabled on every platform.
+Installing the binary or providing a custom runner does not grant execution.
+An explicitly required verifier stops the operation. Keep that requirement
+in place until independent isolation is available. Local parsing and testing
+recorded outputs remain available.
+
 ## 1. Fastest Way: Copy-Paste Prompt for Your Agent
 
 Replace the 3 `<placeholders>` below and send this prompt to **Antigravity, Orca, Codex, OpenCode, Claude Code, DSH, or Pi**:
@@ -204,7 +211,7 @@ Use `gateforge doctor --project demo` for a static check. Neither `--runtime`
 nor `--probe` can grant permission here. Never repeat an uncertain probe using
 a different ID or root.
 
-Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. Crossproof decide needs a separate `--external-authorization` reference. Passing it explicitly authorizes external spend outside the Go allowance. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.
+Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. The historical Crossproof decide interface requires a separate `--external-authorization` reference. This reference does not enable execution in the current build. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.
 
 ## Accounting for one run
 
@@ -317,9 +324,14 @@ view. Ordinary rows in that result say `STATIC_ONLY`. The query does not visit
 their worktrees or contact outside services. Scope the query to an unrelated
 project for its normal status view. In a state root with unresolved protected
 work, unscoped delivery callbacks and external verifiers may also be blocked.
-External Crossproof processes receive a temporary clean home and isolated
-database path. Host credentials and configuration are not inherited. A locally
-configured verifier may therefore need explicit isolated provisioning.
+External Crossproof execution is blocked with `CROSSPROOF_ISOLATION_REQUIRED`.
+A temporary home alone cannot establish file isolation.
+
+Omit `--project` to select all projects. Empty project names are rejected.
+New state directories are private. A group-writable existing directory requires
+owner review and is never silently modified. Portable business reads cannot
+authorize a protected probe snapshot. A refused fallback preserves the original
+slot and switch budget. Reconcile the blocked task before trying again.
 
 The no-write guarantee is for offline inspection. Live admission reads the
 current SQLite ledger and can update SQLite shared-memory bookkeeping. A

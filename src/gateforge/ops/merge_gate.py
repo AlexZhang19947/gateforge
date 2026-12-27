@@ -238,6 +238,8 @@ def execute_serial_merge(
     extra_pre_dispatch_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Perform pre-checks outside lock, then acquire short lock bundle and re-verify live remote truth inside lock."""
+    from gateforge.routing.quota import check_unscoped_launch
+    check_unscoped_launch(store.db_path.parent)
     if remote_state_fn is None:
         raise MergeGateError(
             "remote_state_fn is required to re-verify remote head, base, approvals, and required CI inside the merge lock"
@@ -290,6 +292,7 @@ def execute_serial_merge(
     try:
         # In-lock re-verification of lock validity, remote head/base, approval policy, and required CI.
         locks.assert_locks_valid(lock_keys=acquired, run_id=run_id, owner_epoch=owner_epoch)
+        check_unscoped_launch(store.db_path.parent)
         remote = remote_state_fn()
         if not isinstance(remote, dict):
             raise MergeGateError("remote_state_fn must return a dict of live remote PR/branch facts")

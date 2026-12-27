@@ -31,6 +31,8 @@
 
 ---
 
+> **Current development build** · Live Go operations require independent host custody. External Crossproof execution is disabled on every platform pending verified isolation. The commands below describe supported interfaces and tagged releases. See [setup and current limits](docs/SETUP.md).
+
 ## Why Developers Switch to GateForge
 
 - **True Multi-Model Adversary, Not AI Groupthink**: Single-model self-review rubber-stamps its own bugs, and group-chat agents converge on polite sycophancy. GateForge enforces **3 layers of structured opposition** so models cannot talk each other into shipping broken code.

@@ -76,6 +76,7 @@ def _advance(db, p, stage, now, response):
             require(response, "MISSING_RECEIPT")
             data["verification"] = {"invocation_id": aid, "request_id": request, "declared_model": _MODEL,
                                     "requested_variant": "high", "identity_status": "VERIFIED", "verified": True,
+                                    "completed": True, "source": "simulated_probe",
                                     "meter": {"schema": "meter.v1", "status": "OBSERVED", "steps": 1,
                                               "tokens": response["tokens"]}}
     else:

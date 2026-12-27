@@ -288,6 +288,7 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
         self.assertTrue((wt / "uncommitted.py").is_file())
 
     def test_pool_switch_is_persistent_bounded_to_one_and_forbids_unsafe_reasons(self) -> None:
+        self.models_cfg["slots"]["slot:coder"]["fallback_pools"].reverse()
         run = self._start_implement_run("run_switch_policy")
         ep = run["owner_epoch"]
 
@@ -344,8 +345,8 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
             original_executor_stopped=True,
             partial_changed_files=["app.py"],
         )
-        self.assertEqual(new_slot["pool"], "p_fallback")
-        self.assertEqual(rec["to_pool"], "p_fallback")
+        self.assertEqual(new_slot["pool"], "p_fallback2")
+        self.assertEqual(rec["to_pool"], "p_fallback2")
         self.assertEqual(len(updated["routing_snapshot"]["switch_history"]), 1)
 
         # Simulate process restart + resume + takeover: switch count must NOT reset!
@@ -368,8 +369,6 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
             )
 
     def test_orchestrator_preserves_timeout_changes_and_never_switches_on_auth_failure(self) -> None:
-        from offline_adapters import allow_recorded_opencode
-        allow_recorded_opencode(self)
         repo = self.tmp / "repo"
         cfg = self.tmp / "cfg"
         state = self.tmp / "state"
@@ -409,9 +408,7 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
                     exit_code=0,
                     stdout="done",
                     session_id="ses_fallback",
-                    evidence_source="native_assistant_message",
-                    native_steps=({"message_id": "msg_1", "provider": "opencode-go",
-                                   "model": "deepseek-v4.1-flash", "variant": "high", "finish": "stop"},),
+                    evidence_source="codex_turn",
                     stderr="",
                     declared_model=model,
                     actual_model=model,
@@ -444,13 +441,24 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
                                               cleanup_receipt={"reaped": True, "process_group_terminated": True})
 
 
+        run_delivery_pipeline(
+            project_id="demo", repo_key="backend", goal="blocked fallback", config_root=cfg,
+            state_root=state, run_id="blocked_fallback", adapter_override=_Unavailable(), fallback_adapter_override=fb,
+            local_check_commands=[])
+        blocked = ControlPlaneStore(state / "state.db", read_only=True).get_run("blocked_fallback")
+        self.assertEqual(blocked["status"], "BLOCKED")
+        self.assertEqual(blocked["routing_snapshot"]["frozen_slots"]["slot:coder"]["pool"], "p_primary")
+        self.assertFalse(blocked["routing_snapshot"].get("switch_history"))
+        self.assertEqual(fb.calls, 0)
+        self.models_cfg["slots"]["slot:coder"]["fallback_pools"].reverse()
+        (cfg / "models.json").write_text(json.dumps(self.models_cfg), encoding="utf-8")
         summary = run_delivery_pipeline(
             project_id="demo", repo_key="backend", goal="clean rate-limit fallback", config_root=cfg,
             state_root=state, run_id="clean_fallback", adapter_override=_Unavailable(), fallback_adapter_override=fb,
             local_check_commands=[])
         self.assertTrue(summary["ok"], summary)
         self.assertEqual(fb.calls, 1)
-        self.assertEqual(summary["pool_switch"]["to_pool"], "p_fallback")
+        self.assertEqual(summary["pool_switch"]["to_pool"], "p_fallback2")
 
         # Auth failure must NEVER switch to fallback and must persist BLOCKED.
         class _AuthFailAdapter:

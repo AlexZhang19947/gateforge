@@ -1,7 +1,7 @@
 """Offline invocation evidence. No grant, mutation, native client or provider access."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import hashlib
 import os
@@ -9,7 +9,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from gateforge.core.invocation_facts import conflicting_runs
+from gateforge.core.invocation_facts import conflicting_runs, probe_lock_count
 from gateforge.core.metering import diagnostic, integer, unique_fields
 from gateforge.core.model_invocation import FENCE, TERMINAL, digest
 from gateforge.core.native_snapshot import NATIVE_TABLES, native_hazards
@@ -23,7 +23,7 @@ _LEDGER = {
     "wal_ops": {"run_id", "op_type", "idempotency_key", "owner_epoch", "state"},
     "events": {"run_id", "owner_epoch", "event_type", "payload_json", "event_id"},
     "receipts": {"run_id"}, "contracts": {"run_id"},
-    "locks": {"owner_run_id"},
+    "locks": {"owner_run_id", "lock_key"},
     "domain_claims": {"run_id"},
 }
 _TABLES = {
@@ -43,10 +43,11 @@ _ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeErr
 
 
 @contextmanager
-def ledger_snapshot(path, *, legacy=False):
+def ledger_snapshot(path, *, legacy=False, details=False):
     from gateforge.core.resolution_audit import AUDIT_COLUMNS, static_index
     versions = (0, 1, 2) if legacy else (1, 2)
-    with snapshot(path, _TABLES, version=versions, extensions={2: AUDIT_COLUMNS}) as (db, version):
+    tables = {**_TABLES, "receipts": AUDIT_COLUMNS["receipts"]} if details else _TABLES
+    with snapshot(path, tables, version=versions, extensions={2: AUDIT_COLUMNS}) as (db, version):
         seals = static_index(db) if version == 2 else {}
         if seals and seals.keys() & conflicting_runs(db):
             raise UnstableSnapshot
@@ -147,7 +148,7 @@ def _ledger_evidence(db, key, seals=None):
         "single_attempt": _count(db, "SELECT count(run_id) FROM model_invocations WHERE run_id=?", rid) == 1,
     }
     counts = {
-        "locks": _count(db, "SELECT count(owner_run_id) FROM locks WHERE owner_run_id=?", rid),
+        "locks": probe_lock_count(db, rid),
         "claims": _count(db, "SELECT count(run_id) FROM domain_claims WHERE run_id=?", rid),
         "receipts": _count(db, "SELECT count(run_id) FROM receipts WHERE run_id=?", rid),
         "contracts": _count(db, "SELECT count(run_id) FROM contracts WHERE run_id=?", rid),
@@ -221,27 +222,73 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
         return {**blocked, "reason": "EVIDENCE_UNSTABLE"}
 
 
-def probe_index(state_root: Path, project_id=None, run_id=None):
-    """Project a mixed probe scope in one static view, with no business callbacks."""
-    from gateforge.core.fsm import TransitionError, VALID_STATUSES
+@contextmanager
+def _inventory_db(path, details):
+    if os.name == "posix":
+        with ledger_snapshot(path, legacy=True, details=details) as view:
+            yield view
+        return
+    # Only an ordinary ledger may use the portable business reader. Never
+    # silently downgrade a protected snapshot to live access.
+    from gateforge.core.snapshot import ledger_path
+    from gateforge.core.store import ControlPlaneStore
+    with closing(ControlPlaneStore(ledger_path(path), read_only=True)._connect()) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1) or db.execute(
+                "SELECT 1 FROM runs WHERE substr(run_id,1,6)='probe_' OR repo_id='synthetic:probe' "
+                "OR status='SEALED' LIMIT 1").fetchone():
+            raise UnstableSnapshot
+        yield db, {}
 
+
+def _business_facts(db, run):
+    from gateforge.core.model_invocation import pending_summary
+    from gateforge.core.store import ControlPlaneStore
+    from gateforge.core.wal import WAL_NON_TERMINAL_FOR_RESUME
+    rid = run["run_id"]
+    states = [r[0] for r in db.execute("SELECT state FROM wal_ops WHERE run_id=?", (rid,))]
+    pending = [s for s in states if s in WAL_NON_TERMINAL_FOR_RESUME]
+    manual = [s for s in states if s == "MANUAL_REQUIRED"]
+    receipts = ControlPlaneStore.decode_receipts(db.execute(
+        "SELECT * FROM receipts WHERE run_id=? ORDER BY receipt_id", (rid,)))
+    try:
+        row = db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch "
+                         "FROM model_invocations WHERE run_id=? AND state NOT IN "
+                         "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: model_invocations":
+            raise
+        row = None
+    return pending, manual, receipts, pending_summary(row, run)
+
+
+def inventory(state_root: Path, project_id=None, run_id=None, *, details=False, index_only=False):
+    """Classify and collect every row in one view, then close it before callbacks."""
+    from gateforge.core.fsm import TransitionError, VALID_STATUSES
+    from gateforge.core.probe_guard import reserved
+    from gateforge.core.store import ControlPlaneStore
+
+    if project_id is not None and not project_id.strip():
+        raise TransitionError("PROJECT_REQUIRED")
     path = state_root / "state.db"
     if not path.exists() and not path.is_symlink():
-        return {}, 0
+        return {}, [], {}
     try:
         result = {}
-        with ledger_snapshot(path, legacy=True) as (db, seals):
-            rows = db.execute("SELECT run_id,repo_id,status FROM runs WHERE (? IS NULL OR project_id=?) "
-                              "AND (? IS NULL OR run_id=?)", (project_id, project_id, run_id, run_id)).fetchall()
-
-            def is_probe(rid, repo):
-                return repo == "synthetic:probe" or rid.startswith("probe_")
-
-            if not any(is_probe(rid, repo) for rid, repo, _ in rows):
-                return {}, len(rows)
+        with _inventory_db(path, details) as (db, seals):
+            query = " FROM runs WHERE (? IS NULL OR project_id=?) AND (? IS NULL OR run_id=?)"
+            args = (project_id, project_id, run_id, run_id)
+            rows = db.execute("SELECT run_id,repo_id,status" + query, args).fetchall()
+            if not any(reserved(*r) for r in rows):
+                if index_only:
+                    return {}, rows, {}
+                runs = ControlPlaneStore.decode_runs(db.execute("SELECT *" + query + " ORDER BY created_at DESC", args))
+                facts = {r["run_id"]:_business_facts(db, r) for r in runs if details and r["status"] == "RUNNING"}
+                return {}, runs, facts
             conflicts = conflicting_runs(db)
             for rid, repo, status in rows:
-                if not is_probe(rid, repo):
+                if not reserved(rid, repo, status):
                     result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",
                                    "status": status if status in VALID_STATUSES else "UNKNOWN"}
                     continue
@@ -261,6 +308,11 @@ def probe_index(state_root: Path, project_id=None, run_id=None):
                         result[rid]["status"] = "SEALED"
                     elif not single and seals[rid].get("probe_stage") == "REGISTERED":
                         result[rid]["execution_state"] = "REGISTERED"
-        return result, len(rows)
+        return result, list(result.values()), {}
     except _ERRORS:
         raise TransitionError("EVIDENCE_UNSTABLE") from None
+
+
+def probe_index(state_root: Path, project_id=None, run_id=None):
+    probes, rows, _ = inventory(state_root, project_id, run_id, index_only=True)
+    return probes, len(rows)

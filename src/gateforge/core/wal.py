@@ -139,6 +139,8 @@ class ExternalWAL:
         pre_dispatch_tx_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         """Record intent, enforce strict idempotency & state guards, claim dispatch right, and confirm."""
+        from gateforge.routing.quota import check_unscoped_launch, require_capacity
+        check_unscoped_launch(self.store.db_path.parent)
         op = self.plan_and_record_intent(
             run_id=run_id,
             owner_epoch=owner_epoch,
@@ -158,6 +160,12 @@ class ExternalWAL:
                 f"WAL op {idempotency_key!r} is in state {state!r}; reconcile remote truth before re-dispatching"
             )
 
+        def check_dispatch(db):
+            require_capacity(db, None)
+            if pre_dispatch_tx_check is not None:
+                pre_dispatch_tx_check(db)
+                require_capacity(db, None)
+
         # Atomically verify any caller-supplied in-tx guard (e.g. merge lock TTL) and claim dispatch ownership.
         self._transition_state(
             op["op_id"],
@@ -165,9 +173,10 @@ class ExternalWAL:
             owner_epoch,
             "DISPATCHED",
             expected_state="INTENT_RECORDED",
-            pre_commit_check=pre_dispatch_tx_check,
+            pre_commit_check=check_dispatch,
         )
         try:
+            check_unscoped_launch(self.store.db_path.parent)
             result = dispatch_fn(request)
         except Exception as exc:
             self._transition_state(

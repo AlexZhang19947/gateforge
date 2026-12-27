@@ -19,6 +19,8 @@ def _seal_ref(db, operation):
         required.add("ACCEPT_UNATTRIBUTED_RISK")
     require({g["purpose"] for g in grants} == required, "AUDIT_CONFLICT")
     rid = resolution["run_id"]
+    from gateforge.core.invocation_facts import probe_lock_count
+    require(not probe_lock_count(db, rid), "AUDIT_CONFLICT")
     facts = {}
     for table, key in (("runs", "run_id"), ("model_invocations", "attempt_id"),
                        ("events", "event_id"), ("wal_ops", "op_id")):

@@ -283,7 +283,7 @@ def _run_post_verify_crossproof(
                     }
                 )
             raise CrossproofUnavailableError(
-                f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
+                f"Crossproof CLI is unavailable ({avail.reason}); CROSSPROOF_ISOLATION_REQUIRED"
             )
 
     xray_targets = tuple(str(t).strip() for t in (crossproof_xray_targets or ()) if str(t).strip())
@@ -462,6 +462,28 @@ def run_independent_verify(
     handoff = handoff_contracts[-1]
     task_contract = _latest_contract(store, run_id, "task_contract.v1")
 
+    eff_profile = profile
+    if eff_profile is None and config_root is not None and run.get("project_id"):
+        try:
+            eff_profile = load_project_profile(str(run["project_id"]), config_root=config_root)
+        except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
+            eff_profile = None
+
+    cp_policy = resolve_crossproof_policy(
+        profile=eff_profile,
+        stage="verify",
+        tier=str(task_contract.get("tier") or ""),
+        risk=str(task_contract.get("risk") or ""),
+        cli_verifier=verifier,
+        cli_bin=crossproof_bin,
+    )
+    verifier_mode = _normalize_verify_verifier(cp_policy["verifier"])
+    eff_crossproof_bin = str(cp_policy["bin"])
+    eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
+
+    from gateforge.adapters.crossproof import check_verifier
+    check_verifier(verifier_mode, eff_crossproof_bin, crossproof_runner)
+
     candidate = handoff.get("candidate") or {}
     base_sha = str(candidate.get("base_sha") or "")
     head_sha = str(candidate.get("head_sha") or "")
@@ -575,25 +597,6 @@ def run_independent_verify(
         current_human_authored=bool(handoff.get("human_authored", False)),
         triggered_by_infra_rerun=(triage.category == "INFRA_FLAKY"),
     )
-
-    eff_profile = profile
-    if eff_profile is None and config_root is not None and run.get("project_id"):
-        try:
-            eff_profile = load_project_profile(str(run["project_id"]), config_root=config_root)
-        except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
-            eff_profile = None
-
-    cp_policy = resolve_crossproof_policy(
-        profile=eff_profile,
-        stage="verify",
-        tier=str(task_contract.get("tier") or ""),
-        risk=str(task_contract.get("risk") or ""),
-        cli_verifier=verifier,
-        cli_bin=crossproof_bin,
-    )
-    verifier_mode = _normalize_verify_verifier(cp_policy["verifier"])
-    eff_crossproof_bin = str(cp_policy["bin"])
-    eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
 
     check_input()
     crossproof_evidence = _run_post_verify_crossproof(
@@ -729,6 +732,8 @@ def open_pr_with_wal(
     pre_dispatch_tx_check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """Create a PR through the external WAL with ownership and branch/prod gates."""
+    from gateforge.routing.quota import check_unscoped_launch
+    check_unscoped_launch(Path(state_root))
     st_root = Path(state_root)
     store = ControlPlaneStore(st_root / "state.db")
     wal = ExternalWAL(store)
@@ -751,6 +756,7 @@ def open_pr_with_wal(
         legacy_kwargs: dict[str, Any] = {"repo_id": repo_id, "branch_name": branch_name}
         if run.get("external_pr_number") is not None:
             legacy_kwargs["pr_number"] = run.get("external_pr_number")
+        check_unscoped_launch(st_root)
         legacy_guard.assert_not_legacy_owned(**legacy_kwargs)
 
     check_branch_and_production_gate(

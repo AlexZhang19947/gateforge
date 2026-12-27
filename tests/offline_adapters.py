@@ -29,3 +29,16 @@ def replay_recording(adapter, recorded, *, prompt, cwd, model, effort):
             cmd, timeout = steps.send(reply)
         except StopIteration as done:
             return done.value
+
+
+def allow_recorded_crossproof(case):
+    """Only tests may supply an in-memory reply. Never start an executable."""
+    def recorded(runner):
+        if runner is None:
+            from gateforge.adapters.crossproof import CrossproofUnavailableError
+            raise CrossproofUnavailableError("CROSSPROOF_ISOLATION_REQUIRED")
+        return runner
+
+    stub = patch("gateforge.adapters.crossproof._transport", side_effect=recorded)
+    stub.start()
+    case.addCleanup(stub.stop)

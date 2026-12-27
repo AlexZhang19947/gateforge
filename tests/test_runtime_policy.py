@@ -395,7 +395,10 @@ class PolicyTests(unittest.TestCase):
                 report = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=root,
                                         slot_name="slot:coder", probe=True)
                 self.assertEqual(report["inference"], "NOT_STARTED")
-                self.assertIn(report["reason"], ("PROBE_ALREADY_REGISTERED", "GO_ALLOWANCE_UNRESOLVED"))
+                if state == "APPLIED":  # No verified result or COMPLETED run in this sample.
+                    self.assertEqual(report["reason"], "GO_SCOPE_UNVERIFIED")
+                else:
+                    self.assertIn(report["reason"], ("PROBE_ALREADY_REGISTERED", "GO_ALLOWANCE_UNRESOLVED"))
                 self.assertEqual(len(store.list_runs()), 1)
         self.assertFalse(any(args[1] == "run" for args, _, _ in self.calls))
 

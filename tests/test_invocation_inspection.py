@@ -15,7 +15,7 @@ from gateforge.core.model_invocation import Attempt, digest
 from gateforge.core.store import ControlPlaneStore
 
 
-def seed_ledger(root, state="UNKNOWN", *, cap=1):
+def seed_ledger(root, state="UNKNOWN", *, cap=1, verified=False):
     from legacy_probe import LegacyStore
     store = LegacyStore(root / "state.db")
     policy = dict(account_ref="b"*64, workspace_ref="a"*64, runtime_id="synthetic", max_in_flight=cap)
@@ -29,7 +29,16 @@ def seed_ledger(root, state="UNKNOWN", *, cap=1):
     attempt = Attempt.prepare(store, run, "slot:coder", {"binding": "d"*64}, lambda conn: None)
     if state != "PREPARED":
         attempt.advance("PREPARED", "DISPATCHED")
-        attempt.advance("DISPATCHED", "UNKNOWN" if state == "UNKNOWN" else "RESULT")
+        proof = {}
+        if verified:
+            proof["verification"] = {
+                "source":"native_assistant_message", "identity_status":"VERIFIED", "verified":True,
+                "completed":True, "invocation_id":attempt.attempt_id, "request_id":attempt.request_id,
+                "slot":"slot:coder", "track":"standard", "declared_model":slot["model"], "requested_variant":"high",
+                "native_steps":[{"model":slot["model_id"], "provider":"opencode-go", "variant":"high",
+                                 "finish":"stop", "message_id":"msg_synthetic"}],
+                "runtime":{**policy, "binding":"d"*64, "mode":"probe", "service":"standalone"}}
+        attempt.advance("DISPATCHED", "UNKNOWN" if state == "UNKNOWN" else "RESULT", **proof)
     if state == "CHECKING":
         attempt.advance("RESULT", "COMMITTING")
         attempt.advance("COMMITTING", "COMMITTED")
@@ -428,15 +437,11 @@ class InspectTests(unittest.TestCase):
         self.assertFalse((self.root / "model-locks").exists())
 
     def test_external_process_has_no_inherited_database(self):
-        import os
-        from gateforge.adapters.crossproof import _external_process
-        with patch.dict(os.environ, {"OPENCODE_DB":str(self.db), "OPENCODE_SERVER":"private"}), \
-             patch("gateforge.adapters.crossproof.run_in_process_group") as launch:
+        from gateforge.adapters.crossproof import _external_process, CrossproofUnavailableError
+        with patch("subprocess.Popen") as launch, self.assertRaisesRegex(
+                CrossproofUnavailableError, "CROSSPROOF_ISOLATION_REQUIRED"):
             _external_process(["synthetic"], cwd=None, timeout_seconds=1)
-        env = launch.call_args.kwargs["env"]
-        self.assertNotEqual(env["OPENCODE_DB"], str(self.db))
-        self.assertNotIn("OPENCODE_SERVER", env)
-        self.assertNotEqual(env["HOME"], os.environ["HOME"])
+        launch.assert_not_called()
 
     def test_forged_terminal_does_not_clear_any_projection(self):
         from gateforge.core.fsm import TransitionError
@@ -497,17 +502,25 @@ class InspectTests(unittest.TestCase):
         from gateforge.ops.orchestrator import resume_run_pipeline
         from gateforge.ops.usage import usage_report
         from gateforge.routing.quota import check_capacity, check_unscoped_launch
-        for mutation in ("valid", "repeat", "missing", "swap"):
+        for mutation in ("valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal"):
             with self.subTest(mutation=mutation):
                 root = self.root / mutation
-                attempt = seed_ledger(root, "RESULT")
+                attempt = seed_ledger(root, "RESULT", verified=mutation != "no-proof")
                 rid = attempt.run_id
                 attempt.store.update_run_cas(
                     rid, attempt.epoch, expected_phase="IMPLEMENT", status="COMPLETED",
                     pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
                     require_no_blocking_wal=True)
                 with attempt.store.transaction() as db:
-                    if mutation == "repeat":
+                    if mutation == "running":
+                        db.execute("UPDATE runs SET status='RUNNING'")
+                    elif mutation == "epoch":
+                        db.execute("UPDATE runs SET owner_epoch=2")
+                    elif mutation == "other-wal":
+                        db.execute("INSERT INTO wal_ops(run_id,owner_epoch,op_type,idempotency_key,state,request_json,"
+                                   "created_at,updated_at) VALUES (?,1,'pr_create','other','MANUAL_REQUIRED','{}','a','a')",
+                                   (rid,))
+                    elif mutation == "repeat":
                         db.execute("UPDATE events SET event_type='MODEL_DISPATCHED' WHERE event_type='MODEL_RESULT'")
                     elif mutation == "missing":
                         db.execute("DELETE FROM events WHERE event_type='MODEL_DISPATCHED'")

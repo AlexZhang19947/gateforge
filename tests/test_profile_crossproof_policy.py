@@ -224,6 +224,10 @@ def _make_fake_crossproof_runner(captured_cmds: list[list[str]]):
 
 
 class TestProfileCrossproofPolicy(unittest.TestCase):
+    def setUp(self):
+        from offline_adapters import allow_recorded_crossproof
+        allow_recorded_crossproof(self)
+
     def test_validate_crossproof_policy_defaults_and_errors(self) -> None:
         normalized = validate_crossproof_policy({})
         self.assertEqual(normalized["enabled_tiers"], ["M", "L"])

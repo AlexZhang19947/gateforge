@@ -61,12 +61,13 @@ def run_doctor(
                     cp_cfg.get("discuss_verifier") == "crossproof"
                     or cp_cfg.get("verify_verifier") == "crossproof"
                 )
-                cp_ok = (cp_found is not None) if requires_cp else True
+                cp_ok = not requires_cp
                 checks.append(
                     {
                         "name": f"crossproof:{project_id}",
                         "ok": cp_ok,
                         "detail": (
+                            "CROSSPROOF_ISOLATION_REQUIRED "
                             f"tiers={cp_cfg.get('enabled_tiers')}, risks={cp_cfg.get('enabled_risks')}, "
                             f"discuss={cp_cfg.get('discuss_verifier')}, verify={cp_cfg.get('verify_verifier')}, "
                             f"bin={cp_found or 'not_in_path'}, auto_trace_dir={cp_cfg.get('auto_trace_dir')}"

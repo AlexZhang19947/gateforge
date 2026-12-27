@@ -19,6 +19,20 @@ def _stamp(s):
             s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
+def ledger_path(path: Path) -> Path:
+    """Ordinary live SQLite access without POSIX ownership assumptions on Windows."""
+    if os.name == "posix":
+        return local_file(path)
+    path = path.absolute()
+    info = path.lstat()
+    if (".." in path.parts or path.resolve(strict=True) != path
+            or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or any(getattr(p.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                   for p in (path, *path.parents))):
+        raise UnstableSnapshot
+    return path
+
+
 def local_file(path: Path, *, private: bool = False) -> Path:
     """Reject remapping via parent links, including components hidden by '..'."""
     if ".." in path.parts:
@@ -113,6 +127,9 @@ def snapshot(path: Path, tables: dict, *, private=False, version=None, extension
 
         def authorize(action, table, column, schema, source):
             if not source:
+                if (extensions is not None and action == sqlite3.SQLITE_PRAGMA
+                        and table == "user_version" and column is None):
+                    return sqlite3.SQLITE_OK
                 if action == sqlite3.SQLITE_SELECT:
                     return sqlite3.SQLITE_OK
                 if action == sqlite3.SQLITE_READ and table in tables and column in tables[table]:

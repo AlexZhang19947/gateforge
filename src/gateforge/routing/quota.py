@@ -106,9 +106,13 @@ class QuotaManager:
 
 
 def independent_slot(slot):
-    return (slot.get("subscription_policy") is None and slot.get("adapter") in ("codex_cli", "orca_host")
-            and slot.get("model") and not slot["model"].startswith(("opencode-go/", "opencode/"))
-            and slot.get("provider_id") not in ("opencode", "opencode-go"))
+    from gateforge.routing.identity import resolve_adapter
+    if slot.get("subscription_policy") is not None or not slot.get("model"):
+        return False
+    try:
+        return resolve_adapter(slot) in ("codex_cli", "orca_host")
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
@@ -120,7 +124,7 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
 
     from gateforge.core.invocation_facts import conflicting_runs
     external = policy is None
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
+    if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
         raise TransitionError("GO_SCOPE_UNVERIFIED")
     if conflicting_runs(conn):
         raise TransitionError("GO_SCOPE_UNVERIFIED")
@@ -133,7 +137,7 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
     pending = conn.execute(
         "SELECT r.routing_snapshot_json,m.role,m.state,m.attempt_id,r.run_id "
         "FROM runs r LEFT JOIN model_invocations m ON m.run_id=r.run_id "
-        "WHERE (r.repo_id='synthetic:probe' OR substr(r.run_id,1,6)='probe_') AND (m.state IS NULL OR m.state NOT IN "
+        "WHERE (r.repo_id='synthetic:probe' OR r.run_id GLOB 'probe_*') AND (m.state IS NULL OR m.state NOT IN "
         "('DISPATCHED','UNKNOWN','APPLIED','FAILED_CONFIRMED','REJECTED'))")
     for route, role, state, aid, rid in pending:
         if (preparing and state == "PREPARED" and preparing.attempt_id == aid and preparing.run_id == rid):
@@ -195,6 +199,25 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
         raise TransitionError("GO_CONCURRENCY_LIMIT")
 
 
+def check_unscoped_preview(state_root):
+    """Use a pinned read for issue lookups. Never create SQLite sidecars."""
+    import os
+    import sqlite3
+    from gateforge.core.fsm import TransitionError
+    from gateforge.ops.inspection import ledger_snapshot
+
+    if os.name != "posix":
+        return check_unscoped_launch(state_root)
+    path = state_root / "state.db"
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        with ledger_snapshot(path) as (db, _):
+            require_capacity(db, None)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise TransitionError("GO_SCOPE_UNVERIFIED") from None
+
+
 def check_unscoped_launch(state_root):
     """External scripts/callbacks have no proof of separation from this root."""
     check_capacity(state_root, None)
@@ -203,13 +226,13 @@ def check_unscoped_launch(state_root):
 def check_capacity(state_root, policy: dict | None, *, owner=None) -> None:
     import sqlite3
     from gateforge.core.fsm import TransitionError
-    from gateforge.core.snapshot import local_file
+    from gateforge.core.snapshot import ledger_path
 
     path = state_root / "state.db"
     if not path.exists() and not path.is_symlink() and owner is None:
         return
     try:
-        path = local_file(path)
+        path = ledger_path(path)
         with closing(ControlPlaneStore(path, read_only=True)._connect()) as conn:
             conn.execute("PRAGMA trusted_schema=OFF")
             conn.execute("BEGIN")

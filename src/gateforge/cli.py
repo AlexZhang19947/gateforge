@@ -60,8 +60,9 @@ def compute_dry_run_plan(
     config_root: Path | None = None,
     repo_root: Path | None = None,
     github_client: Any = None,
+    state_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Pure plan computation: performs zero file writes, zero external calls, zero model invocations."""
+    """Plan locally, with an optional guarded read of issue ownership."""
     models_cfg = load_models_config(config_root=config_root)
     profile = load_project_profile(project_id, repo_root=repo_root, config_root=config_root)
     repos = profile.get("repos", {})
@@ -106,6 +107,7 @@ def compute_dry_run_plan(
                 repo_id=repo_cfg["repo_id"],
                 issue_number=gh_issue,
                 client=github_client,
+                state_root=state_root,
             )
     return plan
 
@@ -585,6 +587,7 @@ def _main(argv: list[str] | None = None) -> int:
                 gh_issue=args.gh_issue,
                 timeout_seconds=args.timeout,
                 config_root=config_root,
+                state_root=args.state_root,
             )
             print(json.dumps(plan, indent=2))
             return 0
@@ -631,13 +634,8 @@ def _main(argv: list[str] | None = None) -> int:
             report = reconcile_runs_readonly(state_root=state_root, project_id=args.project)
             print(json.dumps(report, indent=2))
             return 0
-        path = state_root / "state.db"
-        from gateforge.ops.inspection import probe_index
-        probes, count = probe_index(state_root, project_id=args.project)
-        runs = list(probes.values())
-        if count > len(probes):
-            runs.extend(r for r in ControlPlaneStore(path, read_only=True).list_runs(args.project)
-                        if r["run_id"] not in probes)
+        from gateforge.ops.inspection import inventory
+        _, runs, _ = inventory(state_root, project_id=args.project)
         print(json.dumps({"runs": runs}, indent=2))
         return 0
 

@@ -749,6 +749,10 @@ def _sample_crossproof_payload(trace_dir: Path, *, ok: bool = True) -> dict[str,
 
 
 class TestBatch3CrossproofAdapter(unittest.TestCase):
+    def setUp(self):
+        from offline_adapters import allow_recorded_crossproof
+        allow_recorded_crossproof(self)
+
     def test_command_builder_and_unavailable_detection(self) -> None:
         cmd = build_crossproof_decide_command(
             executable="/usr/local/bin/crossproof",

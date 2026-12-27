@@ -95,6 +95,9 @@ def _install(db, lab, backup_ref):
         for action in ("INSERT", "UPDATE", "DELETE"):
             aliases = {"INSERT": ("NEW",), "UPDATE": ("OLD", "NEW"), "DELETE": ("OLD",)}[action]
             clause = " OR ".join(f"{a}.{key} IN (SELECT run_id FROM invocation_resolutions)" for a in aliases)
+            if table == "locks":
+                clause += " OR " + " OR ".join(
+                    f"{a}.lock_key IN (SELECT 'drive:'||run_id FROM invocation_resolutions)" for a in aliases)
             if action in ("INSERT", "UPDATE"):
                 # A stale connection may have recursive_triggers off. REPLACE
                 # can then evict a sealed row without firing its DELETE guard.

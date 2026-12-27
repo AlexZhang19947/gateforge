@@ -14,7 +14,6 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import quote
 
 from gateforge.core.redactor import redact_obj
 
@@ -161,13 +160,12 @@ class ControlPlaneStore:
         self.db_path = Path(db_path)
         self.read_only = bool(read_only)
         if not self.read_only:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
-            encoded_path = quote(str(self.db_path.resolve()), safe="/")
-            uri = f"file:{encoded_path}?mode=ro"
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON;")
@@ -308,10 +306,14 @@ class ControlPlaneStore:
 
     def list_runs(self, project_id: str | None = None) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
-            if project_id:
+            if project_id is not None:
                 rows = conn.execute("SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
+        return self.decode_runs(rows)
+
+    @staticmethod
+    def decode_runs(rows):
         out = []
         for row in rows:
             data = dict(row)
@@ -327,6 +329,7 @@ class ControlPlaneStore:
         *,
         increment_epoch: bool = False,
         expected_phase: str | None = None,
+        expected_status: str | None = None,
         require_no_blocking_wal: bool = False,
         pre_commit_check: Any = None,
         event_type: str | None = None,
@@ -368,6 +371,8 @@ class ControlPlaneStore:
                 set_clauses.append(f"{key} = ?")
                 params.append(value)
 
+        relinquish = fields.get("status") in ("CANCELLED", "SUPERSEDED", "TAKEN_OVER")
+        increment_epoch = increment_epoch or relinquish
         new_epoch = expected_epoch + 1 if increment_epoch else expected_epoch
         if increment_epoch:
             set_clauses.append("owner_epoch = ?")
@@ -379,8 +384,22 @@ class ControlPlaneStore:
             where_clauses.append("phase = ?")
             params.append(expected_phase)
 
+        if expected_status is not None:
+            where_clauses.append("status = ?")
+            params.append(expected_status)
+
         enforce_wal_clean = bool(require_no_blocking_wal) or (fields.get("phase") == "CLOSED")
         with self.transaction(run_id=run_id) as conn:
+            # Check the full reservation under the write lock, before callbacks
+            # or releasing anything owned by the current controller.
+            current = conn.execute("SELECT owner_epoch,phase,status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if not current or current["owner_epoch"] != expected_epoch:
+                raise EpochConflictError("Stale run owner")
+            if current["status"] in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
+                raise PhaseConflictError("Terminal run cannot transition")
+            if ((expected_phase is not None and current["phase"] != expected_phase)
+                    or (expected_status is not None and current["status"] != expected_status)):
+                raise PhaseConflictError("Run phase or status changed")
             if pre_commit_check is not None:
                 pre_commit_check(conn)
             if enforce_wal_clean:
@@ -408,6 +427,12 @@ class ControlPlaneStore:
                         f"Concurrent phase change for run {run_id}: expected {expected_phase!r}, actual {current['phase']!r}"
                     )
                 raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
+            if relinquish:
+                conn.execute("DELETE FROM locks WHERE owner_epoch=? AND (owner_run_id=? OR "
+                             "(lock_key=? AND instr(owner_run_id,?)=1))",
+                             (expected_epoch, run_id, "drive:" + run_id, run_id + ":drv:"))
+                if fields["status"] != "TAKEN_OVER":
+                    conn.execute("DELETE FROM domain_claims WHERE run_id=?", (run_id,))
             if event_type:
                 self._append_event_tx(conn, run_id, new_epoch, event_type, event_payload or {})
         return self.get_run(run_id)
@@ -553,6 +578,10 @@ class ControlPlaneStore:
                     "SELECT * FROM receipts WHERE run_id = ? ORDER BY receipt_id ASC",
                     (run_id,),
                 ).fetchall()
+        return self.decode_receipts(rows)
+
+    @staticmethod
+    def decode_receipts(rows):
         return [
             {
                 "receipt_id": r["receipt_id"],

@@ -2,9 +2,66 @@
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
 
 from gateforge.core.metering import unique_fields
 from gateforge.core.model_invocation import FENCE, TERMINAL, TRANSITIONS, digest
+
+
+def probe_lock_count(db, rid):
+    # Driver rows use a per-controller owner, not the run ID itself.
+    return db.execute("SELECT count(owner_run_id) FROM locks WHERE owner_run_id=? OR lock_key=?",
+                      (rid, "drive:" + rid)).fetchone()[0]
+
+
+def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
+    """The historical doctor only closed a verified single-step result."""
+    if not re.fullmatch(r"probe_[a-f0-9]{64}", rid):
+        return False
+    run = conn.execute("SELECT repo_id,status,owner_epoch,phase,track,active_executor_pid,active_candidate_id,"
+                       "external_pr_number,worktree_path,branch_name FROM runs WHERE run_id=?", (rid,)).fetchone()
+    if not run or tuple(run) != ("synthetic:probe","COMPLETED",epoch,"IMPLEMENT","standard",None,None,None,None,None):
+        return False
+    if (conn.execute("SELECT count(run_id) FROM model_invocations WHERE run_id=?", (rid,)).fetchone()[0] != 1
+            or conn.execute("SELECT 1 FROM wal_ops WHERE run_id=?", (rid,)).fetchone()
+            or probe_lock_count(conn, rid)
+            or conn.execute("SELECT 1 FROM domain_claims WHERE run_id=?", (rid,)).fetchone()
+            or conn.execute("SELECT 1 FROM contracts WHERE run_id=?", (rid,)).fetchone()):
+        return False
+    events = [tuple(r) for r in conn.execute("SELECT owner_epoch,event_type FROM events "
+                                           "WHERE run_id=? ORDER BY event_id", (rid,))]
+    if events != [(epoch, kind) for kind in ("RUN_CREATED","MODEL_DISPATCHED","MODEL_RESULT","MODEL_APPLIED")]:
+        return False
+    proof = ck["verification"]
+    policy = slot["subscription_policy"]
+    binding = ck["input"]["binding"]
+    if not (proof["invocation_id"] == aid and proof["request_id"] == req
+            and proof["verified"] is True and proof["completed"] is True
+            and proof["identity_status"] == "VERIFIED" and proof["declared_model"] == slot["model"]
+            and proof["requested_variant"] == slot["effort"] and slot["provider_id"] == "opencode-go"
+            and re.fullmatch("[a-f0-9]{64}", binding)):
+        return False
+    if proof["source"] == "simulated_probe":
+        # A marker alone can never close a v1 row. Require the v2 grant,
+        # immutable audit and the single matching simulated receipt.
+        if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+            return False
+        grant = conn.execute("SELECT plan_ref FROM probe_grants WHERE run_id=?", (rid,)).fetchone()
+        receipts = conn.execute("SELECT receipt_type,payload_json FROM receipts WHERE run_id=?", (rid,)).fetchall()
+        return bool(grant and grant[0] == binding and len(receipts) == 1
+                    and receipts[0][0] == "simulated_probe"
+                    and json.loads(receipts[0][1], object_pairs_hook=unique_fields)["attempt_ref"] == digest(aid))
+    runtime = proof["runtime"]
+    steps = proof["native_steps"]
+    return (proof["source"] == "native_assistant_message" and proof["slot"] == role
+            and proof["track"] == "standard" and runtime["mode"] == "probe"
+            and runtime["service"] == "standalone" and runtime["binding"] == binding
+            and all(runtime[k] == policy[k] for k in ("account_ref","workspace_ref"))
+            and isinstance(steps, list) and len(steps) == 1
+            and steps[0]["model"] == slot["model_id"] and steps[0]["provider"] == "opencode-go"
+            and steps[0]["variant"] == slot["effort"] and steps[0]["finish"] == "stop"
+            and not conn.execute("SELECT 1 FROM receipts WHERE run_id=?", (rid,)).fetchone())
 
 
 def conflicting_runs(conn):
@@ -53,12 +110,16 @@ def conflicting_runs(conn):
             if (req != expected or role not in ("slot:coder", "slot:auditor")
                     or fp != digest([cfg, repo, branch, work, ck["input"]])):
                 conflicts.add(rid)
-            policy = cfg["frozen_slots"][role].get("subscription_policy")
+            slot = cfg["frozen_slots"][role]
+            if state in TERMINAL and (state != "APPLIED" or phase != "IMPLEMENT" or n != 1 or candidate
+                                      or not _complete_probe(conn, rid, epoch, aid, req, role, slot, ck)):
+                conflicts.add(rid)
+            policy = slot.get("subscription_policy")
             if policy and state != "PREPARED":
                 for k in ("workspace_ref", "max_in_flight"):
                     if ck["allowance"][k] != policy[k] or type(ck["allowance"][k]) is not type(policy[k]):
                         conflicts.add(rid)
-        except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
+        except (TypeError, ValueError, KeyError, AttributeError, RecursionError, sqlite3.Error):
             conflicts.add(rid)
     conflicts.update(k[0] for k in fences)
     conflicts.update(k[0] for k in paths)

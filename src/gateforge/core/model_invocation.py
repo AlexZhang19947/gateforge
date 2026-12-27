@@ -117,7 +117,10 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
         from gateforge.ops.inspection import probe_index
         entries, _ = probe_index(store.db_path.parent, run_id=run["run_id"])
         return entries.get(run["run_id"])
-    row = pending(store, run["run_id"])
+    return pending_summary(pending(store, run["run_id"]), run)
+
+
+def pending_summary(row, run):
     if not row:
         return None
     uncertain = row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]

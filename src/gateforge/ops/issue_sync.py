@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from gateforge.adapters.integrations.github import (
@@ -55,19 +56,26 @@ def check_issue_claim_status(
     issue_number: int,
     client: GitHubClient | None = None,
     current_login: str | None = None,
+    state_root: Path | None = None,
     in_progress_labels: tuple[str, ...] = DEFAULT_IN_PROGRESS_LABELS,
 ) -> dict[str, Any]:
     """Read-only check whether a GitHub issue is already claimed by someone else."""
     parsed = parse_github_repo_id(repo_id)
     if parsed is None:
         return {"status": "SKIPPED_NON_GITHUB", "issue_number": issue_number}
+    from gateforge.routing.config import default_state_root
+    from gateforge.routing.quota import check_unscoped_preview
+    root = state_root or default_state_root()
+    check_unscoped_preview(root)
     gh = _build_client(client)
     if gh is None:
         return {"status": "SKIPPED_NO_AUTH", "issue_number": issue_number}
 
     owner, repo = parsed
     try:
+        check_unscoped_preview(root)
         issue = gh.get_issue(owner, repo, issue_number)
+        check_unscoped_preview(root)
         login = current_login or gh.get_authenticated_login()
     except (GitHubAPIError, OSError, RuntimeError) as exc:
         return {"status": "CHECK_ERROR", "issue_number": issue_number, "error": str(exc)}
@@ -146,7 +154,9 @@ def claim_github_issue(
     in_progress_label = gh_cfg.get("in_progress_label")
 
     try:
+        check_unscoped_launch(store.db_path.parent)
         target_assignee = str(default_assignee).strip() if default_assignee else gh.get_authenticated_login()
+        check_unscoped_launch(store.db_path.parent)
         issue = gh.get_issue(owner, repo, issue_number)
     except (GitHubAPIError, OSError, RuntimeError) as exc:
         return {
@@ -181,16 +191,19 @@ def claim_github_issue(
 
     def _dispatch(_request: dict[str, Any]) -> dict[str, Any]:
         if target_assignee.lower() not in {a.lower() for a in assignees}:
+            check_unscoped_launch(store.db_path.parent)
             gh.add_assignees(owner, repo, issue_number, [target_assignee])
         added_label: str | None = None
         if isinstance(in_progress_label, str) and in_progress_label.strip():
             added_label = in_progress_label.strip()
+            check_unscoped_launch(store.db_path.parent)
             gh.add_labels(owner, repo, issue_number, [added_label])
         body = (
             f"Status: **In Progress** (claimed by @{target_assignee})\n"
             f"- Working branch: `{branch_name}` (target base: `{base_branch}`)\n"
             f"- Delivery run: `{run_id}`"
         )
+        check_unscoped_launch(store.db_path.parent)
         gh.upsert_idempotent_issue_linkback(owner, repo, issue_number, run_id, body)
         return {
             "claimed": True,

@@ -213,7 +213,6 @@ class RunStateMachine:
         if status is not None and status not in VALID_STATUSES:
             raise TransitionError(f"Unknown status: {status!r}")
         current_phase = str(run["phase"])
-        expected_phase_guard: str | None = None
         if phase is not None:
             if phase == "CLOSED":
                 raise TransitionError("Direct transition to CLOSED is forbidden; use confirm_done()")
@@ -223,7 +222,6 @@ class RunStateMachine:
                     f"Illegal phase transition for run {run_id}: {current_phase!r} -> {phase!r} "
                     f"(allowed: {sorted(allowed_targets)})"
                 )
-            expected_phase_guard = current_phase
 
         updates: dict[str, Any] = dict(extra)
         if phase is not None:
@@ -234,7 +232,8 @@ class RunStateMachine:
             return self.store.update_run_cas(
                 run_id,
                 expected_epoch,
-                expected_phase=expected_phase_guard,
+                expected_phase=current_phase,
+                expected_status=run["status"],
                 require_no_blocking_wal=require_no_blocking_wal,
                 pre_commit_check=pre_commit_check,
                 event_type=event_type,
@@ -546,13 +545,18 @@ class RunStateMachine:
         run = self.store.business_run(run_id)
         if run["status"] in TERMINAL_STATUSES:
             raise TransitionError(f"Cannot takeover terminal run {run_id}")
+        self.store.assert_epoch(run_id, expected_epoch)
         if not is_executor_stopped_fn(run.get("active_executor_pid")):
             raise TransitionError("TAKEOVER_DENIED: active executor is still running; stop it before takeover")
-        self.locks.release_all_for_run(run_id)
+        def unchanged_executor(db):
+            pid = db.execute("SELECT active_executor_pid FROM runs WHERE run_id=?", (run_id,)).fetchone()[0]
+            if pid != run.get("active_executor_pid"):
+                raise TransitionError("TAKEOVER_DENIED: executor changed")
         return self.store.update_run_cas(
             run_id,
             expected_epoch,
-            increment_epoch=True,
+            increment_epoch=True, pre_commit_check=unchanged_executor,
+            expected_phase=run["phase"], expected_status=run["status"],
             status="TAKEN_OVER",
             active_executor_pid=None,
             event_type="HUMAN_TAKEOVER",
@@ -585,6 +589,7 @@ class RunStateMachine:
             run_id,
             expected_epoch,
             increment_epoch=True,
+            expected_phase=run["phase"], expected_status="TAKEN_OVER",
             status="RUNNING",
             event_type="HUMAN_HANDBACK",
         )
@@ -594,23 +599,19 @@ class RunStateMachine:
         return self.submit_handoff(run_id, new_epoch, handoff, high_risk_paths=high_risk_paths)
 
     def abort(self, run_id: str, expected_epoch: int, reason: str = "") -> dict[str, Any]:
-        self.locks.release_all_for_run(run_id)
-        self.claims.release_all(run_id)
         return self.transition(
             run_id,
             expected_epoch,
-            status="CANCELLED",
+            status="CANCELLED", increment_epoch=True,
             event_type="RUN_ABORTED",
             event_payload={"reason": reason},
         )
 
     def supersede(self, run_id: str, expected_epoch: int, replaced_by: str) -> dict[str, Any]:
-        self.locks.release_all_for_run(run_id)
-        self.claims.release_all(run_id)
         return self.transition(
             run_id,
             expected_epoch,
-            status="SUPERSEDED",
+            status="SUPERSEDED", increment_epoch=True,
             event_type="RUN_SUPERSEDED",
             event_payload={"replaced_by": replaced_by},
         )

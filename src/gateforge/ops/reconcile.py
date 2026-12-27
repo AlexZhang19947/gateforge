@@ -10,10 +10,6 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from gateforge.core import model_invocation as models
-from gateforge.core.store import ControlPlaneStore
-from gateforge.core.wal import ExternalWAL
-
 
 def is_pid_alive(pid: int | None) -> bool:
     """Return True if a positive OS PID appears alive, False otherwise."""
@@ -185,17 +181,15 @@ def reconcile_runs_readonly(
             "runs": [],
         }
 
-    from gateforge.ops.inspection import probe_index
-    probes, count = probe_index(state_root, project_id=project_id)
+    from gateforge.ops.inspection import inventory
+    probes, runs, facts = inventory(Path(state_root), project_id=project_id, details=True)
+    count = len(runs)
     if probes:
         manual = [r for r in probes.values() if r["action"] == "MANUAL_REQUIRED"]
         return {"read_only": True, "side_effects": "none", "db_exists": True, "total_runs": count,
                 "running_runs": sum(r["status"] == "RUNNING" for r in probes.values()),
                 "sealed_runs": [r for r in probes.values() if r["action"] == "SEALED"],
                 "scope": "STATIC_ONLY", "orphan_candidates": manual, "runs": list(probes.values())}
-    store = ControlPlaneStore(db_path, read_only=True)
-    wal = ExternalWAL(store)
-    runs = store.list_runs(project_id=project_id)
     orphan_candidates: list[dict[str, Any]] = []
     running_count = 0
 
@@ -207,9 +201,7 @@ def reconcile_runs_readonly(
         pid = run.get("active_executor_pid")
         pid_alive = bool(pid_alive_fn(pid))
         worktree = worktree_inspector(run.get("worktree_path"))
-        pending_wal = wal.list_pending_reconcile(run_id)
-        manual_wal = wal.list_manual_required(run_id)
-        receipts = store.list_receipts(run_id)
+        pending_wal, manual_wal, receipts, model = facts[run_id]
 
         last_exit_code: int | None = None
         last_timed_out: bool | None = None
@@ -232,7 +224,6 @@ def reconcile_runs_readonly(
             last_exit_code=last_exit_code,
             external_state=external_state,
         )
-        model = models.summary(store, run)
         if model:
             classification = "MODEL_" + model["state"]
             recommendation = model["action"]
