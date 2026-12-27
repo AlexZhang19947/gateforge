@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 import shutil
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.process_utils import (
     call_runner,
-    extract_metadata_from_text,
-    parse_json_events,
 )
 
 
@@ -80,11 +77,7 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds,
             env=None,
         )
-        if launch.exit_code != 0:
-            raise RuntimeError(f"orca agent launch failed (exit={launch.exit_code}): {launch.stderr or launch.stdout}")
-        session_id = _parse_session_id(launch.stdout)
-        if not session_id:
-            raise RuntimeError(f"orca agent launch did not report a session_id: {launch.stdout!r}")
+        session_id = _acknowledge(launch)
 
         send = call_runner(
             self._runner,
@@ -93,11 +86,7 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds,
             env=None,
         )
-        if send.exit_code != 0:
-            raise RuntimeError(f"orca agent send failed (exit={send.exit_code}): {send.stderr or send.stdout}")
-        request_id = _parse_request_id(send.stdout)
-        if not request_id:
-            raise RuntimeError(f"orca agent send did not report a request_id: {send.stdout!r}")
+        request_id = _acknowledge(send, session=session_id)
 
         wait_budget = max(1, int(timeout_seconds))
         wait = call_runner(
@@ -107,10 +96,7 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds + 10.0,
             env=None,
         )
-        if wait.exit_code != 0:
-            raise RuntimeError(
-                f"orca agent wait failed (exit={wait.exit_code}): {wait.stderr or wait.stdout}"
-            )
+        _acknowledge(wait, session=session_id, request=request_id)
 
         read = call_runner(
             self._runner,
@@ -119,126 +105,95 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds,
             env=None,
         )
-        from gateforge.core.metering import unique_fields
         try:
-            envelope = json.loads(read.stdout, object_pairs_hook=unique_fields)
-        except ValueError:
-            envelope = {}
-        if not isinstance(envelope, dict) or envelope.get("ok") is False:
-            envelope = {}
-        result = envelope.get("result", envelope)
-        if not isinstance(result, dict) or result.get("ok") is False:
-            result = {}
-        # A result from another session cannot supply even a usage snapshot.
-        # A verified session may still provide counters without a verified model.
-        usage = result.get("usage")
-        sources = [result, envelope]
-        # Explicit identifiers on the preceding acknowledgements must agree
-        # too. Their generic envelope id need not be the message request id.
-        for response in (send, wait):
-            if not response.stdout.lstrip().startswith("{"):
-                continue
-            try:
-                ack = json.loads(response.stdout, object_pairs_hook=unique_fields)
-            except ValueError:
-                ack = None
-            if not isinstance(ack, dict) or ack.get("ok") is False:
-                result = {}
-                break
-            sources.append(ack)
-            if isinstance(ack.get("result"), dict):
-                sources.append(ack["result"])
-        if isinstance(usage, dict):
-            sources.append(usage)
-        session_keys = ("session_id", "sessionId", "sessionID", "orcaSessionId")
-        request_keys = ("request_id", "requestId", "requestID")
-        matches = (read.exit_code == 0 and not any(r.timed_out for r in (launch,send,wait,read))
-                   and any(k in result for k in session_keys)
-                   and all(obj[k] == session_id for obj in sources for k in session_keys if k in obj)
-                   and all(obj[k] == request_id for obj in sources for k in request_keys if k in obj))
-        actual_model = result.get("model") if matches else None
+            records = _records(read)
+            if len(records) != 1:
+                raise ValueError
+            result = records[0].get("result", records[0])
+            if not isinstance(result, dict) or not any(k in result for k in SESSION_KEYS):
+                raise ValueError
+            usage = result.get("usage")
+            if isinstance(usage, dict):
+                records.append(usage)
+            _identity(records, SESSION_KEYS, expected=session_id)
+            _identity(records, REQUEST_KEYS, expected=request_id)
+            actual_model = result.get("model")
+            attributable = True
+        except (ValueError, TypeError, RecursionError):
+            actual_model, usage, attributable = None, None, False
         return EngineInvocationResult(
             exit_code=read.exit_code,
             evidence_source="orca_read" if actual_model else "unknown",
-            stdout=read.stdout if matches else "",
+            stdout=read.stdout if attributable else "",
             stderr=read.stderr,
             declared_model=model,
             actual_model=actual_model,
             session_id=session_id,
-            usage=usage if matches and isinstance(usage, dict) else None,
+            usage=usage if isinstance(usage, dict) else None,
+            timed_out=read.timed_out,
+            exit_reason=read.exit_reason if attributable else "unknown",
         )
 
 
-_REQUEST_ID_RE = re.compile(
-    r"(?im)\brequest[_-]?id\s*[:=]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,200})"
-)
+SESSION_KEYS = ("session_id", "sessionId", "sessionID", "orcaSessionId", "thread_id", "threadId",
+                "conversation_id", "conversationId")
+REQUEST_KEYS = ("request_id", "requestId", "requestID")
 
 
-def _parse_request_id(text: str) -> str | None:
-    stripped = text.strip()
-    if not stripped:
-        return None
-    for event in parse_json_events(stripped):
-        for key in ("request_id", "requestId", "requestID", "id"):
-            val = event.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    match = _REQUEST_ID_RE.search(stripped)
-    if match:
-        return match.group(1).rstrip(".,;")
-    if "\n" not in stripped and " " not in stripped:
-        candidate = stripped.strip("\"'")
-        if candidate and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,200}", candidate):
-            return candidate
-    return None
+def _metadata(record):
+    """Only traverse transport wrappers, never assistant text or arbitrary payloads."""
+    yield record
+    for key in ("result", "outcome", "session", "request"):
+        nested = record.get(key)
+        if isinstance(nested, dict):
+            if key in ("session", "request") and "id" in nested:
+                yield {key + "_id": nested["id"]}
+            yield from _metadata(nested)
 
 
-_SESSION_ID_RE = re.compile(
-    r"(?im)\b(?:session[_-]?id|thread[_-]?id|conversation[_-]?id)\s*[:=]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,200})"
-)
+def _records(response):
+    from gateforge.core.metering import unique_fields
+    if response.exit_code != 0 or response.timed_out:
+        raise ValueError
+    data = json.loads(response.stdout, object_pairs_hook=unique_fields)
+    rows = data if isinstance(data, list) else [data]
+    if not rows or not all(isinstance(row, dict) for row in rows):
+        raise ValueError
+    for row in rows:
+        for part in _metadata(row):
+            if (part.get("ok",True) is not True or part.get("success",True) is not True
+                    or part.get("error") is not None or str(part.get("status","")).lower() in
+                    ("failed","error","cancelled","canceled","timeout","timed_out","aborted")):
+                raise ValueError
+    return rows
 
 
-_PLAIN_SESSION_WORD_RE = re.compile(
-    r"(?im)\bsession\s+([A-Za-z0-9][A-Za-z0-9_.:/@+-]{2,})"
-)
+def _identity(rows, keys, *, expected=None):
+    ids = [part[k] for row in rows for part in _metadata(row) for k in keys if k in part]
+    if expected is not None:
+        if any(item != expected for item in ids):
+            raise ValueError
+        return expected
+    if not ids and len(rows) == 1 and "result" not in rows[0]:
+        ids = [rows[0].get("id")]
+    if (not ids or not isinstance(ids[0], str) or not ids[0].strip()
+            or any(item != ids[0] for item in ids)):
+        raise ValueError
+    return ids[0]
 
 
-def _parse_session_id(text: str) -> str | None:
-    stripped = text.strip()
-    if not stripped:
-        return None
-    _, session_id, _ = extract_metadata_from_text(stripped)
-    if session_id:
-        return session_id
-
-    events = parse_json_events(stripped)
-    if events:
-        for event in events:
-            value = event.get("id")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-
-    match = _SESSION_ID_RE.search(stripped)
-    if match:
-        return match.group(1).rstrip(".,;")
-
-    match = _PLAIN_SESSION_WORD_RE.search(stripped)
-    if match:
-        return match.group(1).rstrip(".,;")
-
-    if stripped.startswith("{"):
-        try:
-            parsed = json.loads(stripped)
-        except (json.JSONDecodeError, ValueError):
-            parsed = None
-        if isinstance(parsed, dict):
-            for key in ("session_id", "sessionID", "sessionId", "thread_id", "id"):
-                value = parsed.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-
-    if "\n" not in stripped and " " not in stripped:
-        candidate = stripped.strip("\"'")
-        if candidate and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,200}", candidate):
-            return candidate
-    return None
+def _acknowledge(response, *, session=None, request=None):
+    try:
+        rows = _records(response)
+        sid = _identity(rows, SESSION_KEYS, expected=session)
+        if session is None:
+            return sid
+        rid = _identity(rows, REQUEST_KEYS, expected=request)
+        if request is not None:
+            states = [str(part[k]).lower() for row in rows for part in _metadata(row)
+                      for k in ("state","status") if k in part]
+            if not states or any(s not in ("done","completed","success","succeeded") for s in states):
+                raise ValueError
+        return rid
+    except (ValueError, TypeError, RecursionError):
+        raise RuntimeError("ORCA_ACKNOWLEDGEMENT_UNVERIFIED") from None

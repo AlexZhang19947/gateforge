@@ -242,37 +242,38 @@ class Attempt:
 
     @contextmanager
     def dispatch_scope(self):
+        observation = {}
         token = _dispatch.set(self)
+        meter = _observation.set((self, observation))
         try:
-            yield
+            yield observation
         finally:
+            _observation.reset(meter)
             _dispatch.reset(token)
 
     def dispatch(self, fn):
         # BEGIN IMMEDIATE and the expected-state comparison select the sole caller.
         self.advance("PREPARED", "DISPATCHED")
-        observed = {}
-        token = _observation.set((self, observed))
-        try:
-            with self.dispatch_scope():
+        with self.dispatch_scope() as observed:
+            try:
                 return fn()
-        except Exception as exc:
-            code = diagnostic(exc)
-            self.advance("DISPATCHED", "UNKNOWN", diagnostic=code, **observed)
-            raise TransitionError("Model dispatch outcome unknown: " + code) from None
-        finally:
-            _observation.reset(token)
+            except Exception as exc:
+                code = diagnostic(exc)
+                self.advance("DISPATCHED", "UNKNOWN", diagnostic=code, **observed)
+                raise TransitionError("Model dispatch outcome unknown: " + code) from None
 
-    def check_return(self, result, check):
+    def check_return(self, result, check, *, observed=None):
         """Preserve this response as uncertain when post-dispatch admission is lost."""
         try:
-            check()
-        except TransitionError:
+            return check()
+        except Exception:
             from gateforge.core.metering import projection
             evidence = {"request_id": self.request_id, "invocation_id": self.attempt_id,
                         "verified": False, "completed": False}
             if result is not None:
                 evidence["meter"] = projection(result)
+            elif observed:
+                evidence.update(observed.get("verification", {}))
             self.advance("DISPATCHED", "UNKNOWN", verification=evidence)
             raise
 

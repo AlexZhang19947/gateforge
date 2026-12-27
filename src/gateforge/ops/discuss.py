@@ -568,7 +568,7 @@ def run_discuss(
     from gateforge.routing.quota import check_unscoped_launch
     state = Path(state_root)
     check_unscoped_launch(state)
-    if verifier_mode == "crossproof":
+    if verifier_mode == "crossproof" or (verifier_mode == "auto" and str(tier or "M").strip().upper() != "S"):
         from gateforge.adapters.crossproof import check_verifier
         check_verifier(verifier_mode, crossproof_bin, crossproof_runner)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)

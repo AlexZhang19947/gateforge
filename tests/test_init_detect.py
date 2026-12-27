@@ -78,6 +78,16 @@ class TestSmartInit(unittest.TestCase):
         )
         self.assertEqual(single_exp["diversity_tier"], "same_family")
 
+    def test_orca_and_opencode_recommend_supported_roles_and_warn_on_existing_alias(self):
+        cfg, tools = detect_local_models_config(fallback_template={},
+            which_fn=lambda name: name if name in ("orca","opencode") else None)
+        self.assertEqual({s["pool"] for s in cfg["slots"].values()},{"orca_host"})
+        for provider in ("deepseek","opencode_cli"):
+            cfg["pools"]["opencode"]["provider"] = provider
+            cfg["slots"]["slot:coder"] = dict(pool="opencode", model="legacy")
+            info = explain_model_assignments(models_cfg=cfg,detected_tools=tools,config_root=Path("local"))
+            self.assertEqual(info["slot_rationale"]["slot:coder"]["availability"],"BLOCKED")
+
     def test_cli_init_prints_assigned_slots_and_next_steps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()

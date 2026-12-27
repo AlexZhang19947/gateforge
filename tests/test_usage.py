@@ -197,6 +197,7 @@ class TestReport(unittest.TestCase):
     def test_ac87_independent_amounts_and_receipt_binding(self):
         self.assertTrue(self.drive()["ok"])
         prices, billing = self.root / "prices", self.root / "billing"
+        prices.touch(mode=0o644)
         prices.write_text(json.dumps({"schema":"rates.v1", "currency":"USD", "source_sha256":"b"*64,
                                       "unit":"per_million", "items":{"gpt-coder#high":dict.fromkeys(FIELDS, "1")}}))
         attempt, = self.report()["attempts"]
@@ -228,6 +229,7 @@ class TestReport(unittest.TestCase):
         self.assertTrue(self.drive()["ok"])
         path = self.root / "price"
         model = "opencode-go/deepseek-v4.1-flash"
+        path.touch(mode=0o644)
         path.write_text(json.dumps({"schema":"rates.v1", "currency":"USD", "source_sha256":"b"*64,
                                    "unit":"per_million", "items":{model+"#high":dict.fromkeys(FIELDS,"1")}}))
         for label in (model, model+"#high"):

@@ -531,3 +531,31 @@ class RecoveryTests(unittest.TestCase):
                 rehearse(self.lab,duplicate)
         self.assertEqual(self.witness.actions,before)
         self.assertIsNone(self.witness.pending)
+
+    def test_r33_r52_unsealed_other_workspace_cannot_alias_native(self):
+        grant = self.prepare(sibling=True)
+        key = (self.lab._root_id,self.other.attempt_id)
+        archive = self.witness.archive[key]
+        overlap = paired(self.lab,self.keys,self.anchor,native=archive.view.native,runtime="aliased")
+        p = overlap.plan
+        self.witness.mappings[p.native] = (p.workspace,p.account,p.runtime,p.binary)
+        with self.assertRaisesRegex(Refused,"NATIVE_SCOPE_CONFLICT"):
+            rehearse(self.lab,overlap)
+        self.witness.archive.pop(key)
+        with self.assertRaisesRegex(Refused,"ORIGIN_UNVERIFIED"):
+            rehearse(self.lab,grant)
+        self.assertEqual(self.witness.actions,[])
+        self.assertEqual(self.count("probe_grants"),0)
+        self.witness.archive[key] = archive
+        self.assertEqual(rehearse(self.lab,grant)["state"],"APPLIED")
+
+    def test_r33_pending_sibling_view_changes_at_handoff(self):
+        grant = self.prepare(sibling=True)
+        real = self.witness.simulate
+        def lose(*args):
+            self.witness.views.pop((self.lab._root_id,self.other.attempt_id))
+            return real(*args)
+        with patch.object(self.witness,"simulate",side_effect=lose), self.assertRaisesRegex(Refused,"CONTROL_LOST"):
+            rehearse(self.lab,grant)
+        self.assertEqual(self.witness.actions,[])
+        self.assertEqual(self.count("probe_grants"),0)

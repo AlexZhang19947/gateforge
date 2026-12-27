@@ -66,7 +66,7 @@ def _rates(path):
     if doc["unit"] != "per_million" or not re.fullmatch(r"[0-9a-f]{64}", doc["source_sha256"]):
         raise ValueError
     for label, row in doc["items"].items():
-        if not re.fullmatch(r"[^#\s]{1,256}#(?:low|medium|high|max|xhigh)", label):
+        if not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,256}#(?:low|medium|high|max|xhigh)", label):
             raise ValueError
         if not isinstance(row, dict) or set(row) != set(FIELDS):
             raise ValueError
@@ -103,7 +103,9 @@ def _windows(raw):
 
 def _attempt(row, prices, bills):
     state = _enum(row["state"], STATES)
-    data = _object(json.loads(row["checkpoint"], object_pairs_hook=unique_fields))
+    data = json.loads(row["checkpoint"], object_pairs_hook=unique_fields)
+    if not isinstance(data, dict):
+        raise ValueError
     evidence = _object(data.get("verification"))
     if (evidence.get("invocation_id") != row["attempt_id"]
             or evidence.get("request_id") != row["request_id"] or state == "PREPARED"):
@@ -203,6 +205,9 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
         prices = _rates(rates)
         refs = {digest(r["attempt_id"]) for r in rows if r["state"] != "PREPARED"}
         bills = _billing(billing, digest(run_id), refs)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        return {"ok": False, "reason": "INVALID_USAGE_INPUT"}
+    try:
         # A supplied billing file cannot establish payment for a protected probe.
         items = [_attempt(r, prices.get("items", {}), {} if probe else bills) for r in rows]
         if probe:
@@ -222,4 +227,4 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
                 "billing_source": "operator_receipt" if bills else "UNKNOWN",
                 "observed": _totals(sent)}
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError):
-        return {"ok": False, "reason": "INVALID_USAGE_INPUT"}
+        return {"ok": False, "reason": "EVIDENCE_UNSTABLE"}

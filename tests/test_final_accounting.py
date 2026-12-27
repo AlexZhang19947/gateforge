@@ -31,7 +31,6 @@ class AccountingTests(unittest.TestCase):
             ({"session_id":"other"}, False), ({"session_id":None},False),
             ({"session_id":"ours","sessionID":"other"}, False),
             ({"session_id":"ours","requestId":"stale"},False),
-            ({"session_id":"ours","wait_request":"other"},False),
             ({"session_id":"ours","usage":{"input":99,"request_id":"other"}},False),
             ({"session_id":"ours","model":None},True),
             ({"session_id":"ours","model":"different"},True),
@@ -40,7 +39,7 @@ class AccountingTests(unittest.TestCase):
             with self.subTest(index=i):
                 raw = dict(model="test-model",usage={"input":99})
                 raw.update(metadata)
-                wait = dict(status="done",request_id=raw.pop("wait_request","sent"))
+                wait = dict(status="done",request_id="sent")
                 runner = RecordingRunner([ProcessResult(0,json.dumps(item),"",False) for item in
                     ({"session_id":"ours"},{"request_id":"sent"},wait,{"result":raw})])
                 host = OrcaHostAdapter(runner=runner, which_fn=lambda _: "fake")
@@ -210,3 +209,39 @@ class AccountingTests(unittest.TestCase):
         with closing(store._connect()) as conn:
             for table in ("locks","domain_claims"):
                 self.assertEqual(conn.execute("SELECT count(*) FROM "+table).fetchone()[0],0)
+
+    def test_ambiguous_orca_acknowledgements_stop_at_first_conflict(self):
+        for index,bad in (
+            (0,'{"session_id":"A","sessionID":"B"}'),
+            (0,'{"session_id":"A","session_id":"A"}'),
+            (0,'{"result":{"sessionId":"A","outcome":{"sessionId":"B"}}}'),
+            (1,'{"request_id":"sent","sessionId":"B"}'),
+            (1,'{"request_id":"sent","requestID":"other"}'),
+            (2,'[{"status":"done","request_id":"other"}]'),
+            (2,'{"ok":false,"status":"done"}'),
+            (2,'{"status":"running"}'),
+        ):
+            payloads = ['{"session_id":"A"}','{"request_id":"sent"}','{"status":"done"}']
+            payloads[index] = bad
+            runner = RecordingRunner([ProcessResult(0,data,"",False) for data in payloads])
+            adapter = OrcaHostAdapter(runner=runner,which_fn=lambda _:"fake")
+            with self.subTest(index=index,bad=bad), self.assertRaisesRegex(RuntimeError,"ACKNOWLEDGEMENT"):
+                adapter.launch_agent(agent_id="agent",model="test",prompt="fixture",workspace=str(self.root))
+            self.assertEqual(len(runner.calls),index+1)
+
+    def test_codex_duplicate_keys_do_not_verify_or_count(self):
+        from gateforge.adapters.codex_cli import CodexCliAdapter
+        for tail in ('"model":"wrong","model":"demo","usage":{"input_tokens":99}',
+                     '"model":"demo","usage":{"input_tokens":99,"input_tokens":0}'):
+            events = ['{"type":"thread.started","thread_id":"A"}','{"type":"turn.started"}',
+                      '{"type":"turn.completed",'+tail+'}']
+            runner = RecordingRunner([ProcessResult(0,"\n".join(events),"",False)])
+            result = CodexCliAdapter(runner=runner).invoke(prompt="offline",cwd=str(self.root),model="demo",effort="high")
+            self.assertIsNone(result.actual_model)
+            self.assertIsNone(result.usage)
+
+    def test_invalid_checkpoint_is_ledger_failure(self):
+        a = seed_ledger(self.root)
+        with a.store.transaction() as db:
+            db.execute("UPDATE model_invocations SET checkpoint='{'")
+        self.assertEqual(usage_report(self.root,a.run_id)["reason"],"EVIDENCE_UNSTABLE")

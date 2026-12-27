@@ -212,7 +212,8 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
                    or ledger.get("capacity_held") is True)
         gaps = ["ORIGIN_UNVERIFIED", "PROCESS_TERMINATION_UNVERIFIED", "PROVIDER_STATUS_UNKNOWN",
                 "NO_RELEASE_AUTHORITY"]
-        if not ledger["ledger"]["consistent"] and ledger["ledger"]["probe_label"]:
+        if ledger["ledger"]["probe_label"] and (not ledger["ledger"]["history_matches"]
+                or (ledger["execution_state"] == "UNKNOWN" and not ledger["ledger"]["consistent"])):
             gaps.append("PROBE_CHAIN_INCOMPLETE")
         if native["claim"] == "PRESENT":
             gaps.append("NATIVE_CLAIM_PRESENT")

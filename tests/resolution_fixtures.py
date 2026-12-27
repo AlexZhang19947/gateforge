@@ -61,6 +61,7 @@ class Witness:
         self.ended = set()
         self.sealed_views = {}
         self.custody = {}
+        self.scopes = {}
         # The old connection and the new one need independent provider mappings.
         self.identities = {}
 
@@ -126,13 +127,32 @@ class Witness:
                 self.sessions.pop(controller)
 
 
+    def pin_scope(self, plan, controller, pending):
+        with self.lock:
+            key = (plan.ref, pending)
+            prior = self.scopes.setdefault(controller, key)
+            return prior == key and self._scope_intact(controller,plan)
+
+    def _scope_intact(self,controller,plan):
+        scope = self.scopes.get(controller)
+        if not scope or scope[0] != plan.ref:
+            return False
+        for attempt, ref in scope[1]:
+            key = (plan.root,attempt)
+            record = self.archive.get(key)
+            if (not record or record.ref != ref or self.origins.get(key) != ref
+                    or record.view != self.views.get(key) or record.view.native == plan.native
+                    or record.view.generation != self.generation or self._now(plan.root) >= record.view.expires):
+                return False
+        return True
+
     def _held(self, controller, expected=None):
         if controller not in self.sessions or controller in self.ended:
             return False
         _, plan, deadline, tick, started = self.sessions[controller]
         now = self._now(plan.root)
         custody = self.custody.get(plan.anchor)
-        if custody != plan.custody:
+        if custody != plan.custody or not self._scope_intact(controller,plan):
             return False
         if custody == "SEALED_NATIVE":
             pinned = self.sealed_views.get(plan.anchor)

@@ -66,6 +66,26 @@ def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
     from gateforge.adapters.base import EngineInvocationResult
     from gateforge.adapters.opencode_runtime import validate_steps
     runtime = proof["runtime"]
+    from gateforge.core.probe_origin import _verify_policy
+    _verify_policy(slot, role)
+    project, raw = conn.execute("SELECT project_id,routing_snapshot_json FROM runs WHERE run_id=?",(rid,)).fetchone()
+    route = json.loads(raw, object_pairs_hook=unique_fields)
+    if (route.get("schema_version") != "routing_snapshot.v2" or route.get("track") != "standard"
+            or route.get("switch_history") != [] or type(ck.get("started_ns")) is not int or ck["started_ns"] <= 0
+            or type(ck.get("wall_ms")) is not int or ck["wall_ms"] < 0):
+        return False
+    suffix = binding
+    if "checked_at" in runtime:
+        start = runtime["checked_at"]
+        if type(start) is not int or not 0 < start <= ck["started_ns"]//10**9:
+            return False
+        suffix = digest(["go-probe-v1",project,policy["account_ref"],policy["workspace_ref"],start])
+    if rid != "probe_" + suffix:
+        return False
+    for events in (proof.get("observed_events", {}), proof.get("meter",{}).get("events",{})):
+        if not isinstance(events,dict) or any(type(v) is not int or v != (1 if k=="step_start" else 0)
+                                             for k,v in events.items()):
+            return False
     steps = proof["native_steps"]
     if not isinstance(steps, list) or len(steps) != 1:
         return False

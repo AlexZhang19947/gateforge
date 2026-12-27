@@ -224,6 +224,27 @@ class TestVerifyAndPr(unittest.TestCase):
         fsm.submit_handoff(run_id, int(run["owner_epoch"]), handoff, high_risk_paths=[])
         return handoff
 
+    def test_review_drift_after_reply_preserves_only_usage(self):
+        from gateforge.ops.usage import usage_report
+        from gateforge.ops.verify_and_pr import VerifyGitError
+        rid = "review-drift"
+        self._start_run(rid)
+        self._submit_handoff(rid)
+        reviewer = MockReviewerAdapter(findings=[])
+        original = reviewer.invoke
+        def drift(**kwargs):
+            result = original(**kwargs)
+            (self.repo/"unexpected").write_text("change")
+            return result
+        reviewer.invoke = drift
+        with self.assertRaisesRegex(VerifyGitError,"Review input drift"):
+            run_independent_verify(run_id=rid,state_root=self.state_root,repo_path=self.repo,
+                                   ci_exit_code=0,reviewer_adapter_override=reviewer)
+        row, = usage_report(self.state_root,rid)["attempts"]
+        self.assertEqual((row["state"],row["tokens"]["input"]),("UNKNOWN",5))
+        self.assertEqual(len(reviewer.calls),1)
+        self.assertEqual(self._store().get_run(rid)["phase"],"VERIFY")
+
     def test_upheld_transitions_verify_to_merge_with_prompt_isolation(self) -> None:
         run_id = "run_upheld"
         self._start_run(run_id)

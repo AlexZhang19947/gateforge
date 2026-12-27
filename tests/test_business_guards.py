@@ -654,3 +654,92 @@ class BusinessGuards(unittest.TestCase):
         self.assertEqual(result["scope"],"STATIC_ONLY")
         self.assertFalse(result["orphan_candidates"])
         forbidden.assert_not_called()
+
+    def test_wal_rechecks_owner_after_claim_and_before_external_callback(self):
+        from gateforge.routing import quota
+        store=self.business()
+        wal=ExternalWAL(store)
+        launch=quota.check_store_launch
+        callback=Mock()
+        def cancel(*args):
+            launch(*args)
+            if any(row["state"]=="DISPATCHED" for row in wal.list_ops("business")):
+                RunStateMachine(store).abort("business",1)
+        with patch.object(quota,"check_store_launch",side_effect=cancel),self.assertRaises(EpochConflictError):
+            wal.execute_with_wal(run_id="business",owner_epoch=1,op_type="pr_create",
+                                 idempotency_key="write",request={},dispatch_fn=callback)
+        callback.assert_not_called()
+        self.assertEqual(wal.list_ops("business")[0]["state"],"DISPATCHED")
+
+    def test_reconciliation_cannot_probe_after_takeover(self):
+        from gateforge.routing import quota
+        store=self.business()
+        wal=ExternalWAL(store)
+        with self.assertRaises(OSError):
+            wal.execute_with_wal(run_id="business",owner_epoch=1,op_type="pr_create",
+                                 idempotency_key="read",request={},dispatch_fn=Mock(side_effect=OSError))
+        launch=quota.check_store_launch
+        callback=Mock()
+        def take(*args):
+            launch(*args)
+            if wal.list_ops("business")[0]["state"]=="RECONCILE":
+                RunStateMachine(store).takeover("business",1,is_executor_stopped_fn=lambda _:True)
+        with patch.object(quota,"check_store_launch",side_effect=take),self.assertRaises(EpochConflictError):
+            wal.reconcile_pending(run_id="business",owner_epoch=1,probe_fn=callback)
+        callback.assert_not_called()
+
+    def test_busy_coder_cannot_replace_route_or_freeze_unrelated_project(self):
+        from gateforge.routing.policy import PoolSwitchDeniedError, evaluate_and_record_pool_switch
+        from gateforge.routing.quota import check_unscoped_launch
+        fallback=dict(pool="backup",provider="orca",engine="cli",model="demo",effort="high")
+        store=self.business(slot=dict(pool="primary",provider="openai",model="demo",effort="high",
+                                      fallback_pools=[fallback]))
+        run=store.get_run("business")
+        a=Attempt.prepare(store,run,"slot:coder",{},lambda _:None)
+        for old,new in (("PREPARED","DISPATCHED"),("DISPATCHED","UNKNOWN")):
+            a.advance(old,new)
+            with self.assertRaisesRegex(PoolSwitchDeniedError,"FALLBACK_PENDING_OPERATION"):
+                evaluate_and_record_pool_switch(store=store,run_id="business",owner_epoch=1,slot_name="slot:coder",
+                    phase="IMPLEMENT",candidate_id=None,failure_reason="timeout",original_executor_stopped=True,
+                    partial_changed_files=[],prepared_adapter=Mock(is_available=Mock(return_value=True)))
+            self.assertEqual(store.get_run("business")["routing_snapshot"],run["routing_snapshot"])
+            check_unscoped_launch(self.root)
+        store.create_run(run_id="other",project_id="other",repo_id="local:other",phase="SCOUT",status="READY",
+                         track="standard",routing_snapshot={})
+        self.assertEqual(store.get_run("other")["status"],"READY")
+
+    def test_shadow_unknown_at_first_or_later_git_handoff(self):
+        from gateforge.ops.shadow_eval import evaluate_git_diff_shadow
+        def first_git(*args,**kwargs):
+            seed_ledger(self.root)
+            return Mock(stdout=b"abc")
+        with patch("gateforge.ops.shadow_eval._run_git",side_effect=first_git) as git:
+            for _ in range(2):
+                with self.assertRaises(TransitionError):
+                    evaluate_git_diff_shadow(repo_path=self.root,state_root=self.root,base_ref="HEAD")
+            self.assertEqual(git.call_count,1)
+
+    def test_claim_pause_same_epoch_stops_further_writes(self):
+        from gateforge.ops.issue_sync import claim_github_issue
+        store=self.business()
+        client=Mock()
+        client.get_issue.return_value={"assignees":[],"labels":[]}
+        client.get_authenticated_login.return_value="demo"
+        client.add_assignees.side_effect=lambda *args:store.update_run_cas("business",1,status="BLOCKED")
+        with self.assertRaisesRegex(TransitionError,"ISSUE_AUTHORITY_CHANGED"):
+            claim_github_issue(store=store,run_id="business",owner_epoch=1,repo_id="github:org/sample",
+                               issue_number=1,branch_name="topic",base_branch="main",
+                               profile={"integrations":{"github":{"enabled":True,"in_progress_label":"busy"}}},
+                               client=client)
+        client.add_assignees.assert_called_once()
+        client.add_labels.assert_not_called()
+        client.upsert_idempotent_issue_linkback.assert_not_called()
+
+    def test_auto_crossproof_blocks_before_participants(self):
+        from gateforge.ops.discuss import run_discuss
+        factory=Mock()
+        with patch.object(crossproof,"detect_crossproof",return_value=Mock(available=True)), \
+             self.assertRaises(crossproof.CrossproofUnavailableError):
+            run_discuss(topic="test",state_root=self.root,tier="L",verifier="auto",
+                        participants=[{"model":"demo","provider":"openai"}],adapter_factory=factory)
+        factory.assert_not_called()

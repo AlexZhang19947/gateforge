@@ -148,7 +148,13 @@ def claim_github_issue(
     from gateforge.routing.quota import check_store_launch
     def require_current():
         check_store_launch(store)
-        store.assert_epoch(run_id, owner_epoch)
+        current = store.business_run(run_id)
+        if current["owner_epoch"] != owner_epoch:
+            raise EpochConflictError("Stale issue owner")
+        if (current["phase"] not in ("SCOUT","IMPLEMENT") or current["status"] not in ("READY","RUNNING")
+                or any(current[k] != run[k] for k in ("phase","status","repo_id","branch_name","active_candidate_id"))
+                or current["branch_name"] not in (None, branch_name)):
+            raise TransitionError("ISSUE_AUTHORITY_CHANGED")
 
     require_current()
     gh = _build_client(client)

@@ -21,9 +21,18 @@ def seed_ledger(root, state="UNKNOWN", *, cap=1, verified=False):
     policy = dict(account_ref="b"*64, workspace_ref="a"*64, runtime_id="synthetic", max_in_flight=cap)
     slot = dict(model="opencode-go/deepseek-v4.1-flash", provider_id="opencode-go",
                 model_id="deepseek-v4.1-flash", effort="high", subscription_policy=policy)
+    route = {"frozen_slots": {"slot:coder": slot}}
+    if verified:
+        from gateforge.routing.policy import build_frozen_routing_snapshot
+        route = build_frozen_routing_snapshot(models_cfg={
+            "pools":{"go":{"provider":"opencode-go","family":"deepseek","subscription_policy":policy}},
+            "slots":{"slot:coder":{"pool":"go","model":slot["model"],"effort":"high"}}},
+            profile={"project_id":"PRIVATE_MARKER","data_tier":"public"},track="standard")
+        slot = route["frozen_slots"]["slot:coder"]
+        policy = slot["subscription_policy"]
     run = store.create_run(run_id="probe_"+"d"*64, project_id="PRIVATE_MARKER", repo_id="synthetic:probe",
                            phase="IMPLEMENT", track="standard", status="RUNNING",
-                           routing_snapshot={"frozen_slots": {"slot:coder": slot}})
+                           routing_snapshot=route)
     if state == "NO_ATTEMPT":
         return None
     attempt = Attempt.prepare(store, run, "slot:coder", {"binding": "d"*64}, lambda conn: None)
@@ -503,7 +512,7 @@ class InspectTests(unittest.TestCase):
         from gateforge.ops.orchestrator import resume_run_pipeline
         from gateforge.ops.usage import usage_report
         from gateforge.routing.quota import check_capacity, check_unscoped_launch
-        for mutation in ("valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
+        for mutation in ("retry", "auxiliary", "checked", "missing-time", "missing-policy", "valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
                          "wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
             with self.subTest(mutation=mutation):
                 root = self.root / mutation
@@ -514,7 +523,23 @@ class InspectTests(unittest.TestCase):
                     pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
                     require_no_blocking_wal=True)
                 with attempt.store.transaction() as db:
-                    if mutation in ("wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
+                    if mutation in ("retry","auxiliary","checked","missing-time","missing-policy"):
+                        ck = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
+                        proof = ck["verification"]
+                        if mutation == "checked":
+                            proof["runtime"]["checked_at"] = 1
+                        elif mutation == "missing-time":
+                            del ck["started_ns"]
+                        elif mutation == "missing-policy":
+                            route = json.loads(db.execute("SELECT routing_snapshot_json FROM runs").fetchone()[0])
+                            del route["frozen_slots"]["slot:coder"]["subscription_policy"]["min_remaining_pct"]
+                            db.execute("UPDATE runs SET routing_snapshot_json=?", (json.dumps(route),))
+                            db.execute("UPDATE model_invocations SET fingerprint=?", (
+                                digest([route,"synthetic:probe",None,None,ck["input"]]),))
+                        else:
+                            proof["observed_events"] = {"retry":1,"step_start":2} if mutation=="retry" else {"title":1}
+                        db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(ck),))
+                    elif mutation in ("wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
                         ck = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
                         v = ck["verification"]
                         if mutation == "denial":
@@ -548,6 +573,8 @@ class InspectTests(unittest.TestCase):
                 expected = "CLOSED" if valid else "MANUAL_REQUIRED"
                 view = inspect_invocation(root, attempt.attempt_id)
                 self.assertEqual(view["ledger"]["history_matches"], valid)
+                if valid:
+                    self.assertNotIn("PROBE_CHAIN_INCOMPLETE", view["gaps"])
                 self.assertEqual(view["action"], expected)
                 self.assertEqual(probe_index(root)[0][rid]["action"], expected)
                 self.assertEqual(usage_report(root,rid)["attempts"][0]["action"], expected)

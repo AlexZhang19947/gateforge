@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -83,6 +84,9 @@ def extract_test_ids_from_source(path: str, source: str) -> list[str]:
 def _run_git(repo_path: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     proc = subprocess.run(
         ["git", "-C", str(repo_path), *args],
+        env={**{k:os.environ[k] for k in ("PATH","SYSTEMROOT","WINDIR") if k in os.environ},
+             "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,"GIT_OPTIONAL_LOCKS":"0",
+             "GIT_TERMINAL_PROMPT":"0","GIT_NO_LAZY_FETCH":"1"},
         capture_output=True,
         check=False,
     )
@@ -92,8 +96,8 @@ def _run_git(repo_path: Path, args: list[str], *, check: bool = True) -> subproc
     return proc
 
 
-def _git_show_text(repo_path: Path, ref: str, path: str) -> str:
-    proc = _run_git(repo_path, ["show", f"{ref}:{path}"], check=False)
+def _git_show_text(git, ref: str, path: str) -> str:
+    proc = git(["show", f"{ref}:{path}"], check=False)
     if proc.returncode != 0:
         return ""
     return proc.stdout.decode("utf-8", errors="replace")
@@ -128,6 +132,7 @@ def evaluate_git_diff_shadow(
     *,
     repo_path: Path,
     base_ref: str,
+    state_root: Path | None = None,
     head_ref: str = "HEAD",
     high_risk_paths: list[str] | None = None,
     protected_test_paths: list[str] | None = None,
@@ -138,14 +143,22 @@ def evaluate_git_diff_shadow(
 ) -> dict[str, Any]:
     """Evaluate a git diff in strict read-only shadow mode (never mutates repo, never blocks)."""
     repo_path = Path(repo_path)
-    base_sha = _run_git(repo_path, ["rev-parse", base_ref]).stdout.decode("utf-8").strip()
-    head_sha = _run_git(repo_path, ["rev-parse", head_ref]).stdout.decode("utf-8").strip()
+    from gateforge.routing.config import default_state_root
+    from gateforge.routing.quota import check_unscoped_launch
+    state = state_root or default_state_root()
+
+    def git(args, **options):
+        check_unscoped_launch(state)
+        return _run_git(repo_path, args, **options)
+
+    base_sha = git(["rev-parse", "--verify", "--end-of-options", base_ref+"^{commit}"]).stdout.decode("utf-8").strip()
+    head_sha = git(["rev-parse", "--verify", "--end-of-options", head_ref+"^{commit}"]).stdout.decode("utf-8").strip()
 
     diff_range = f"{base_sha}..{head_sha}"
-    names_out = _run_git(repo_path, ["diff", "--name-only", diff_range]).stdout.decode("utf-8", errors="replace")
+    names_out = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", diff_range]).stdout.decode("utf-8", errors="replace")
     changed_files = [line.strip() for line in names_out.splitlines() if line.strip()]
 
-    diff_bytes = _run_git(repo_path, ["diff", diff_range]).stdout
+    diff_bytes = git(["diff", "--no-ext-diff", "--no-textconv", diff_range]).stdout
     diff_text = diff_bytes.decode("utf-8", errors="replace")
     canonical_diff_sha256 = _canonical_diff_sha256(diff_text)
 
@@ -187,8 +200,8 @@ def evaluate_git_diff_shadow(
     for path in changed_files:
         if not _is_test_source(path, protected_test_paths):
             continue
-        base_source = _git_show_text(repo_path, base_ref, path)
-        head_source = _git_show_text(repo_path, head_ref, path)
+        base_source = _git_show_text(git, base_sha, path)
+        head_source = _git_show_text(git, head_sha, path)
         base_test_ids.extend(extract_test_ids_from_source(path, base_source))
         head_test_ids.extend(extract_test_ids_from_source(path, head_source))
 

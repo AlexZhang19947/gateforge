@@ -706,6 +706,77 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(report["inference"],"VERIFIED")
                     self.assertEqual(item["quota_used_pct"]["after"]["weekly"],23)
 
+    def test_delivery_drive_and_review_post_checks_keep_bound_usage(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.core.model_invocation import active_dispatch
+        from gateforge.core.fsm import TransitionError
+        from gateforge.ops.drive import drive_run_pipeline
+        from gateforge.ops.usage import usage_report
+        from gateforge.ops.verify_and_pr import run_independent_verify
+        from test_batch3_drive_and_crossproof import _seed_scout_run
+        from test_verify_and_pr import TestVerifyAndPr
+        self.configure()
+        for entry in ("run","drive","verify"):
+            for failure in ("pre","lookup","quota","none"):
+                with self.subTest(entry=entry,failure=failure):
+                    rid = entry+"-"+failure
+                    state = self.root/rid
+                    self.calls.clear()
+                    reached = []
+                    self.usage["data"]["go"]["weekly"]["limited"] = False
+                    if entry=="verify":
+                        case = TestVerifyAndPr()
+                        case.setUp()
+                        self.addCleanup(case.tearDown)
+                        state = case.state_root
+                        case.profile["allowed_providers"].append("opencode")
+                        case.models_cfg["slots"]["slot:auditor"] = self.slot
+                        case.models_cfg["pools"]["go"] = self.models["pools"]["go"]
+                        (self.cfg/"profiles/demo-app.json").write_text(json.dumps(case.profile))
+                        (self.cfg/"models.json").write_text(json.dumps(case.models_cfg))
+                        self.proof["project_id"] = "demo-app"
+                        self.runtime.approval.write_text(json.dumps(self.proof))
+                        case._start_run(rid)
+                        case._submit_handoff(rid)
+                    def recorded(runtime,args,home,env,cwd,timeout):
+                        if failure=="pre" and args[1]=="auth" and active_dispatch():
+                            self.usage["data"]["go"]["weekly"]["limited"] = True
+                            reached.append("pre")
+                        raw = self.respond(runtime,args,home,env,cwd,timeout)
+                        if "session.message.list" in args:
+                            reached.append("lookup")
+                            if failure=="lookup":
+                                return _finished(0, raw.stdout.replace("private-credential","other"), "")
+                            if failure=="quota":
+                                self.usage["data"]["go"]["weekly"]["limited"] = True
+                        if entry=="verify" and (args[1]=="run" or "session.message.list" in args):
+                            return _finished(0,raw.stdout.replace('"OK"',json.dumps('{"findings":[]}')),"")
+                        return raw
+                    GoRuntime._run.side_effect = recorded
+                    try:
+                        if entry=="run":
+                            run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="offline",
+                                config_root=self.cfg,state_root=state,run_id=rid)
+                        elif entry=="drive":
+                            _seed_scout_run(state_root=state,models_cfg=self.models,profile=self.profile,run_id=rid)
+                            drive_run_pipeline(run_id=rid,state_root=state,config_root=self.cfg,until="implement")
+                        else:
+                            run_independent_verify(run_id=rid,state_root=state,config_root=self.cfg,
+                                                   repo_path=case.repo,ci_exit_code=0)
+                    except TransitionError:
+                        if failure=="none":
+                            raise
+                    self.assertEqual(reached,["pre" if failure=="pre" else "lookup"])
+                    self.assertEqual(sum(a[1]=="run" for a,_,_ in self.calls),int(failure!="pre"))
+                    report = usage_report(state,rid)
+                    item, = report["attempts"]
+                    self.assertEqual(report["observed"]["tokens"]["input"],None if failure=="pre" else 3)
+                    self.assertEqual(item["quota_used_pct"]["after"].get("weekly"),23 if failure=="none" else None)
+                    if failure!="none":
+                        self.assertEqual(item["state"],"UNKNOWN")
+                        self.assertEqual(item["diagnostic"],"NATIVE_ACCOUNT_MISMATCH" if failure=="lookup"
+                                         else "QUOTA_BLOCKED_WEEKLY")
+
     def test_ac75_frozen_permission_billing_and_substitution(self):
         self.configure()
         self.assertEqual(self.route["schema_version"], "routing_snapshot.v2")

@@ -441,6 +441,9 @@ class GoRuntime:
             raise RoutingPolicyError("RUNTIME_EVIDENCE_UNAVAILABLE") from None
 
     def invoke(self, *, prompt, cwd, model, effort, read_only=False, timeout_seconds=600):
+        # The earlier preflight reading can never be treated as a post-call reading.
+        if "used_pct" in self.report:
+            self.report["before_pct"] = self.report.pop("used_pct")
         self._guard()
         require(active_dispatch() is not None, "GO_DISPATCH_NOT_BOUND")
         require(self.identity and model == self.slot["model"] and effort == self.slot["effort"]

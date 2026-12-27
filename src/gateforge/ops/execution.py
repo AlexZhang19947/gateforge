@@ -26,7 +26,7 @@ def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = No
         "SELECT 1 FROM wal_ops WHERE run_id=? AND state IN "
         "('INTENT_RECORDED','DISPATCHED','UNKNOWN','RECONCILE','MANUAL_REQUIRED') "
         "AND NOT (op_type=? AND ? IN ('IMPLEMENT','VERIFY')) "
-        "AND NOT (idempotency_key=coalesce(?, '') AND state='INTENT_RECORDED')",
+        "AND NOT (idempotency_key=coalesce(?, '') AND state IN ('INTENT_RECORDED','DISPATCHED'))",
         (run["run_id"], FENCE, phase, own_operation),
     ).fetchone()
     if pending:

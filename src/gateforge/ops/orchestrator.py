@@ -306,7 +306,7 @@ def _save_result(attempt, evidence, invocation, wt, input_head):
         state = "RESULT"
     fields = {}
     if state == "RESULT":
-        tree, paths = _freeze_output(wt, input_head)
+        tree, paths = attempt.check_return(invocation, lambda: _freeze_output(wt, input_head))
         fields = {"tree": tree, "paths_digest": execution.digest(paths), "changed": bool(paths)}
     evidence["request_id"] = attempt.request_id
     attempt.advance("DISPATCHED", state, verification=evidence, **fields)
@@ -580,6 +580,8 @@ def run_delivery_pipeline(
 
     with store.transaction(run_id=resolved_run_id) as conn:
         check_reservation(conn)
+        from gateforge.routing.quota import require_capacity
+        require_capacity(conn, None)
     # The primary key reserves the ID across every creator before touching Git.
     # Failed or interrupted setup stays BLOCKED for manual inspection.
     base_sha = create_isolated_worktree(
@@ -659,7 +661,7 @@ def run_delivery_pipeline(
         invocation_error: str | None = None
         attempt.advance("PREPARED", "DISPATCHED")
         try:
-            with attempt.dispatch_scope():
+            with attempt.dispatch_scope() as observed:
                 invocation = _invoke_adapter(
                     adapter,
                     prompt=prompt,
@@ -673,7 +675,8 @@ def run_delivery_pipeline(
             failure_code = diagnostic(exc)
             invocation_error = "executor_error: " + failure_code
 
-        attempt.check_return(invocation, lambda: execution.guard(store, run, "IMPLEMENT", returning=attempt))
+        attempt.check_return(invocation, lambda: execution.guard(store, run, "IMPLEMENT", returning=attempt),
+                             observed=observed)
         model_verified = False
         model_verification_blocked = False
         verification_payload: dict[str, Any]
@@ -686,6 +689,7 @@ def run_delivery_pipeline(
         else:
             verification_reason = invocation_error or "executor invocation failed"
             verification_payload = {
+                **observed.get("verification", {}),
                 "declared_model": declared_model,
                 "actual_model": None,
                 "verified": False,

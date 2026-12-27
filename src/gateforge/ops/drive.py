@@ -506,6 +506,7 @@ def _execute_implement_step(
             event_type="DRIVE_IMPLEMENT_STARTED",
             event_payload={"worktree_path": str(worktree_path), "branch_name": branch_name},
         )
+        execution.guard(store, run, "IMPLEMENT", guard)
         try:
             base_sha = create_isolated_worktree(
                 repo_path=Path(source_repo),

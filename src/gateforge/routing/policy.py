@@ -363,6 +363,13 @@ def evaluate_and_record_pool_switch(
                 f"Pool switch scope mismatch: candidate_id={candidate_id!r} != DB active_candidate_id={db_candidate_id!r}"
             )
 
+        # Independence from Go does not authorize replacing this run's own
+        # unresolved controller. Preserve the frozen route of every live attempt.
+        if (conn.execute("SELECT 1 FROM model_invocations WHERE run_id=? "
+                         "AND state NOT IN ('FAILED_CONFIRMED','REJECTED','APPLIED')", (run_id,)).fetchone()
+                or conn.execute("SELECT 1 FROM wal_ops WHERE run_id=? AND state NOT IN "
+                                "('CONFIRMED','FAILED_SAFE')", (run_id,)).fetchone()):
+            raise PoolSwitchDeniedError("FALLBACK_PENDING_OPERATION")
         snapshot = copy.deepcopy(json.loads(row["routing_snapshot_json"]) or {})
         switch_history = list(snapshot.get("switch_history") or [])
         scope_key = switch_scope_key(run_id=run_id, candidate_id=db_candidate_id, phase=db_phase)

@@ -348,7 +348,7 @@ def detect_local_models_config(
     first_pool = next(iter(pools.keys()))
     # Only a new recommendation. init_project_files preserves an existing selection.
     coder_pool = next((name for name in ("codex", "orca_host") if name in pools), first_pool)
-    auditor_pool = "codex" if "codex" in pools else ("claude_cli" if "claude_cli" in pools else first_pool)
+    auditor_pool = next((name for name in ("codex", "orca_host", "claude_cli") if name in pools), coder_pool)
     coord_pool = "orca_host" if "orca_host" in pools else ("antigravity" if "antigravity" in pools else auditor_pool)
 
     slots = {
@@ -388,8 +388,8 @@ def explain_model_assignments(
         pool_info = pools.get(pool_name) if isinstance(pools.get(pool_name), dict) else {}
         channel = str(slot_cfg.get("model","")).split("/", 1)[0]
         blocked = (channel in ("opencode-go","opencode")
-                   or pool_info.get("provider") in ("opencode","opencode-go")
-                   or (slot_cfg.get("adapter") or pool_info.get("adapter")) == "opencode_cli")
+                   or any(cfg.get(key) in ("opencode","opencode-go","deepseek","opencode_cli")
+                          for cfg in (slot_cfg,pool_info) for key in ("provider","adapter","engine","provider_id")))
         slot_rationale[slot_name] = {
             "availability": "BLOCKED" if blocked else "NOT_CHECKED",
             "restriction": ("GO_HOST_CUSTODY_UNAVAILABLE" if channel == "opencode-go"

@@ -519,7 +519,8 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config_root = args.config_root or default_config_root()
 
-    if args.command in ("drive", "verify", "run", "open-pr") and not args.dry_run:
+    if args.command in ("drive", "verify", "run", "open-pr") and not args.dry_run and (
+            args.command != "run" or args.execute):
         from gateforge.routing.quota import check_unscoped_launch
         check_unscoped_launch(args.state_root or default_state_root())
 
@@ -697,6 +698,7 @@ def _main(argv: list[str] | None = None) -> int:
             if item not in protected_paths:
                 protected_paths.append(item)
         report = evaluate_git_diff_shadow(
+            state_root=args.state_root or default_state_root(),
             repo_path=repo_path,
             base_ref=base_ref,
             head_ref=args.head,

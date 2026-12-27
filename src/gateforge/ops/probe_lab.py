@@ -118,6 +118,21 @@ class _Controller:
                 "APPROVAL_EXPIRED")
         return now
 
+    def _pending(self, db):
+        from gateforge.ops.resolution import target
+        entries = []
+        for rid, aid, state in db.execute("""
+            SELECT r.run_id,m.attempt_id,m.state FROM runs r
+            LEFT JOIN model_invocations m ON m.run_id=r.run_id
+            WHERE (r.repo_id='synthetic:probe' OR substr(r.run_id,1,6)='probe_')
+              AND NOT EXISTS(SELECT 1 FROM probe_grants g WHERE g.run_id=r.run_id)
+              AND NOT EXISTS(SELECT 1 FROM invocation_resolutions s WHERE s.run_id=r.run_id)
+              AND (m.state IS NULL OR m.state NOT IN ('APPLIED','FAILED_CONFIRMED','REJECTED'))
+            ORDER BY r.run_id"""):
+            require(aid and state == "UNKNOWN", "SCOPE_HELD")
+            entries.append(target(db, aid, self.lab._root_id, self.lab._build))
+        return entries
+
     def _state(self, db):
         head = _chain(db, self.lab._root_id)[-1]
         peers = eligible(db, self.grant, self.controller, self.previous)
@@ -127,9 +142,18 @@ class _Controller:
     def _head(self):
         with self.lab._transaction() as db:
             head, peers = self._state(db)
+            self.pending = self._pending(db)
             anchor = db.execute("SELECT attempt_id,custody FROM invocation_resolutions WHERE operation_ref=?",
                                 (self.grant.plan.anchor,)).fetchone()
-        self.lab._check_head([head])
+        now = self.lab._check_head([head])
+        plan = self.grant.plan
+        refs = []
+        for subject, slot in self.pending:
+            archive = self.lab._witness.origin(plan.root, subject.attempt)
+            verified = archive.verify(subject, slot, plan.root, now)
+            require(verified.native != plan.native, "NATIVE_SCOPE_CONFLICT")
+            refs.append((subject.attempt, verified.origin))
+        require(self.lab._witness.pin_scope(plan, self.controller, tuple(refs)) is True, "SCOPE_HELD")
         if anchor["custody"] == "SEALED_NATIVE":
             self.lab.custody_view(anchor["attempt_id"])
         return head, peers
@@ -166,7 +190,8 @@ class _Controller:
             ticket = reference(lab._witness.reserve_step(p, self.controller, head["event_ref"], op,
                                                          stage, self.deadline, peers))
             with lab._protected_transaction(ticket, op, p.generation) as db:
-                require(self._state(db) == (head, peers), "STALE_AUTHORITY")
+                require(self._state(db) == (head, peers) and self.pending == self._pending(db),
+                        "STALE_AUTHORITY")
                 now = utc_now_iso()
                 if stage == "REGISTERED":
                     _register(db, self.grant, self.controller, now)

@@ -127,6 +127,20 @@ class ExternalWAL:
             ).fetchone()
             return self._row_to_dict(created)
 
+    def _handoff(self, operation, epoch, state, check):
+        # Revalidate after committing the claim and before invoking client code.
+        # No database transaction is held across external I/O.
+        run_id = operation["run_id"]
+        with self.store.transaction(run_id=run_id) as conn:
+            row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if not row or row[0] != epoch:
+                raise EpochConflictError("Stale WAL controller")
+            claim = conn.execute("SELECT owner_epoch,state FROM wal_ops WHERE op_id=? AND run_id=?",
+                                 (operation["op_id"],run_id)).fetchone()
+            if not claim or tuple(claim) != (epoch,state):
+                raise WALStateConflictError("WAL dispatch claim changed")
+            check(conn)
+
     def execute_with_wal(
         self,
         *,
@@ -177,6 +191,7 @@ class ExternalWAL:
         )
         try:
             check_store_launch(self.store)
+            self._handoff(op, owner_epoch, "DISPATCHED", check_dispatch)
             result = dispatch_fn(request)
         except Exception as exc:
             self._transition_state(
@@ -272,6 +287,7 @@ class ExternalWAL:
                 )
 
             def _verify_reconcile_lock(conn: Any) -> None:
+                require_capacity(conn, None)
                 now_m = time.monotonic()
                 row = conn.execute(
                     "SELECT owner_run_id, owner_epoch, acquired_mono, expires_mono FROM locks WHERE lock_key = ?",
@@ -298,6 +314,7 @@ class ExternalWAL:
             )
             try:
                 check_store_launch(self.store)
+                self._handoff(op, owner_epoch, "RECONCILE", _verify_reconcile_lock)
                 outcome = probe_fn(op)
                 updated = self._transition_state(
                     op_id,
