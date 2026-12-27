@@ -67,11 +67,14 @@ from gateforge.ops.merge_gate import (
     execute_serial_merge,
 )
 from gateforge.ops import execution
+from gateforge.core import model_invocation as models
 from gateforge.ops.orchestrator import (
     _check_tree,
-    _freeze_output,
     _collect_git_facts,
-    _commit_worktree_changes,
+    _commit_once,
+    _coder_attempt,
+    _coder_prompt,
+    _save_result,
     _git_text,
     _invoke_adapter,
     _list_worktree_partial_changes,
@@ -367,7 +370,10 @@ def _check_halt_reason(
         return status
     if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN":
         return "WAITING_HUMAN"
-    if wal.list_manual_required(run["run_id"]):
+    model = models.summary(wal.store, run)
+    if model and model["action"] == "MANUAL_REQUIRED":
+        return "MODEL_RECONCILE_REQUIRED"
+    if any(item["op_type"] != models.FENCE for item in wal.list_manual_required(run["run_id"])):
         return "BLOCKED_BY_MANUAL_WAL"
     if wal.list_pending_reconcile(run["run_id"]):
         return "PENDING_WAL_RECONCILE"
@@ -413,6 +419,7 @@ def _resolve_repo_path_for_drive(
     return None
 
 
+@models.serialize_run
 def _execute_implement_step(
     *,
     run: dict[str, Any],
@@ -518,7 +525,16 @@ def _execute_implement_step(
 
     branch_name = str(run.get("branch_name") or f"gateforge/{run_id}")
     wt_raw = run.get("worktree_path")
-    if wt_raw and Path(str(wt_raw)).exists():
+    recovery = models.pending(store, run_id)
+    if task_kind == "bugfix" and not causal_repro and not (waiver_reason or "").strip():
+        return _fail_pre_handoff("Bugfix requires causal reproduction or explicit waiver")
+    if recovery:
+        if not wt_raw or not Path(wt_raw).exists() or recovery["role"] != "slot:coder":
+            raise TransitionError("Original implementation worktree required")
+        worktree_path = Path(wt_raw)
+        saved = json.loads(recovery["checkpoint"])["input"]
+        base_sha = saved["base_sha"]
+    elif wt_raw and Path(str(wt_raw)).exists():
         worktree_path = Path(str(wt_raw))
         base_sha = _git_text(worktree_path, ["rev-parse", "HEAD"]).strip()
         prior_handoffs = store.get_contracts(run_id, "execution_handoff.v1")
@@ -569,112 +585,89 @@ def _execute_implement_step(
 
     declared_model = str(coder_slot.get("model") or "")
     effort = str(coder_slot.get("effort") or "medium")
-    prompt = (
-        f"Task contract {run_id}: {redact_text(goal)}\n"
-        f"Repository: {run['repo_id']} on branch {branch_name}\n"
-        "Modify files only inside the current working directory. Do NOT push, open PRs, or call external APIs."
-    )
-
-    input_head = _git_text(worktree_path, ["rev-parse", "HEAD"]).strip()
+    prompt = _coder_prompt(run, redact_text(goal))
+    input_head = saved["input_head"] if recovery else _git_text(worktree_path, ["rev-parse", "HEAD"]).strip()
     if run.get("active_candidate_id"):
         prior = store.get_contracts(run_id, "execution_handoff.v1")
         if not prior or prior[-1]["candidate"]["head_sha"] != input_head or prior[-1]["candidate"]["candidate_id"] != run["active_candidate_id"]:
             return _fail_pre_handoff("stale input candidate")
-    invocation_id = uuid.uuid4().hex
-    execution.guard(store, run, "IMPLEMENT", guard)
-    try:
+    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, guard)
+    invocation_id = attempt.attempt_id
+    state, data = attempt.read()
+    if state == "PREPARED":
         _check_tree(worktree_path, branch_name, input_head)
-        invocation = _invoke_adapter(
-            adapter,
-            prompt=prompt,
-            cwd=worktree_path,
-            model=declared_model,
-            effort=effort,
-            timeout_seconds=effective_timeout,
-        )
-    except Exception as exc:
-        return _fail_pre_handoff(f"executor_error: {exc}", exit_reason="executor_error")
-
-    execution.guard(store, run, "IMPLEMENT", guard)
-    if not invocation.exit_code and not invocation.timed_out:
-        try:
-            frozen = _freeze_output(worktree_path, input_head)
-        except Exception as exc:
-            return _fail_pre_handoff(str(exc))
-    evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
-    evidence.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
-                    owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
-                    input_head=input_head, round=int(run["round"]) + 1)
-    store.add_receipt(run_id, owner_epoch, "model_verification", evidence)
-    if invocation.exit_code != 0 or getattr(invocation, "timed_out", False):
-        partial_files = _list_worktree_partial_changes(worktree_path)
-        redacted_err = redact_text(invocation.stderr.strip())[:200]
-        res = _fail_pre_handoff(
-            f"executor exit_code={invocation.exit_code}: {redacted_err}",
-            timed_out=bool(getattr(invocation, "timed_out", False)),
-            exit_reason=str(getattr(invocation, "exit_reason", None) or "nonzero_exit"),
-            cleanup_receipt=getattr(invocation, "cleanup_receipt", None),
-        )
-        res["partial_changed_files"] = partial_files
-        return res
-
-    if not evidence["verified"]:
-        return _fail_pre_handoff(f"model verification failed: {evidence['reason']}", exit_reason="model_mismatch")
-
-    try:
-        _commit_worktree_changes(worktree_path, run_id, frozen=frozen, input_head=input_head, branch=branch_name,
-                                 check=lambda: execution.guard(store, run, "IMPLEMENT", guard))
-        facts = _collect_git_facts(worktree_path, base_sha)
+        invocation = attempt.dispatch(lambda: _invoke_adapter(
+            adapter, prompt=prompt, cwd=worktree_path, model=declared_model,
+            effort=effort, timeout_seconds=effective_timeout,
+        ))
+        execution.guard(store, run, "IMPLEMENT", guard)
+        evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
+        evidence.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
+                        owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
+                        input_head=input_head, round=int(run["round"]) + 1)
+        _save_result(attempt, evidence, invocation, worktree_path, input_head)
+        state, data = attempt.read()
+        if state == "UNKNOWN":
+            raise TransitionError("Model outcome unknown, reconcile the original attempt")
+        if state != "RESULT":
+            return _fail_pre_handoff(evidence["reason"] if not evidence["verified"] else "executor_failed",
+                                     exit_reason=invocation.exit_reason)
+    evidence = data["verification"]
+    attempt.receipt(evidence)
+    _commit_once(attempt, run, worktree_path, lambda: execution.guard(store, run, "IMPLEMENT", guard))
+    facts = _collect_git_facts(worktree_path, base_sha)
+    if state != "CHECKED":
+        attempt.advance("COMMITTED", "CHECKING")
         cas = RedactedCAS(Path(state_root) / "cas")
         with tempfile.TemporaryDirectory(prefix="gf-check-home-") as iso_home:
-            local_checks: list[LocalCheckResult] = run_local_checks(
-                commands=commands,
-                cwd=worktree_path,
-                cas=cas,
-                env=_build_isolated_check_env(Path(iso_home)),
-            )
-    except Exception as exc:
-        return _fail_pre_handoff(f"post_executor_error: {exc}", exit_reason="post_executor_error")
+            local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas,
+                                            env=_build_isolated_check_env(Path(iso_home)))
+        round_num = max(1, int(run.get("round") or 0) + 1)
 
-    round_num = max(1, int(run.get("round") or 0) + 1)
+        # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
+        effective_causal_repro = causal_repro
+        if task_kind == "bugfix" and effective_causal_repro is None and waiver_reason is not None and str(waiver_reason).strip():
+            effective_causal_repro = {"waiver_reason": str(waiver_reason).strip()}
 
-    # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
-    effective_causal_repro = causal_repro
-    if task_kind == "bugfix" and effective_causal_repro is None and waiver_reason is not None and str(waiver_reason).strip():
-        effective_causal_repro = {"waiver_reason": str(waiver_reason).strip()}
+        handoff = build_control_plane_handoff(
+            run_id=run_id,
+            round_num=round_num,
+            owner_epoch=owner_epoch,
+            base_sha=base_sha,
+            head_sha=facts["head_sha"],
+            merge_tree_sha=facts["merge_tree_sha"],
+            diff_text=facts["diff_text"],
+            changed_files=facts["changed_files"],
+            expected_paths=expected_paths,
+            high_risk_paths=high_risk_paths,
+            local_checks=local_checks,
+            verification_mode="local_unit",
+            protected_test_paths=protected_test_paths,
+            causal_repro=effective_causal_repro,
+        )
 
-    handoff = build_control_plane_handoff(
-        run_id=run_id,
-        round_num=round_num,
-        owner_epoch=owner_epoch,
-        base_sha=base_sha,
-        head_sha=facts["head_sha"],
-        merge_tree_sha=facts["merge_tree_sha"],
-        diff_text=facts["diff_text"],
-        changed_files=facts["changed_files"],
-        expected_paths=expected_paths,
-        high_risk_paths=high_risk_paths,
-        local_checks=local_checks,
-        verification_mode="local_unit",
-        protected_test_paths=protected_test_paths,
-        causal_repro=effective_causal_repro,
-    )
+        failed_checks = [c for c in local_checks if c.returncode != 0]
+        scan_clean = bool(handoff["control_plane_facts"].get("secret_scan_ok"))
+        if failed_checks or not scan_clean:
+            attempt.advance("CHECKING", "REJECTED")
+            reason = "local_checks_failed" if failed_checks else "secret_scan_failed"
+            return _fail_pre_handoff(reason, exit_reason=reason)
 
-    failed_checks = [c for c in local_checks if c.returncode != 0]
-    scan_clean = bool(handoff["control_plane_facts"].get("secret_scan_ok"))
-    if failed_checks or not scan_clean:
-        reason = "local_checks_failed" if failed_checks else "secret_scan_failed"
-        return _fail_pre_handoff(reason, exit_reason=reason)
-
+        # A dirty check can never be restored as a successful checkpoint.
+        _check_tree(worktree_path, branch_name, facts["head_sha"])
+        attempt.advance("CHECKING", "CHECKED", handoff=handoff)
+    else:
+        handoff = data["handoff"]
+        if handoff["candidate"]["head_sha"] != facts["head_sha"]:
+            raise TransitionError("Handoff drift")
     try:
         _check_tree(worktree_path, branch_name, facts["head_sha"])
     except Exception as exc:
         return _fail_pre_handoff(str(exc))
-    execution.bind_execution(store, run, handoff, evidence, input_head, invocation_id)
+    execution.bind_execution(store, run, handoff, evidence, input_head, invocation_id, recover=bool(recovery))
 
     def handoff_guard(conn):
-        guard(conn)
-        execution.guard_tx(conn, run, "IMPLEMENT")
+        attempt.advance_tx(conn, "CHECKED", "APPLIED", candidate=handoff["candidate"]["candidate_id"])
 
     try:
         updated = fsm.submit_handoff(
@@ -685,6 +678,7 @@ def _execute_implement_step(
             extra_pre_commit_check=handoff_guard,
         )
     except ContractValidationError as exc:
+        attempt.advance("CHECKED", "REJECTED")
         return _fail_pre_handoff(f"handoff_contract_invalid: {exc}", exit_reason="contract_validation_failed")
     return {
         "ok": True,

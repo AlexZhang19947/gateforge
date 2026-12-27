@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.crossproof import (
     CrossproofAdapterError,
@@ -30,6 +31,7 @@ from gateforge.adapters.crossproof import (
     run_crossproof_xray,
 )
 from gateforge.core.fsm import RunStateMachine, check_branch_and_production_gate
+from gateforge.core.model_invocation import Attempt, pending, serialize_run, uncertain
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
@@ -400,6 +402,7 @@ def _run_post_verify_crossproof(
     return redact_obj(evidence)
 
 
+@serialize_run
 def run_independent_verify(
     *,
     run_id: str,
@@ -498,6 +501,8 @@ def run_independent_verify(
     # supplied control-plane findings directly; otherwise invoke and verify the
     # frozen auditor slot before trusting any reviewer output.
     if findings_override is not None and reviewer_adapter_override is None:
+        if pending(store, run_id):
+            raise PermissionError("Model attempt outstanding: reconcile before override")
         if (not override_authority or override_authority.get("candidate_id") != bound_candidate_id
                 or not all(isinstance(override_authority.get(k), str) and override_authority[k].strip()
                            for k in ("actor", "reason", "authorization_ref"))):
@@ -516,29 +521,38 @@ def run_independent_verify(
         )
         declared_model = str(slot_cfg.get("model", ""))
         effort = str(slot_cfg.get("effort", "medium"))
-        invocation = _invoke_reviewer_adapter(
-            adapter,
-            prompt=prompt,
-            cwd=repo_root,
-            model=declared_model,
-            effort=effort,
-        )
-
-        check_input()
-        verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
-        store.add_receipt(run_id, epoch, "model_verification", verification_payload, candidate_id=bound_candidate_id)
-        if not verification_payload["verified"]:
-            raise RoutingPolicyError(verification_payload["reason"])
-        if getattr(invocation, "timed_out", False):
-            raise RuntimeError(
-                f"Independent reviewer timed out (exit_code={invocation.exit_code}); failing closed"
-            )
-        if invocation.exit_code != 0:
-            raise RuntimeError(
-                f"Independent reviewer exited with code {invocation.exit_code}: {invocation.stderr.strip()[:200]}"
-            )
-
-        raw_findings = _parse_findings_from_stdout(invocation.stdout)
+        if isinstance(adapter, OpenCodeCliAdapter):
+            adapter.build_command(prompt=prompt, model=declared_model, effort=effort, read_only=True)
+        attempt = Attempt.prepare(store, run, "slot:auditor",
+                                  {"prompt": digest(prompt), "head": head_sha}, review_guard)
+        state, checkpoint = attempt.read()
+        if state == "PREPARED":
+            invocation = attempt.dispatch(lambda: _invoke_reviewer_adapter(
+                adapter, prompt=prompt, cwd=repo_root, model=declared_model, effort=effort,
+            ))
+            check_input()
+            verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
+            verification_payload.update(invocation_id=attempt.attempt_id, request_id=attempt.request_id)
+            if uncertain(invocation) or invocation.exit_code or not verification_payload["verified"]:
+                failed = "UNKNOWN" if uncertain(invocation) else "REJECTED"
+                verification_payload["completed"] = False
+                attempt.advance("DISPATCHED", failed, verification=verification_payload)
+                attempt.receipt(verification_payload, candidate_id=bound_candidate_id)
+                if not verification_payload["verified"]:
+                    raise RoutingPolicyError(verification_payload["reason"])
+                raise RuntimeError("Independent reviewer did not complete")
+            try:
+                raw_findings = _parse_findings_from_stdout(invocation.stdout)
+            except ReviewerOutputParseError:
+                attempt.advance("DISPATCHED", "REJECTED", verification=verification_payload)
+                raise
+            attempt.advance("DISPATCHED", "RESULT", verification=verification_payload, findings=raw_findings)
+        elif state != "RESULT":
+            raise RoutingPolicyError("Unresolved review attempt")
+        _, checkpoint = attempt.read()
+        verification_payload = checkpoint["verification"]
+        raw_findings = checkpoint["findings"]
+        attempt.receipt(verification_payload, candidate_id=bound_candidate_id)
 
     normalized = [_normalize_finding(f, idx) for idx, f in enumerate(raw_findings)]
     grounded_findings = [
@@ -623,12 +637,17 @@ def run_independent_verify(
     proof = redact_obj(proof)
     receipt_id = store.add_receipt(run_id, epoch, "review_authority", proof, candidate_id=bound_candidate_id)
     verdict["review_evidence"] = {"id": receipt_id, "digest": digest(proof), "source": source}
+    def finish_review(conn):
+        review_guard(conn)
+        if findings_override is None:
+            attempt.advance_tx(conn, "RESULT", "APPLIED", verdict_id=verdict["verdict_id"])
+
     fsm = RunStateMachine(store)
     updated_run = fsm.submit_verdict(
         run_id,
         epoch,
         verdict,
-        extra_pre_commit_check=review_guard,
+        extra_pre_commit_check=finish_review,
     )
     return redact_obj(
         {

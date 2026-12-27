@@ -540,6 +540,9 @@ class TestVerifyAndPr(unittest.TestCase):
         self.assertFalse(self._store().get_contracts("wrong", "verification_verdict.v1"))
         from unittest.mock import Mock
         for channel, variant in (("opencode", "high"), ("opencode-go", "low")):
+            independent_id = "wrong_" + variant
+            self._start_run(independent_id)
+            self._submit_handoff(independent_id)
             reviewer = Mock()
             name = "deepseek-v4.1-flash"
             reviewer.invoke.return_value = EngineInvocationResult(
@@ -548,10 +551,10 @@ class TestVerifyAndPr(unittest.TestCase):
                 native_steps=({"message_id": "msg_1", "provider": channel, "model": name,
                                "variant": variant, "finish": "stop"},))
             with self.assertRaises(RoutingPolicyError):
-                run_independent_verify(run_id="wrong", state_root=self.state_root, repo_path=self.repo,
+                run_independent_verify(run_id=independent_id, state_root=self.state_root, repo_path=self.repo,
                                        ci_exit_code=0, reviewer_adapter_override=reviewer)
             reviewer.invoke.assert_called_once()
-            self.assertFalse(self._store().get_contracts("wrong", "verification_verdict.v1"))
+            self.assertFalse(self._store().get_contracts(independent_id, "verification_verdict.v1"))
 
     def test_ac90_override_must_be_bound_to_this_candidate(self):
         self._start_run("override")
