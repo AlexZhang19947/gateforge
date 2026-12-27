@@ -756,7 +756,10 @@ def drive_run_pipeline(
         }
 
     from gateforge.routing.quota import check_unscoped_launch
-    check_unscoped_launch(st_root)
+    try:
+        check_unscoped_launch(st_root)
+    except TransitionError as exc:
+        return {"ok": False, "stop_reason": str(exc), "steps_executed": 0, "steps": []}
     store = ControlPlaneStore(st_root / "state.db")
     fsm = RunStateMachine(store)
     wal = ExternalWAL(store)

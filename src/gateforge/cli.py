@@ -487,6 +487,10 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config_root = args.config_root or default_config_root()
 
+    if args.command in ("drive", "verify", "run", "open-pr") and not args.dry_run:
+        from gateforge.routing.quota import check_unscoped_launch
+        check_unscoped_launch(args.state_root or default_state_root())
+
     if args.command == "init":
         examples_dir = Path(__file__).resolve().parents[2] / "profiles.example"
         fallback_models = json.loads((examples_dir / "models.example.json").read_text(encoding="utf-8"))

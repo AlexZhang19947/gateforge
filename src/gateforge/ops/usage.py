@@ -149,11 +149,14 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
     """A missing meter or an unconfirmed charge always stays unknown."""
     try:
         store = ControlPlaneStore(state_root / "state.db", read_only=True)
+        conflict = False
         if run_id.startswith("probe_"):
             from gateforge.core.snapshot import snapshot
             fields = ("request_id", "attempt_id", "owner_epoch", "role", "round", "state", "checkpoint", "run_id")
-            with snapshot(store.db_path, {"runs": {"run_id", "owner_epoch"},
-                                         "model_invocations": set(fields)}, version=1) as conn:
+            from gateforge.core.invocation_facts import conflicting_runs
+            from gateforge.ops.inspection import _LEDGER
+            with snapshot(store.db_path, _LEDGER, version=1) as conn:
+                conflict = run_id in conflicting_runs(conn)
                 run = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
                 if not run:
                     return {"ok": False, "reason": "RUN_NOT_FOUND"}
@@ -174,7 +177,7 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
         bills = _billing(billing, digest(run_id), refs)
         items = [_attempt(r, prices.get("items", {}), bills) for r in rows]
         for row, item in zip(rows, items):
-            if (run_id.startswith("probe_") or row["owner_epoch"] != run[0]) and item["state"] not in TERMINAL:
+            if conflict or ((run_id.startswith("probe_") or row["owner_epoch"] != run[0]) and item["state"] not in TERMINAL):
                 item["action"] = "MANUAL_REQUIRED"
         sent = [item for item in items if item["state"] != "PREPARED"]
         return {"ok": True, "schema": "usage.v1", "run_ref": digest(run_id),

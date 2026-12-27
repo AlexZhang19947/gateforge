@@ -112,9 +112,11 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
     from gateforge.core.fsm import TransitionError
     from gateforge.core.metering import unique_fields
 
-    from gateforge.core.model_invocation import digest, FENCE
+    from gateforge.core.invocation_facts import conflicting_runs
     external = policy is None
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
+        raise TransitionError("GO_SCOPE_UNVERIFIED")
+    if conflicting_runs(conn):
         raise TransitionError("GO_SCOPE_UNVERIFIED")
     cap = 1 if external else policy["max_in_flight"]
     active = 0
@@ -142,13 +144,11 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
             raise TransitionError("GO_SCOPE_UNVERIFIED") from None
     rows = conn.execute(
         "SELECT m.state,m.checkpoint,m.role,m.attempt_id,m.owner_epoch,r.owner_epoch,"
-        "r.routing_snapshot_json,r.project_id,r.repo_id,m.run_id,m.request_id,m.phase,m.round,m.candidate,"
-        "r.branch_name,r.worktree_path,m.fingerprint "
+        "r.routing_snapshot_json,r.repo_id,m.run_id,m.request_id "
         "FROM model_invocations m LEFT JOIN runs r ON m.run_id=r.run_id "
         "WHERE m.state IN ('DISPATCHED','UNKNOWN')")
     for record in rows:
-        (state, raw, role, aid, epoch, current, route, project, repo, rid, request,
-         phase, round_no, candidate, branch, worktree, fingerprint) = record
+        state, raw, role, aid, epoch, current, route, repo, rid, request = record
         try:
             frozen_route = json.loads(route, object_pairs_hook=unique_fields)
             slot = frozen_route["frozen_slots"][role]
@@ -160,13 +160,6 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
                     and slot.get("model") and not slot["model"].startswith(("opencode-go/", "opencode/"))
                     and slot.get("provider_id") not in ("opencode", "opencode-go")):
                 continue
-            expected = digest([rid, phase, role, round_no, candidate, len(frozen_route.get("switch_history", []))])
-            fence = conn.execute("SELECT 1 FROM wal_ops WHERE run_id=? AND owner_epoch=? AND op_type=? "
-                                 "AND idempotency_key=? AND state='MANUAL_REQUIRED'",
-                                 (rid, epoch, FENCE, "model:" + aid)).fetchone()
-            if (not fence or request != expected or role not in ("slot:coder", "slot:auditor")
-                    or digest([frozen_route, repo, branch, worktree, checkpoint["input"]]) != fingerprint):
-                raise TransitionError("GO_SCOPE_UNVERIFIED")
             if (not frozen or not scope or not re.fullmatch("[a-z0-9_-]{1,64}", frozen.get("runtime_id", ""))
                     or not re.fullmatch("[a-f0-9]{64}", frozen.get("workspace_ref", ""))
                     or type(frozen["max_in_flight"]) is not int or frozen["max_in_flight"] > 32

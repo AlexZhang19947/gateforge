@@ -131,7 +131,7 @@ def _snapshot(path: Path, tables: dict, *, private=False, version=None):
                     return sqlite3.SQLITE_OK
                 if action == sqlite3.SQLITE_READ and table in tables and column in tables[table]:
                     return sqlite3.SQLITE_OK
-                if action == sqlite3.SQLITE_FUNCTION and column == "count":
+                if action == sqlite3.SQLITE_FUNCTION and column in ("count", "typeof", "glob"):
                     return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
 

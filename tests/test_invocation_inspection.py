@@ -15,7 +15,7 @@ from gateforge.core.model_invocation import Attempt, digest
 from gateforge.core.store import ControlPlaneStore
 
 
-def seed_ledger(root):
+def seed_ledger(root, state="UNKNOWN"):
     store = ControlPlaneStore(root / "state.db")
     policy = dict(account_ref="b"*64, workspace_ref="a"*64, runtime_id="synthetic", max_in_flight=1)
     slot = dict(model="opencode-go/deepseek-v4.1-flash", provider_id="opencode-go",
@@ -23,9 +23,16 @@ def seed_ledger(root):
     run = store.create_run(run_id="probe_"+"d"*64, project_id="PRIVATE_MARKER", repo_id="synthetic:probe",
                            phase="IMPLEMENT", track="standard", status="RUNNING",
                            routing_snapshot={"frozen_slots": {"slot:coder": slot}})
+    if state == "NO_ATTEMPT":
+        return None
     attempt = Attempt.prepare(store, run, "slot:coder", {"binding": "d"*64}, lambda conn: None)
-    attempt.advance("PREPARED", "DISPATCHED")
-    attempt.advance("DISPATCHED", "UNKNOWN")
+    if state != "PREPARED":
+        attempt.advance("PREPARED", "DISPATCHED")
+        attempt.advance("DISPATCHED", "UNKNOWN" if state == "UNKNOWN" else "RESULT")
+    if state == "CHECKING":
+        attempt.advance("RESULT", "COMMITTING")
+        attempt.advance("COMMITTING", "COMMITTED")
+        attempt.advance("COMMITTED", "CHECKING")
     return attempt
 
 
@@ -314,15 +321,11 @@ class InspectTests(unittest.TestCase):
     def test_incomplete_probe_holds_across_project_names(self):
         from gateforge.core.fsm import TransitionError
         from gateforge.routing.quota import check_capacity
-        with closing(sqlite3.connect(self.root / "state.db")) as db:
-            for state in ("PREPARED", "RESULT", "CHECKING", "NO_ATTEMPT"):
-                if state == "NO_ATTEMPT":
-                    db.execute("DELETE FROM model_invocations")
-                else:
-                    db.execute("UPDATE model_invocations SET state=?", (state,))
-                db.commit()
-                with self.subTest(state=state), self.assertRaisesRegex(TransitionError, "PROBE_ALREADY_REGISTERED"):
-                    check_capacity(self.root, {"workspace_ref":"a"*64, "max_in_flight":2, "runtime_id":"synthetic"})
+        for state in ("PREPARED", "RESULT", "CHECKING", "NO_ATTEMPT"):
+            root = self.root / state
+            seed_ledger(root, state)
+            with self.subTest(state=state), self.assertRaisesRegex(TransitionError, "PROBE_ALREADY_REGISTERED"):
+                check_capacity(root, {"workspace_ref":"a"*64, "max_in_flight":2, "runtime_id":"synthetic"})
 
     def test_route_and_allowance_rewrite_cannot_hide_unknown(self):
         from gateforge.core.fsm import TransitionError
@@ -409,10 +412,10 @@ class InspectTests(unittest.TestCase):
         options = dict(state_root=self.root, run_id="ordinary")
         with patch("subprocess.Popen") as proc, patch("gateforge.ops.drive._acquire_driver_lease") as lease:
             for fn, extras in ((run_delivery_pipeline, dict(project_id="demo", goal="test")),
-                               (drive_run_pipeline, dict(implement_fn=callback)),
                                (run_independent_verify, dict(repo_path=self.root))):
                 with self.assertRaisesRegex(TransitionError, "GO_ALLOWANCE_UNRESOLVED"):
                     fn(**options, **extras)
+            self.assertFalse(drive_run_pipeline(implement_fn=callback, **options)["ok"])
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(out):
                 self.assertNotEqual(main(["--state-root",str(self.root),"discuss","--topic","offline",
@@ -433,3 +436,56 @@ class InspectTests(unittest.TestCase):
         self.assertNotEqual(env["OPENCODE_DB"], str(self.db))
         self.assertNotIn("OPENCODE_SERVER", env)
         self.assertNotEqual(env["HOME"], os.environ["HOME"])
+
+    def test_forged_terminal_does_not_clear_any_projection(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.ops.usage import usage_report
+        from gateforge.ops.orchestrator import resume_run_pipeline
+        from gateforge.routing.quota import check_capacity, check_unscoped_launch
+        with self.attempt.store.transaction() as db:
+            db.execute("UPDATE model_invocations SET state='APPLIED'")
+        for f in (lambda: check_unscoped_launch(self.root),
+                  lambda: check_capacity(self.root, {"workspace_ref":"e"*64, "max_in_flight":1, "runtime_id":"other"})):
+            with self.assertRaisesRegex(TransitionError, "GO_SCOPE_UNVERIFIED"):
+                f()
+        self.assertEqual(self.inspect()["action"], "MANUAL_REQUIRED")
+        self.assertTrue(resume_run_pipeline(state_root=self.root, run_id=self.attempt.run_id)["blocked_by_manual_wal"])
+        self.assertEqual(usage_report(self.root, self.attempt.run_id)["attempts"][0]["action"], "MANUAL_REQUIRED")
+
+    def test_forged_non_go_route_cannot_skip_fence(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.routing.quota import check_unscoped_launch
+        with self.attempt.store.transaction() as db:
+            cfg = {"frozen_slots":{"slot:coder":{"model":"offline","adapter":"codex_cli"}}}
+            db.execute("UPDATE runs SET repo_id='ordinary', routing_snapshot_json=?", (json.dumps(cfg),))
+            db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps({"input":{}}),))
+        with self.assertRaisesRegex(TransitionError, "GO_SCOPE_UNVERIFIED"):
+            check_unscoped_launch(self.root)
+
+    def test_verify_and_drive_refuse_before_cli_migration(self):
+        with self.attempt.store.transaction() as db:
+            db.execute("PRAGMA user_version=0")
+        before = (self.root / "state.db").read_bytes()
+        for cmd in ("verify","drive"):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(out), patch.object(ControlPlaneStore, "_init_schema") as init:
+                self.assertEqual(main(["--state-root",str(self.root),cmd,"ordinary"]), 1)
+            self.assertIn("GO_SCOPE_UNVERIFIED", out.getvalue())
+            init.assert_not_called()
+            self.assertEqual(before, (self.root / "state.db").read_bytes())
+            self.assertFalse(list(self.root.glob("*.pre-invocations-*")))
+
+    def test_ambiguous_scope_preserves_positive_risk(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("UPDATE session_v2 SET time_busy=3,time_idle=2,time_suspended=NULL,resume_attempts=1;")
+            row = self.inspect("--native-snapshot",self.db,code=1)
+            self.assertEqual(row["reason"], "EVIDENCE_UNSTABLE")
+        facts = self.inspect("--native-snapshot",self.db)["native"]
+        self.assertEqual(facts["recovery_risk"], "PRESENT")
+        self.assertEqual(facts["resumed"], 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("INSERT INTO session_v2(id,time_suspended,doorbell) VALUES ('other',1,1);")
+        facts = self.inspect("--native-snapshot",self.db)["native"]
+        self.assertEqual(facts["status"], "AMBIGUOUS")
+        self.assertEqual(facts["claim"], "PRESENT")
+        self.assertEqual(facts["wakes"], 1)

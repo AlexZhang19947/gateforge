@@ -8,9 +8,10 @@ import re
 import sqlite3
 from pathlib import Path
 
+from gateforge.core.invocation_facts import conflicting_runs
 from gateforge.core.metering import diagnostic, integer, unique_fields
 from gateforge.core.model_invocation import FENCE, TERMINAL, digest
-from gateforge.core.native_snapshot import NATIVE_TABLES
+from gateforge.core.native_snapshot import NATIVE_TABLES, native_hazards
 from gateforge.core.snapshot import UnstableSnapshot, local_file, snapshot
 
 _LEDGER = {
@@ -45,17 +46,12 @@ def _native_evidence(db, slot):
     # convenient "latest" session or follow an ID into a personal database.
     rows = db.execute("SELECT id,version,parent_id,time_suspended,time_busy,time_idle,"
                       "resume_attempts,doorbell,model FROM session_v2 LIMIT 2").fetchall()
-    children = _count(db, "SELECT count(parent_id) FROM session_v2")
-    queue = _count(db, "SELECT count(*) FROM session_inbox")
-    jobs = _count(db, "SELECT count(*) FROM job")
-    automations = _count(db, "SELECT count(*) FROM automation")
-    activity = {"children": children, "queued": queue, "jobs": jobs, "automations": automations}
-    if len(rows) != 1 or children:
-        return {**activity, "status": "AMBIGUOUS", "claim": "UNKNOWN",
-                "recovery_risk": "PRESENT" if any(activity.values()) else "UNVERIFIED"}
+    activity = native_hazards(db)
+    if len(rows) != 1 or activity["children"]:
+        return {**activity, "status": "AMBIGUOUS", "claim": "PRESENT" if activity["claims"] else "UNKNOWN"}
     row = rows[0]
     if row["version"] != "2.6.7":
-        return {"status": "UNSUPPORTED_VERSION", "claim": "UNKNOWN"}
+        return {**activity, "status": "UNSUPPORTED_VERSION", "claim": "UNKNOWN"}
     sid = row["id"]
     if not sid or row["doorbell"] not in (0, 1) or integer(row["resume_attempts"]) is None:
         raise UnstableSnapshot
@@ -69,8 +65,6 @@ def _native_evidence(db, slot):
         "model_matches": matches, "attribution": "UNVERIFIED", "resume_attempts": row["resume_attempts"],
         "wake_pending": bool(row["doorbell"]), "busy_recorded": row["time_busy"] is not None,
         "idle_recorded": row["time_idle"] is not None, **activity,
-        "recovery_risk": "PRESENT" if (claimed or row["doorbell"] or queue or jobs or automations
-                                         or row["time_idle"] is None) else "UNVERIFIED",
         "assistant_messages": _count(db, "SELECT count(session_id) FROM session_message "
                                          "WHERE session_id=? AND type='assistant'", sid),
     }
@@ -136,6 +130,7 @@ def _ledger_evidence(db, key):
     }
     checks["no_business_effects_recorded"] = not any(counts.values()) and all(row[k] is None for k in (
         "worktree_path", "active_executor_pid", "branch_name", "active_candidate_id", "external_pr_number"))
+    checks["history_matches"] = rid not in conflicting_runs(db)
     checks["consistent"] = state == "UNKNOWN" and all(checks.values())
     return slot, {
         "execution_state": state, "attempt_ref": digest(key), "request_ref": digest(row["request_id"]),
@@ -180,7 +175,7 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
             if native_snapshot is not None:
                 with snapshot(native_snapshot, NATIVE_TABLES, private=True) as raw:
                     native = _native_evidence(raw, slot)
-        pending = ledger["execution_state"] not in TERMINAL
+        pending = ledger["execution_state"] not in TERMINAL or not ledger["ledger"]["history_matches"]
         gaps = ["ORIGIN_UNVERIFIED", "PROCESS_TERMINATION_UNVERIFIED", "PROVIDER_STATUS_UNKNOWN",
                 "NO_RELEASE_AUTHORITY"]
         if not ledger["ledger"]["consistent"] and ledger["ledger"]["probe_label"]:
@@ -207,8 +202,7 @@ def probe_index(state_root: Path, project_id=None, run_id=None):
         return {}, 0
     try:
         result = {}
-        tables = {"runs": {"run_id", "repo_id", "project_id", "status"},
-                  "model_invocations": {"run_id", "attempt_id", "state"}}
+        tables = {**_LEDGER, "runs": _LEDGER["runs"] | {"status"}}
         with snapshot(path, tables, version=(0, 1)) as db:
             rows = db.execute("SELECT run_id,repo_id,status FROM runs WHERE (? IS NULL OR project_id=?) "
                               "AND (? IS NULL OR run_id=?)", (project_id, project_id, run_id, run_id)).fetchall()
@@ -218,6 +212,7 @@ def probe_index(state_root: Path, project_id=None, run_id=None):
 
             if not any(is_probe(rid, repo) for rid, repo, _ in rows):
                 return {}, len(rows)
+            conflicts = conflicting_runs(db)
             for rid, repo, status in rows:
                 if not is_probe(rid, repo):
                     result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",
@@ -230,7 +225,7 @@ def probe_index(state_root: Path, project_id=None, run_id=None):
                 result[rid] = {"run_ref": digest(rid), "attempt_ref": digest(calls[0][0]) if single else None,
                                "execution_state": state, "may_redispatch": False,
                                "status": status if status in VALID_STATUSES else "UNKNOWN",
-                               "action": "CLOSED" if state in TERMINAL else "MANUAL_REQUIRED"}
+                               "action": "CLOSED" if state in TERMINAL and rid not in conflicts else "MANUAL_REQUIRED"}
         return result, len(rows)
     except _ERRORS:
         raise TransitionError("EVIDENCE_UNSTABLE") from None
