@@ -105,6 +105,7 @@ class PolicyTests(unittest.TestCase):
             return ProcessResult(0, "\n".join(map(json.dumps, step[3:])), "")
         if "session.message.list" in args:
             row = history()[1]["data"][-1]
+            row["credentialID"] = "private-credential"
             row["content"][0]["text"] = "OK"
             return ProcessResult(0, json.dumps({"data": [row], "cursor": {}}), "")
         data = self.auth if args[1] == "auth" else self.usage if "experimental.usage.limits" in args else self.catalog
@@ -298,3 +299,88 @@ class PolicyTests(unittest.TestCase):
             issue.assert_not_called()
         self.assertFalse((self.state / "worktrees").exists())
         self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
+
+    def test_native_credential_and_tools_cannot_be_hidden_by_matching_preflight(self):
+        self.configure()
+        self.runtime.preflight()
+        args = ["binary", "api", "session.message.list"]
+        for mode, tool in (("review","write"), ("probe","read"), ("implement","shell")):
+            self.runtime.mode = mode
+            row = {"credentialID":"private-credential","content":[{"type":"tool","name":tool}]}
+            with self.assertRaisesRegex(RoutingPolicyError, "UNAUTHORIZED_NATIVE_TOOL"):
+                self.runtime._verify_native(args, json.dumps({"data":[row]}))
+            with self.assertRaisesRegex(RoutingPolicyError, "UNAUTHORIZED_STREAM_TOOL"):
+                self.runtime._verify_native(["binary","run"],json.dumps({"type":"tool_use","part":{"tool":tool}}))
+            for credential in (None, "different"):
+                with self.assertRaises(RoutingPolicyError):
+                    self.runtime._verify_native(args,json.dumps({"data":[dict(row,content=[],credentialID=credential)]}))
+
+    def test_ac35_go_error_never_persists_raw_output(self):
+        from gateforge.adapters.process_utils import ProcessResult
+        self.configure()
+        original = self.respond
+        marker = "offline private error canary"
+        def fail(runtime, args, home, env, cwd, timeout):
+            if args[1] == "run":
+                (home / "primary").touch()
+                return ProcessResult(1, marker, marker)
+            return original(runtime, args, home, env, cwd, timeout)
+        from gateforge.adapters.go_runtime import GoRuntime
+        GoRuntime._run.side_effect = fail
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from gateforge.cli import main
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            rc = main(["--config-root", str(self.cfg), "--state-root", str(self.state), "run", "--project",
+                       "proj-drive", "--goal", "offline", "--execute"])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn(marker, output.getvalue())
+        db = self.state / "state.db"
+        self.assertTrue(db.exists())
+        for path in self.state.glob("state.db*"):
+            self.assertNotIn(marker.encode(), path.read_bytes())
+
+    def test_strict_check_requires_platform_containment(self):
+        from gateforge.adapters.isolation import IsolationError
+        from gateforge.verification.pre_handoff import run_local_checks
+        with patch("sys.platform", "other"), patch("subprocess.run") as launch:
+            with self.assertRaises(IsolationError):
+                run_local_checks(commands=["true"], cwd=self.repo, cas=Mock(), require_isolation=True)
+            launch.assert_not_called()
+
+    def test_request_hook_expiry_limits_and_one_probe(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("optional offline JavaScript hook harness requires Node")
+        self.configure()
+        self.runtime.mode = "probe"
+        home = self.root / "hook"
+        home.mkdir()
+        env = self.runtime._environment(home, home)
+        self.runtime._inspect(home, env, home)
+        code = """
+import plugin from './guard/index.js'
+const hooks = {}
+const ctx = {
+  session:{hook:(k,fn)=>{hooks[k]=fn}},
+  integration:{list:()=>({data:JSON.parse(process.env.AUTH_FIXTURE)})},
+  experimental:{usage:{limits:()=>JSON.parse(process.env.USAGE_FIXTURE)}}
+}
+await plugin.setup(ctx)
+const e = {kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+await hooks['model.request'](e)
+if (process.env.REPEAT) await hooks['model.request'](e)
+"""
+        (home / "package.json").write_text('{"type":"module"}')
+        env.update(AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage))
+        for overrides, expected in [({}, 0), ({"REPEAT": "yes"}, 76), ({"GF_EXPIRY":"1"},76),
+                                    ({"GF_ACCOUNT":"wrong"},76), ({"GF_MIN_REMAINING":"90"},76),
+                                    ({"GF_PROOF_HASH":"wrong"},76), ({"USAGE_FIXTURE":"{}"},76)]:
+            with self.subTest(overrides=list(overrides)):
+                (home / "primary").unlink(missing_ok=True)
+                p = subprocess.run([node,"--input-type=module","-e",code], cwd=home, env={**env,**overrides},
+                                   capture_output=True,timeout=10)
+                self.assertEqual(p.returncode, expected, p.stderr[:160])

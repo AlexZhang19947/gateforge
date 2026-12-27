@@ -50,7 +50,7 @@ def run_local_checks(
     cwd: Path,
     cas: RedactedCAS,
     timeout_seconds: float = 300.0,
-
+    require_isolation: bool = False,
 ) -> list[LocalCheckResult]:
     error = validate_local_checks(commands)
     if error:
@@ -60,7 +60,7 @@ def run_local_checks(
         with tempfile.TemporaryDirectory(prefix="gf-check-home-") as tmp:
             home = Path(tmp)
             argv = ["/bin/sh", "-c", cmd]
-            if sys.platform == "darwin":
+            if sys.platform == "darwin" or require_isolation:
                 argv = sandbox(argv, home=home, work=cwd, mode="check")
             proc = subprocess.run(argv, cwd=str(cwd), env=clean_env(home), stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=timeout_seconds)
@@ -116,6 +116,7 @@ def build_control_plane_handoff(
         "scope_expanded": scope_expanded,
         "secret_scan_ok": secret_ok,
         "verification_mode": verification_mode,
+        "local_check_isolation": ("macos_sandbox" if sys.platform == "darwin" else "env_only") if local_checks else "not_run",
         "test_tampering_warnings": tamper_warnings,
         "local_checks": [
             {"cmd": c.cmd, "returncode": c.returncode, "stdout_cas_sha256": c.stdout_cas_sha256}

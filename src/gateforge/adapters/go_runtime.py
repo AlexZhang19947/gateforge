@@ -1,6 +1,7 @@
 """Dedicated OpenCode 2.x service, metadata-only preflight and bound invocation."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -76,20 +77,44 @@ def _private(path):
 
 # No shell, subagent, external directory, web, MCP or mutable project policy.
 _PLUGIN = """
-import {writeFileSync} from 'node:fs'
+import {writeFileSync,readFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+const sha = text => createHash('sha256').update(text).digest('hex')
 export default {
   id: 'gateforge-constraints',
   async setup(ctx) {
     const deny = () => process.exit(76)
-    let count = 0
+    let count = 0, requests = 0
     await ctx.session.hook('retry', deny)
     await ctx.session.hook('title', e => { e.result = 'GateForge' })
     await ctx.session.hook('compaction', deny)
     await ctx.session.hook('generate', deny)
-    await ctx.session.hook('model.request', e => {
+    await ctx.session.hook('model.request', async e => {
       if (e.kind !== 'primary' || e.model.providerID !== 'opencode-go' ||
           e.model.id !== process.env.GF_MODEL || e.model.variant !== process.env.GF_VARIANT) deny()
-      writeFileSync(process.env.GF_PRIMARY, 'primary', {mode: 0o600})
+      if (process.env.GF_MODE === 'probe' && ++requests !== 1) deny()
+      try {
+        const env = process.env
+        const integrations = (await ctx.integration.list()).data
+        const connections = integrations.filter(i => i.id === 'opencode').flatMap(i => i.connections)
+        const current = (await ctx.experimental.usage.limits()).data
+        if (connections.length !== 1 || connections[0].type !== 'credential' ||
+            connections[0].method !== 'oauth' ||
+            sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT ||
+            sha(current.workspace.id) !== env.GF_WORKSPACE || current.go.active === false) deny()
+        for (const settings of [current,current.go]) {
+          for (const key of ['useBalance','allowPaidFallback','autoPurchase'])
+            if (key in settings && settings[key] !== false) deny()
+        }
+        for (const key of ['rolling','weekly','monthly']) {
+          const w = current.go[key]
+          if (w.limited !== false || !Number.isFinite(w.percent) || w.percent < 0 ||
+              100 - w.percent < Number(env.GF_MIN_REMAINING)) deny()
+        }
+        if (!(Date.now() < Number(env.GF_EXPIRY) * 1000) ||
+            sha(readFileSync(env.GF_PROOF)) !== env.GF_PROOF_HASH) deny()
+        writeFileSync(env.GF_PRIMARY, 'primary', {mode: 0o600, flag: env.GF_MODE === 'probe' ? 'wx' : 'w'})
+      } catch { deny() }
     })
     await ctx.session.hook('context', e => {
       const probe = process.env.GF_MODE === 'probe'
@@ -138,7 +163,8 @@ class GoRuntime:
             if path.exists() or path.is_symlink():
                 _private(path)
         _private(self.approval)
-        proof = json.loads(self.approval.read_text())
+        raw = self.approval.read_bytes()
+        proof = json.loads(raw)
         require(proof.get("project_id") == self.project, "PROJECT_BINDING_REQUIRED")
         path = shutil.which("opencode")
         require(path, "OPENCODE_UNAVAILABLE")
@@ -152,7 +178,26 @@ class GoRuntime:
         identity = digest([self.slot, self.project, self.mode, str(self.directory), db_ref,
                            str(binary), binary_id, proof, _PLUGIN, "standalone"])
         require(self.identity in (None, identity), "RUNTIME_DRIFT")
-        return binary, proof, identity
+        return binary, proof, identity, hashlib.sha256(raw).hexdigest()
+
+    def _verify_native(self, args, stdout):
+        # A selected login before/after execution is not evidence of which credential produced the response.
+        allowed = {"probe": set(), "review": {"read", "glob", "grep"},
+                   "implement": {"read", "glob", "grep", "write", "edit", "apply_patch"}}[self.mode]
+        if args[1] == "run":
+            for line in stdout.splitlines():
+                if line.strip():
+                    event = json.loads(line)
+                    if event["type"] == "tool_use":
+                        require(event["part"]["tool"] in allowed, "UNAUTHORIZED_STREAM_TOOL")
+            return
+        require("session.message.list" in args, "UNSUPPORTED_LOOKUP")
+        for row in json.loads(stdout)["data"]:
+            require(reference(row.get("credentialID")) == self.report["account_ref"], "NATIVE_ACCOUNT_MISMATCH")
+            for part in row["content"]:
+                require(part["type"] in ("reasoning", "text", "tool"), "UNKNOWN_NATIVE_CONTENT")
+                if part["type"] == "tool":
+                    require(part["name"] in allowed, "UNAUTHORIZED_NATIVE_TOOL")
 
     def _environment(self, home, work):
         plugin = home / "guard"
@@ -182,7 +227,7 @@ class GoRuntime:
         return run_in_process_group(cmd, cwd=str(cwd), env=env, timeout_seconds=timeout, input_text=prompt)
 
     def _inspect(self, home, env, work):
-        binary, proof, binding = self._binding()
+        binary, proof, binding, proof_hash = self._binding()
         def metadata(*args):
             raw = self._run([str(binary), *args, "--standalone", "--log-level", "none"], home, env, work, 20)
             require(not raw.timed_out and raw.exit_code == 0, "METADATA_UNAVAILABLE")
@@ -192,6 +237,9 @@ class GoRuntime:
         catalog = metadata("api", "model.list")
         require((home / "ready").is_file(), "UNSUPPORTED: runtime hooks unavailable")
         report = evaluate(self.slot, auth, usage, catalog, proof, time.time())
+        env.update(GF_EXPIRY=str(report["expires_at"]), GF_PROOF=str(self.approval), GF_PROOF_HASH=proof_hash,
+                   GF_ACCOUNT=report["account_ref"], GF_WORKSPACE=report["workspace_ref"],
+                   GF_MIN_REMAINING=str(self.slot["subscription_policy"]["min_remaining_pct"]))
         self.identity = binding
         self.report = {**report, "binding": binding, "service": "standalone", "mode": self.mode}
         return str(binary)
@@ -219,13 +267,17 @@ class GoRuntime:
             env = self._environment(home, work)
             binary = self._inspect(home, env, work)
             def guarded(args, *, timeout_seconds, **kwargs):
-                current, proof, _ = self._binding()
-                require(str(current) == binary and time.time() < proof["expires_at"], "RUNTIME_DRIFT")
+                current, proof, _, proof_hash = self._binding()
+                require(str(current) == binary and time.time() < proof["expires_at"]
+                        and proof_hash == env["GF_PROOF_HASH"], "RUNTIME_DRIFT")
                 raw = self._run(args, home, env, work, timeout_seconds)
                 if args[1] == "run":
                     require((home / "primary").is_file(), "PRIMARY_HOOK_UNVERIFIED")
-                return raw
+                if not raw.timed_out and raw.exit_code == 0:
+                    self._verify_native(args, raw.stdout)
+                return replace(raw, stderr="")
             result = OpenCodeCliAdapter(binary=binary, runner=guarded).invoke(
                 prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
             self._inspect(home, env, work)
+            require(result.native_steps, "MISSING_NATIVE_EVIDENCE")
             return result

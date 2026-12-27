@@ -815,6 +815,7 @@ def run_delivery_pipeline(
         commands=commands,
         cwd=worktree_path,
         cas=cas,
+        require_isolation=bool(slot_cfg.get("subscription_policy")),
     )
 
     round_num = max(1, int(run.get("round") or 0) + 1)

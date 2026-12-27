@@ -37,6 +37,8 @@ class OpenCodeCliAdapter:
         self, *, prompt: str, cwd: str, model: str, effort: str,
         read_only: bool = False, timeout_seconds: float = 600.0,
     ) -> EngineInvocationResult:
+        if self._runner is None and model.startswith("opencode-go/"):
+            raise RuntimeError("GO_BINDING_REQUIRED")
         cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
         deadline = time.monotonic() + timeout_seconds
         raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds)

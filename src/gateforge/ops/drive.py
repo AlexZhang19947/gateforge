@@ -551,7 +551,8 @@ def _execute_implement_step(
     if state != "CHECKED":
         attempt.advance("COMMITTED", "CHECKING")
         cas = RedactedCAS(Path(state_root) / "cas")
-        local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas)
+        local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas,
+                                        require_isolation=bool(coder_slot.get("subscription_policy")))
         round_num = max(1, int(run.get("round") or 0) + 1)
 
         # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
