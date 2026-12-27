@@ -186,9 +186,13 @@ class ControlPlaneStore:
                 raise RuntimeError("Unsupported GateForge state version, use the matching release")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("PRAGMA user_version").fetchone()[0] != 0:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
                 return  # Another initializer won. Closing releases the transaction.
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():
+            if version != 0:
+                raise RuntimeError("Unsupported GateForge state version")
+            legacy = conn.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone()
+            if legacy:
                 # Freeze writers, then use a separate reader so WAL frames are included.
                 with tempfile.NamedTemporaryFile(prefix=self.db_path.name + ".pre-invocations-",
                                                  dir=self.db_path.parent, delete=False) as tmp:
@@ -202,6 +206,15 @@ class ControlPlaneStore:
             for statement in SCHEMA_SQL.split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            if legacy:
+                # Absence of a receipt in v0 cannot prove that a model was never called.
+                # A distinct operation type keeps this barrier visible to BOTH binaries.
+                now = utc_now_iso()
+                conn.execute(
+                    "INSERT INTO wal_ops(run_id,owner_epoch,op_type,idempotency_key,state,request_json,"
+                    "created_at,updated_at) SELECT run_id,owner_epoch,'legacy_model_v0','legacy-model:'||run_id,"
+                    "'MANUAL_REQUIRED','{}',?,? FROM runs WHERE phase IN ('IMPLEMENT','VERIFY') "
+                    "AND status NOT IN ('CANCELLED','SUPERSEDED','COMPLETED')", (now, now))
             conn.execute("PRAGMA user_version=1")
             conn.execute("COMMIT")
 

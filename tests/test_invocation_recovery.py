@@ -271,6 +271,90 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.coder.calls, 1)
 
 
+    def test_ac98_99_active_legacy_review_never_redispatches(self):
+        from contextlib import closing
+        from gateforge.core.fsm import TransitionError
+        from gateforge.core.wal import ExternalWAL
+
+        self.assertTrue(self.drive()["ok"])
+        cid = self.store.get_run(self.run_id)["active_candidate_id"]
+        self.store.add_receipt(self.run_id, 1, "model_verification",
+                               {"slot": "slot:auditor", "verified": True}, candidate_id=cid)
+        saved = self.store.list_receipts(self.run_id)
+        self.store.create_run(run_id="old", project_id="proj-drive", repo_id="github:demo/proj-drive",
+                              phase="IMPLEMENT", status="RUNNING", track="standard")
+        with closing(self.store._connect()) as db:
+            db.execute("DROP TABLE model_invocations")
+            db.execute("PRAGMA user_version=0")
+        for _ in range(2):
+            with self.assertRaises(TransitionError):
+                self.verify()
+            self.assertFalse(self.drive()["ok"])
+            for rid in (self.run_id, "old"):
+                barrier, = ExternalWAL(self.store).list_manual_required(rid)
+                self.assertEqual(barrier["op_type"], "legacy_model_v0")
+        self.assertEqual(self.store.list_receipts(self.run_id), saved)
+        self.assertEqual(self.reviewer.calls, 0)
+
+
+    def test_structured_unknown_overrules_success_and_cleanup(self):
+        from dataclasses import replace
+        from gateforge.core.model_invocation import pending, uncertain
+        from gateforge.adapters.base import EngineInvocationResult
+        for code in (0, 1):
+            for reason in ("timeout", "unknown_external_side_effect"):
+                result = EngineInvocationResult(
+                    code, "", "", "test", "test", exit_reason=reason,
+                    cleanup_receipt={"reaped": True, "process_group_terminated": True})
+                self.assertTrue(uncertain(result))
+        self.drive()
+        original = self.reviewer.invoke
+        with patch.object(self.reviewer, "invoke", lambda **kw: replace(original(**kw), exit_reason="timeout")):
+            with self.assertRaises(RuntimeError):
+                self.verify()
+        self.assertEqual(pending(self.store, self.run_id)["state"], "UNKNOWN")
+        with self.assertRaises(RuntimeError):
+            self.verify()
+        self.assertEqual(self.reviewer.calls, 1)
+
+    def test_structured_timeout_cannot_claim_fallback_or_commit(self):
+        from unittest.mock import Mock
+        from gateforge.adapters.base import EngineInvocationResult
+        from gateforge.core.model_invocation import pending
+        from gateforge.ops.orchestrator import run_delivery_pipeline
+
+        cfg_path = self.cfg / "models.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["pools"]["fallback"] = cfg["pools"]["primary_coder"]
+        cfg["slots"]["slot:coder"]["fallback_pool"] = "fallback"
+        cfg_path.write_text(json.dumps(cfg))
+        for code, reason in ((1, "timeout"), (0, "unknown_external_side_effect")):
+            adapter, fallback = Mock(engine_name="codex_cli"), Mock()
+            adapter.invoke.return_value = EngineInvocationResult(
+                code, "", "", "gpt-coder", "gpt-coder", exit_reason=reason,
+                cleanup_receipt={"reaped": True, "process_group_terminated": True})
+            result = run_delivery_pipeline(project_id="proj-drive", repo_key="main", goal="conflict",
+                                           run_id=reason, state_root=self.state, config_root=self.cfg,
+                                           adapter_override=adapter, fallback_adapter_override=fallback)
+            self.assertFalse(result["ok"])
+            adapter.invoke.assert_called_once()
+            fallback.invoke.assert_not_called()
+            self.assertEqual(pending(self.store, reason)["state"], "UNKNOWN")
+            self.assertFalse(self.store.get_contracts(reason, "execution_handoff.v1"))
+
+    def test_dirty_check_cannot_be_restored_as_checked(self):
+        from gateforge.core.model_invocation import pending
+        def dirty(**args):
+            (args["cwd"] / "unexpected").write_text("modified by check")
+            return []
+        with patch("gateforge.ops.drive.run_local_checks", dirty):
+            self.assertFalse(self.drive()["ok"])
+        self.assertEqual(pending(self.store, self.run_id)["state"], "CHECKING")
+        (Path(self.store.get_run(self.run_id)["worktree_path"]) / "unexpected").unlink()
+        self.assertFalse(self.drive()["ok"])
+        self.assertFalse(self.store.get_contracts(self.run_id, "execution_handoff.v1"))
+
+
 def _contend(state, cfg, rendezvous, counter):
     class CountingCoder(_StubCoderAdapter):
         def invoke(self, **kw):

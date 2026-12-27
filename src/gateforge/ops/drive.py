@@ -605,7 +605,7 @@ def _execute_implement_step(
         evidence.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
                         owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
                         input_head=input_head, round=int(run["round"]) + 1)
-        _save_result(attempt, run, evidence, invocation, worktree_path, input_head)
+        _save_result(attempt, evidence, invocation, worktree_path, input_head)
         state, data = attempt.read()
         if state == "UNKNOWN":
             raise TransitionError("Model outcome unknown, reconcile the original attempt")
@@ -653,6 +653,8 @@ def _execute_implement_step(
             reason = "local_checks_failed" if failed_checks else "secret_scan_failed"
             return _fail_pre_handoff(reason, exit_reason=reason)
 
+        # A dirty check can never be restored as a successful checkpoint.
+        _check_tree(worktree_path, branch_name, facts["head_sha"])
         attempt.advance("CHECKING", "CHECKED", handoff=handoff)
     else:
         handoff = data["handoff"]

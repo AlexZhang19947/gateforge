@@ -17,7 +17,7 @@ from gateforge.adapters.orca_host import OrcaHostAdapter
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core import model_invocation as models
 from gateforge.core.cas import RedactedCAS
-from gateforge.core.fsm import RunStateMachine, determine_initial_track
+from gateforge.core.fsm import RunStateMachine, TransitionError, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.wal import ExternalWAL
 from gateforge.ops import execution
@@ -44,7 +44,7 @@ from gateforge.verification.pre_handoff import (
 )
 
 
-class OrchestratorGitError(execution.TransitionError):
+class OrchestratorGitError(TransitionError):
     """Raised when an isolated git worktree or diff operation fails."""
 
 
@@ -259,9 +259,10 @@ def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, 
     return models.Attempt.prepare(store, run, "slot:coder", inputs, guard)
 
 
-def _save_result(attempt, run, evidence, invocation, wt, input_head):
-    if invocation is None or invocation.timed_out:
+def _save_result(attempt, evidence, invocation, wt, input_head):
+    if models.uncertain(invocation):
         state = "UNKNOWN"
+        evidence["completed"] = False
     elif invocation.exit_code:
         state = "FAILED_CONFIRMED" if _is_executor_confirmed_stopped(invocation) else "UNKNOWN"
     elif not evidence["verified"]:
@@ -275,6 +276,7 @@ def _save_result(attempt, run, evidence, invocation, wt, input_head):
     evidence["request_id"] = attempt.request_id
     attempt.advance("DISPATCHED", state, verification=evidence, **fields)
     attempt.receipt(evidence)
+    return state
 
 
 def _commit_once(attempt, run, wt, check):
@@ -590,7 +592,7 @@ def run_delivery_pipeline(
             )
         except Exception as exc:  # pragma: no cover - defensive path for adapter failures
             invocation = None
-            invocation_error = f"executor_error: {exc}"
+            invocation_error = "executor_error: " + type(exc).__name__
 
         execution.guard(store, run, "IMPLEMENT")
         model_verified = False
@@ -617,13 +619,13 @@ def run_delivery_pipeline(
             owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
             input_head=base_sha, round=int(run["round"]) + 1,
         )
-        _save_result(attempt, run, verification_payload, invocation, worktree_path, base_sha)
+        outcome = _save_result(attempt, verification_payload, invocation, worktree_path, base_sha)
 
         if invocation is None:
             reason = invocation_error or "executor invocation failed"
             partial_files = _list_worktree_partial_changes(worktree_path)
             suggestion = (
-                f"Executor raised an error; inspect worktree {worktree_path} and rerun or resume in-place."
+                f"Executor outcome unknown. Preserve {worktree_path} and reconcile before further action."
             )
             run = fsm.record_pre_handoff_failure(
                 resolved_run_id,
@@ -676,7 +678,7 @@ def run_delivery_pipeline(
             },
         )
 
-        if invocation.exit_code != 0 or inv_timed_out:
+        if invocation.exit_code != 0 or outcome == "UNKNOWN":
             partial_files = _list_worktree_partial_changes(worktree_path)
             switch_reason = _classify_switch_failure_reason(
                 invocation,
@@ -684,7 +686,8 @@ def run_delivery_pipeline(
                 model_verified=model_verified,
             )
             stopped = _is_executor_confirmed_stopped(invocation)
-            if (slot_cfg.get("fallback_pools") and not declared_model.startswith("opencode-go/")
+            if (outcome == "FAILED_CONFIRMED" and slot_cfg.get("fallback_pools")
+                    and not declared_model.startswith("opencode-go/")
                     and partial_files == [] and not inv_timed_out and stopped):
                 try:
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
@@ -719,6 +722,8 @@ def run_delivery_pipeline(
                 f"Executor stopped with {inv_exit_reason}. Inspect worktree {worktree_path} "
                 f"({len(partial_files or [])} partial file(s)) and resume in-place or raise --timeout."
             )
+            if outcome == "UNKNOWN":
+                suggestion = "Reconcile this attempt manually. Do not repeat the model request."
             run = fsm.record_pre_handoff_failure(
                 resolved_run_id,
                 epoch,

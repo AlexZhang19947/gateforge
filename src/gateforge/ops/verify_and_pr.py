@@ -31,7 +31,7 @@ from gateforge.adapters.crossproof import (
     run_crossproof_xray,
 )
 from gateforge.core.fsm import RunStateMachine, check_branch_and_production_gate
-from gateforge.core.model_invocation import Attempt, pending, serialize_run
+from gateforge.core.model_invocation import Attempt, pending, serialize_run, uncertain
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
@@ -533,8 +533,9 @@ def run_independent_verify(
             check_input()
             verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
             verification_payload.update(invocation_id=attempt.attempt_id, request_id=attempt.request_id)
-            if invocation.timed_out or invocation.exit_code or not verification_payload["verified"]:
-                failed = "UNKNOWN" if invocation.timed_out else "REJECTED"
+            if uncertain(invocation) or invocation.exit_code or not verification_payload["verified"]:
+                failed = "UNKNOWN" if uncertain(invocation) else "REJECTED"
+                verification_payload["completed"] = False
                 attempt.advance("DISPATCHED", failed, verification=verification_payload)
                 attempt.receipt(verification_payload, candidate_id=bound_candidate_id)
                 if not verification_payload["verified"]:

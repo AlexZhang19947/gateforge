@@ -555,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
             return 1
         print(json.dumps(result, indent=2))
-        return 0
+        return 1 if result["needs_probe"] or result["blocked_by_manual_wal"] else 0
 
     if args.command == "status":
         state_root = args.state_root or default_state_root()

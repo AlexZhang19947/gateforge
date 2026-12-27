@@ -25,6 +25,16 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def uncertain(result) -> bool:
+    """A local exit/cleanup never contradicts a structured unknown or timeout."""
+    if result is None or result.timed_out:
+        return True
+    reason = str(result.exit_reason or "").strip().lower()
+    return (reason in {"unknown", "unknown_external_side_effect", "timeout", "timed_out", "signal",
+                       "interrupted", "aborted", "cancelled", "transport_error"}
+            or result.exit_code < 0 or (not result.exit_code and reason != "completed"))
+
+
 def serialize_run(fn):
     """Serialize result consumers across direct run/verify and drive, including same-epoch processes.
 
@@ -159,9 +169,9 @@ class Attempt:
         self.advance("PREPARED", "DISPATCHED")
         try:
             return fn()
-        except Exception:
+        except Exception as exc:
             self.advance("DISPATCHED", "UNKNOWN")
-            raise
+            raise TransitionError("Model dispatch outcome unknown: " + type(exc).__name__) from None
 
     def receipt(self, evidence: dict, *, candidate_id=None):
         """Idempotently project a durable result into the existing receipts interface."""
