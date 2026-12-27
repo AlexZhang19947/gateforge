@@ -12,6 +12,13 @@ GROUPS = ("primary", "title", "generate", "compaction", "subagent")
 WINDOWS = ("rolling", "weekly", "monthly")
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate evidence field")
+    return result
+
+
 def integer(value: Any) -> int | None:
     return value if type(value) is int and 0 <= value < 2**63 else None
 
@@ -99,14 +106,20 @@ def stream_meter(stdout: str, native_costs: dict | None = None) -> dict:
     """
     session = None
     steps = {}
-    starts = set()
+    starts = {}
     duplicates = 0
     incomplete = False
     for line in stdout.splitlines():
         if not line.strip():
             continue
         try:
-            event = json.loads(line, parse_float=Decimal)
+            try:
+                event = json.loads(line, parse_float=Decimal, object_pairs_hook=unique_fields)
+            except json.JSONDecodeError:
+                incomplete = True
+                continue
+            except (ValueError, InvalidOperation):
+                return {"status": "AMBIGUOUS"}
             if event["type"] not in ("step_start", "step_finish"):
                 continue
             part = event["part"]
@@ -115,12 +128,13 @@ def stream_meter(stdout: str, native_costs: dict | None = None) -> dict:
                     or part.get("sessionID", sid) != sid or session not in (None, sid)):
                 return {"status": "AMBIGUOUS"}
             session = sid
-            if event["type"] == "step_start":
-                starts.add(mid)
-                continue
-            group = part.get("kind", event.get("kind", "primary"))
-            if group not in GROUPS:
+            group = part.get("kind", event.get("kind", starts.get(mid, "primary")))
+            if (group not in GROUPS or event.get("kind", group) != group
+                    or starts.get(mid, group) != group or (mid in steps and steps[mid][0] != group)):
                 return {"status": "AMBIGUOUS"}
+            if event["type"] == "step_start":
+                starts[mid] = group
+                continue
             mode, row = _sample(part)
             # A replayed CLI finish may substitute zero when native cost was absent.
             price = row.get("provider_usd")
@@ -128,6 +142,8 @@ def stream_meter(stdout: str, native_costs: dict | None = None) -> dict:
             if price is not None and (Decimal(price) == 0 or native is not None):
                 if native is None or Decimal(price) != Decimal(native):
                     row["provider_usd"] = None
+            if row.get("provider_usd") is not None:
+                row["provider_usd"] = Decimal(row["provider_usd"])
             sample = (group, mode, row)
             if mid in steps:
                 if sample != steps[mid]:
@@ -139,7 +155,7 @@ def stream_meter(stdout: str, native_costs: dict | None = None) -> dict:
             incomplete = True
     if not steps:
         return {"status": "UNKNOWN"}
-    incomplete |= starts != set(steps)
+    incomplete |= starts.keys() != steps.keys()
     groups = {}
     for group in GROUPS:
         batch = [(kind, row) for name, kind, row in steps.values() if name == group]

@@ -281,5 +281,8 @@ class GoRuntime:
                 prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
             self._inspect(home, env, work)
             self.report["before_pct"] = before
-            require(result.native_steps, "MISSING_NATIVE_EVIDENCE")
+            if not result.native_steps:
+                # Preserve only the observed counters. No success, output or retry authority.
+                return replace(result, exit_code=1, exit_reason="unknown", stdout="", stderr="",
+                               session_id=None, actual_model=None, cleanup_receipt=None)
             return result

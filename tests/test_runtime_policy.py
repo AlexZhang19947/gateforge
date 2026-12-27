@@ -275,6 +275,33 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(evidence["payload"]["runtime"]["mode"], "implement")
         self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), 1)
 
+    def test_ac53_bound_probe_keeps_usage_on_rejected_replay(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.adapters.process_utils import ProcessResult
+        from gateforge.ops.doctor import runtime_report
+        from gateforge.ops.usage import usage_report
+        from test_usage import sample
+        self.configure()
+        def respond(runtime, args, home, env, cwd, timeout):
+            if args[1] == "run":
+                (home / "primary").touch()
+                stream, _ = sample()
+                return ProcessResult(0, "\n".join(map(json.dumps, [*stream, stream[-1]])), "")
+            return self.respond(runtime, args, home, env, cwd, timeout)
+
+        GoRuntime._run.side_effect = respond
+        options = dict(project_id="proj-drive", config_root=self.cfg, state_root=self.state,
+                       slot_name="slot:coder", probe=True)
+        report = runtime_report(**options)
+        self.assertFalse(report["ok"])
+        item, = usage_report(self.state, report["run_id"])["attempts"]
+        self.assertEqual(item["state"], "UNKNOWN")
+        self.assertEqual(item["action"], "MANUAL_REQUIRED")
+        self.assertEqual(item["tokens"]["input"], 100)
+        self.assertEqual(item["duplicates"], 1)
+        self.assertNotEqual(item["identity"], "VERIFIED")
+        self.assertFalse(runtime_report(**options)["ok"])
+
     def test_bound_review_uses_only_read_tools(self):
         from gateforge.adapters.go_runtime import GoRuntime
         self.configure()

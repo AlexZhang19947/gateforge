@@ -8,7 +8,7 @@ from contextlib import closing
 from decimal import Decimal, localcontext
 from pathlib import Path
 
-from gateforge.core.metering import FIELDS, GROUPS, KINDS, WINDOWS, combine, dollars, event_counts, integer, tokens
+from gateforge.core.metering import FIELDS, GROUPS, KINDS, WINDOWS, combine, dollars, event_counts, integer, tokens, unique_fields
 from gateforge.core.model_invocation import TERMINAL, UNRESOLVED, digest
 from gateforge.core.store import ControlPlaneStore
 
@@ -25,15 +25,8 @@ def _object(value):
     return value if isinstance(value, dict) else {}
 
 
-def _unique(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError
-    return result
-
-
 def _document(path, schema):
-    doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     if doc["schema"] != schema or doc["currency"] != "USD" or not isinstance(doc["items"], dict):
         raise ValueError
     return doc
@@ -87,7 +80,7 @@ def _windows(raw):
 
 def _attempt(row, prices, bills):
     state = _enum(row["state"], STATES)
-    data = _object(json.loads(row["checkpoint"], object_pairs_hook=_unique))
+    data = _object(json.loads(row["checkpoint"], object_pairs_hook=unique_fields))
     evidence = _object(data.get("verification"))
     if (evidence.get("invocation_id") != row["attempt_id"]
             or evidence.get("request_id") != row["request_id"] or state == "PREPARED"):
@@ -97,6 +90,7 @@ def _attempt(row, prices, bills):
     if meter.get("schema") != "meter.v1":
         meter = {}
     status = _enum(meter.get("status"), METERS)
+    events = event_counts(meter.get("events"))
     if status not in ("OBSERVED", "SNAPSHOT", "PARTIAL"):
         meter = {}
     groups = {}
@@ -107,11 +101,15 @@ def _attempt(row, prices, bills):
     counts = tokens(meter.get("tokens"))
     identity = _enum(evidence.get("identity_status"), ("VERIFIED", "UNVERIFIED", "MISMATCH"))
     model, variant = evidence.get("declared_model"), evidence.get("requested_variant")
-    rate = prices.get(f"{model}#{variant}")
+    canonical = model.partition("#")[0] if isinstance(model, str) else ""
+    rate = None
+    if canonical and variant and model in (canonical, f"{canonical}#{variant}"):
+        rate = prices.get(f"{canonical}#{variant}")
     cost = None
     if (rate and identity == "VERIFIED" and evidence.get("verified") is True
             and status in ("OBSERVED", "SNAPSHOT") and set(counts) == set(FIELDS)
-            and set(groups) <= {"primary"}):
+            and ((status == "OBSERVED" and set(groups) == {"primary"})
+                 or (status == "SNAPSHOT" and not groups))):
         with localcontext() as ctx:
             ctx.prec = 60
             cost = format(sum(counts[k] * Decimal(rate[k]) for k in FIELDS) / 1_000_000, "f")
@@ -126,7 +124,7 @@ def _attempt(row, prices, bills):
         "model_ref": digest(model) if isinstance(model, str) else None,
         "variant": _enum(variant, ("low", "medium", "high", "max", "xhigh")),
         "meter": status, "steps": integer(meter.get("steps")), "duplicates": integer(meter.get("duplicates")),
-        "events": event_counts(meter.get("events")), "groups": groups, "tokens": counts,
+        "events": events, "groups": groups, "tokens": counts,
         "quota_used_pct": {"before": _windows(runtime.get("before_pct")), "after": _windows(runtime.get("used_pct"))},
         "provider_usd": dollars(meter.get("provider_usd")), "reference_usd": cost,
         "receipt_sha256": receipt.get("receipt_sha256"),

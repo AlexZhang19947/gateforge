@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from gateforge.adapters.base import EngineInvocationResult
+from gateforge.core.metering import unique_fields
 
 # Supported selectors, not a claim about entitlement or the current remote catalog.
 VARIANTS = {"low", "medium", "high", "max"}
@@ -50,11 +51,13 @@ def parse_stream(stdout: str) -> tuple[str, list[str], str]:
     for line in stdout.splitlines():
         if not line.strip():
             continue
-        event = json.loads(line)
+        event = json.loads(line, object_pairs_hook=unique_fields)
         kind, sid, part = event["type"], event["sessionID"], event["part"]
         if stopped or not re.fullmatch(r"ses_[\w-]+", sid) or (session and session != sid):
             raise ValueError("mixed or trailing events")
         session = sid
+        if any(obj.get("kind", "primary") != "primary" for obj in (event, part)):
+            raise ValueError("unexpected auxiliary step")
         mid = part["messageID"]
         if not isinstance(mid, str) or not mid or part.get("sessionID", sid) != sid:
             raise ValueError("missing or inconsistent step identity")
@@ -86,7 +89,7 @@ def parse_stream(stdout: str) -> tuple[str, list[str], str]:
 
 def read_steps(payload: str, session: str, steps: list[str], final_text: str, counts: dict[str, int],
                costs: dict | None = None) -> tuple[dict[str, str], ...]:
-    page = json.loads(payload)
+    page = json.loads(payload, object_pairs_hook=unique_fields)
     if not isinstance(page["cursor"], dict) or any(page["cursor"].get(k) for k in ("next", "previous")):
         raise ValueError("incomplete native message history")
     records = []

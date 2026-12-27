@@ -51,7 +51,7 @@
   {"id": 50, "pr": 2, "tests": ["test_invocation_recovery.RecoveryTests.test_ac50_96_takeover_before_commit"]},
   {"id": 51, "pr": 2, "tests": ["test_invocation_recovery.RecoveryTests.test_ac51_changed_prompt_cannot_claim_same_slot"]},
   {"id": 52, "pr": 4, "tests": ["test_usage.TestMeter.test_ac52_incremental_steps"]},
-  {"id": 53, "pr": 4, "tests": ["test_usage.TestMeter.test_ac53_replay_counted_once_identity_still_strict"]},
+  {"id": 53, "pr": 4, "tests": ["test_usage.TestMeter.test_ac53_replay_counted_once_identity_still_strict", "test_runtime_policy.PolicyTests.test_ac53_bound_probe_keeps_usage_on_rejected_replay"]},
   {"id": 54, "pr": 4, "tests": ["test_usage.TestMeter.test_ac54_cumulative"]},
   {"id": 55, "pr": 4, "tests": ["test_usage.TestReport.test_ac55_unknown_cost"]},
   {"id": 56, "pr": 4, "tests": ["test_usage.TestReport.test_ac56_unchanged_quota_is_not_zero"]},

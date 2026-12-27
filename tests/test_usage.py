@@ -56,6 +56,29 @@ class TestMeter(unittest.TestCase):
         self.assertEqual(result.usage["input"], 60)
         self.assertEqual(result.usage["output"], 10)
 
+    def test_auxiliary_never_verifies_as_primary(self):
+        stream, page = sample()
+        stream[-3]["part"]["kind"] = "subagent"
+        self.assertFalse(check(replay(stream, page)[0])["verified"])
+        for outer, inner in (("subagent", "primary"), ("primary", "generate"), ("title", "title")):
+            stream, page = sample()
+            stream[-1].update(kind=outer)
+            stream[-1]["part"]["kind"] = inner
+            result, _ = replay(stream, page)
+            self.assertFalse(check(result)["verified"])
+            if outer != inner:
+                self.assertEqual(result.meter["status"], "AMBIGUOUS")
+
+    def test_duplicate_fields_and_decimal_equivalence(self):
+        stream, _ = sample()
+        raw = "\n".join(map(json.dumps, stream))
+        duplicate = raw.replace('"input": 40', '"input": 40, "input": 10000')
+        self.assertEqual(stream_meter(duplicate)["status"], "AMBIGUOUS")
+        same = raw + "\n" + json.dumps(stream[-1]).replace("0.012", "0.0120")
+        self.assertEqual(stream_meter(same)["duplicates"], 1)
+        stream[-3]["part"]["kind"] = "subagent"
+        self.assertIn("subagent", stream_meter("\n".join(map(json.dumps, stream)))["groups"])
+
     def test_replayed_zero_needs_native_cost(self):
         stream, page = sample()
         stream[2]["part"]["cost"] = 0
@@ -70,8 +93,10 @@ class TestMeter(unittest.TestCase):
         def measure():
             return stream_meter("\n".join(map(json.dumps, stream)))
 
+        stream[-3]["part"]["kind"] = "title"
         stream[-1]["part"]["kind"] = "title"
         self.assertEqual(measure()["groups"]["title"]["input"], 60)
+        stream[-3]["part"].pop("kind")
         stream[-1]["part"].pop("kind")
         for i in (2, 5):
             stream[i]["part"]["usage_kind"] = "cumulative"
@@ -190,6 +215,24 @@ class TestReport(unittest.TestCase):
             billing.write_text(json.dumps(invalid))
             self.assertFalse(self.report(billing=billing)["ok"])
 
+    def test_event_counts_survive_unknown_and_conflict(self):
+        self.assertTrue(self.drive()["ok"])
+        for status in ("CONFLICT", "UNKNOWN"):
+            self.mutate(lambda p: p["meter"].update(status=status, events={"retry":1, "error":1, "private":9}))
+            item, = self.report()["attempts"]
+            self.assertEqual(item["events"], {"retry":1, "error":1})
+            self.assertEqual(item["tokens"], {})
+
+    def test_variant_in_model_is_charged_once(self):
+        self.assertTrue(self.drive()["ok"])
+        path = self.root / "price"
+        model = "opencode-go/deepseek-v4.1-flash"
+        path.write_text(json.dumps({"schema":"rates.v1", "currency":"USD", "source_sha256":"b"*64,
+                                   "unit":"per_million", "items":{model+"#high":dict.fromkeys(FIELDS,"1")}}))
+        for label in (model, model+"#high"):
+            self.mutate(lambda p: p.update(declared_model=label, actual_model=model))
+            self.assertEqual(self.report(rates=path)["observed"]["reference_usd"], "0.000148")
+
     def test_unknown_dispatch_and_missing_database(self):
         missing = self.root / "absent"
         self.assertFalse(usage_report(missing, self.rid)["ok"])
@@ -200,6 +243,27 @@ class TestReport(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["attempts"][0]["action"], "MANUAL_REQUIRED")
         self.assertIsNone(report["observed"]["tokens"]["input"])
+
+    def test_multiple_roles_and_partial_totals(self):
+        from test_batch3_drive_and_crossproof import _StubReviewerAdapter
+        from gateforge.ops.verify_and_pr import run_independent_verify
+
+        class Reviewer(_StubReviewerAdapter):
+            def invoke(self, **kwargs):
+                return replace(super().invoke(**kwargs), usage={"input_tokens": 40})
+
+        self.assertTrue(self.drive()["ok"])
+        reviewer = Reviewer()
+        wt = Path(self.store.get_run(self.rid)["worktree_path"])
+        run_independent_verify(run_id=self.rid, repo_path=wt, state_root=self.state, ci_exit_code=0,
+                               reviewer_adapter_override=reviewer)
+        report = self.report()
+        self.assertEqual([a["role"] for a in report["attempts"]], ["slot:coder", "slot:auditor"])
+        self.assertEqual(report["observed"]["tokens"]["input"], 140)
+        self.assertIsNone(report["observed"]["tokens"]["output"])
+        self.assertIsNone(report["observed"]["provider_usd"])
+        self.assertEqual(self.report(), report)
+        self.assertEqual(reviewer.calls, 1)
 
     def test_prepared_not_counted(self):
         with patch.object(Attempt, "dispatch", side_effect=LostProcess):
