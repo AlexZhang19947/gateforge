@@ -93,7 +93,9 @@ export default {
   id: 'gateforge-constraints',
   async setup(ctx) {
     const deny = () => process.exit(76)
-    let count = 0, requests = 0, transfers = 0, approved = false
+    const dispatch = !!process.env.GF_PRIMARY && !process.env.GF_CATALOG
+    const probe = process.env.GF_MODE === 'probe'
+    let count = 0, requests = 0, transfers = 0, approved = false, session
     await ctx.session.hook('retry', deny)
     await ctx.session.hook('title', e => { e.result = 'GateForge' })
     await ctx.session.hook('compaction', deny)
@@ -107,7 +109,7 @@ export default {
         const current = JSON.parse(execFileSync(process.execPath,
           ['api','experimental.usage.limits','--standalone','--log-level','none'], {
             timeout: 12000, maxBuffer: 65536, stdio: ['ignore','pipe','ignore'],
-            env: {...env, GF_CATALOG: ''}
+            env: {...env, GF_CATALOG: '', GF_PRIMARY: '', GF_HTTP: ''}
           })).data
         if (connections.length !== 1 || connections[0].type !== 'credential' ||
             connections[0].method !== 'oauth' ||
@@ -130,18 +132,25 @@ export default {
     await ctx.session.hook('model.request', async e => {
       try {
         const env = process.env
-        if (!primary(e) || (env.GF_MODE === 'probe' && ++requests !== 1)) deny()
+        if (!dispatch || !primary(e) || !session || session !== e.sessionID ||
+            (probe && ++requests !== 1)) deny()
         await check()
         writeFileSync(env.GF_PRIMARY, 'primary', {mode: 0o600, flag: env.GF_MODE === 'probe' ? 'wx' : 'w'})
         approved = true
       } catch { deny() }
     })
-    await ctx.session.hook('http.request', e => {
-      if (process.env.GF_MODE === 'probe' && (!approved || !primary(e) || requests !== 1 ||
-          ++transfers !== 1 || !(Date.now() < Number(process.env.GF_EXPIRY) * 1000))) deny()
+    await ctx.session.hook('http.request', async e => {
+      try {
+        if (!dispatch || !approved || !primary(e) || session !== e.sessionID) deny()
+        if (probe) {
+          if (++transfers !== 1) deny()
+          await check()
+          writeFileSync(process.env.GF_HTTP, 'http', {mode: 0o600, flag: 'wx'})
+        }
+      } catch { deny() }
     })
     await ctx.session.hook('context', e => {
-      const probe = process.env.GF_MODE === 'probe'
+      if (!dispatch || !e.sessionID || (session && session !== e.sessionID)) deny()
       if (probe) {
         if (++count > 1) deny()
         e.system.length = 0
@@ -150,6 +159,9 @@ export default {
       const tools = probe ? [] : ['read','glob','grep']
       if (process.env.GF_MODE === 'implement') tools.push('write','edit','apply_patch')
       for (const k of Object.keys(e.tools)) if (!tools.includes(k)) delete e.tools[k]
+      if (probe && (Object.keys(e.tools).length || e.system.length || e.options.maxTokens !== 128)) deny()
+      approved = false
+      session = e.sessionID
     })
     if (process.env.GF_CATALOG) {
       try {
@@ -246,7 +258,7 @@ class GoRuntime:
                    OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_DISABLE_AUTOUPDATE="true",
                    OPENCODE_DISABLE_PROJECT_CONFIG="true", OPENCODE_DISABLE_CLAUDE_CODE="true",
                    OPENCODE_DISABLE_FILEWATCHER="true", OPENCODE_DISABLE_FREE_MODELS="true",
-                   GF_PRIMARY=str(home / "primary"), GF_MODE=self.mode, GF_MODEL=self.slot["model_id"],
+                   GF_MODE=self.mode, GF_MODEL=self.slot["model_id"],
                    GF_VARIANT=self.slot["effort"])
         return env
 
@@ -258,10 +270,29 @@ class GoRuntime:
         cmd = sandbox(args, home=home, work=cwd, mode=self.mode, db=self.db)
         return run_in_process_group(cmd, cwd=str(cwd), env=env, timeout_seconds=timeout, input_text=prompt)
 
+    def _checked(self, args, home, env, work, timeout):
+        # Only the invocation process may authorize inference. Metadata, including
+        # the post-run assistant lookup, cannot create evidence for this dispatch.
+        nonce = secrets.token_hex(16)
+        primary, http = home / ("primary-" + nonce), home / ("http-" + nonce)
+        if args[1] == "run":
+            env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http)}
+        else:
+            require(not env.get("GF_PRIMARY") and not env.get("GF_HTTP"), "METADATA_SCOPE_CONFLICT")
+        result = self._run(args, home, env, work, timeout)
+        cleanup = result.cleanup_receipt or {}
+        require(cleanup.get("reaped") is True and cleanup.get("process_group_terminated") is True,
+                "PROCESS_GROUP_UNRESOLVED")
+        if args[1] == "run":
+            for marker in ([primary, http] if self.mode == "probe" else [primary]):
+                require(marker.is_file(), "REQUEST_HOOK_UNVERIFIED")
+                _private(marker)
+        return result
+
     def _inspect(self, home, env, work):
         binary, proof, binding, proof_hash = self._binding()
         def metadata(*args):
-            raw = self._run([str(binary), *args, "--standalone", "--log-level", "none"], home, env, work, 20)
+            raw = self._checked([str(binary), *args, "--standalone", "--log-level", "none"], home, env, work, 20)
             require(not raw.timed_out and raw.exit_code == 0, "METADATA_UNAVAILABLE")
             return json.loads(raw.stdout)
         auth = metadata("auth", "list", "--format", "json")
@@ -275,7 +306,7 @@ class GoRuntime:
         # models command waits for activation. Verify its output and the plugin
         # catalog from this exact process, including the requested variant.
         path = home / ("catalog-" + secrets.token_hex(12))
-        raw = self._run([str(binary), "models", "--standalone", "--log-level", "none"], home,
+        raw = self._checked([str(binary), "models", "--standalone", "--log-level", "none"], home,
                         {**env, "GF_CATALOG": str(path)}, work, 25)
         require(not raw.timed_out and raw.exit_code == 0 and path.is_file(), "CATALOG_HOOK_UNAVAILABLE")
         _private(path)
@@ -314,9 +345,7 @@ class GoRuntime:
                 current, proof, _, proof_hash = self._binding()
                 require(str(current) == binary and time.time() < proof["expires_at"]
                         and proof_hash == env["GF_PROOF_HASH"], "RUNTIME_DRIFT")
-                raw = self._run(args, home, env, work, timeout_seconds)
-                if args[1] == "run":
-                    require((home / "primary").is_file(), "PRIMARY_HOOK_UNVERIFIED")
+                raw = self._checked(args, home, env, work, timeout_seconds)
                 if not raw.timed_out and raw.exit_code == 0:
                     self._verify_native(args, raw.stdout)
                 return replace(raw, stderr="")

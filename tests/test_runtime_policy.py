@@ -15,6 +15,16 @@ from gateforge.routing.policy import build_frozen_routing_snapshot, RoutingPolic
 from test_batch3_drive_and_crossproof import _setup_workspace
 
 
+def _finished(*args):
+    from gateforge.adapters.process_utils import ProcessResult
+    return ProcessResult(*args, cleanup_receipt={"reaped": True, "process_group_terminated": True})
+
+
+def _mark_request(env):
+    for key in ("GF_PRIMARY", "GF_HTTP"):
+        Path(env[key]).touch(mode=0o600, exist_ok=False)
+
+
 class PolicyTests(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -88,7 +98,6 @@ class PolicyTests(unittest.TestCase):
         return build_frozen_routing_snapshot(models_cfg=self.models, profile=self.profile, track="standard")
 
     def respond(self, runtime, args, home, env, cwd, timeout):
-        from gateforge.adapters.process_utils import ProcessResult
         from test_execution_identity import history
         self.calls.append((args, cwd, env))
         self.assertEqual(Path(env["OPENCODE_DB"]), self.runtime.db)
@@ -96,24 +105,24 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("--auto", args)
         self.assertNotIn("GF_PRIVATE_MARKER", env)
         if args[1] == "run":
-            (home / "primary").touch()
+            _mark_request(env)
             step, page = history()
             for item in step:
                 if item["type"] == "text":
                     item["part"]["text"] = "OK"
-            return ProcessResult(0, "\n".join(map(json.dumps, step[3:])), "")
+            return _finished(0, "\n".join(map(json.dumps, step[3:])), "")
         if "session.message.list" in args:
             row = history()[1]["data"][-1]
             row["credentialID"] = "private-credential"
             row["content"][0]["text"] = "OK"
-            return ProcessResult(0, json.dumps({"data": [row], "cursor": {}}), "")
+            return _finished(0, json.dumps({"data": [row], "cursor": {}}), "")
         if args[1] == "models":
             path = Path(env["GF_CATALOG"])
             path.touch(mode=0o600, exist_ok=False)
             path.write_text(json.dumps(self.catalog))
-            return ProcessResult(0, self.slot["model"] + "\n", "")
+            return _finished(0, self.slot["model"] + "\n", "")
         data = self.auth if args[1] == "auth" else self.usage if "experimental.usage.limits" in args else self.catalog
-        return ProcessResult(0, json.dumps(data), "")
+        return _finished(0, json.dumps(data), "")
 
     def test_ac10_11_12_13_14_15_16_86_reject_before_effects(self):
         import copy
@@ -167,6 +176,34 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(call[2]["GF_MODE"], "probe")
         for marker in ("private-value", "private-workspace", "private-credential", str(self.repo)):
             self.assertNotIn(marker, json.dumps([report,probe]))
+
+    def test_probe_needs_http_proof_and_reaped_process_group(self):
+        from dataclasses import replace
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.ops.doctor import runtime_report
+        from gateforge.ops.usage import usage_report
+        self.configure()
+        for missing in ("reaped", "process_group_terminated", "http"):
+            def respond(runtime, args, home, env, cwd, timeout):
+                result = self.respond(runtime, args, home, env, cwd, timeout)
+                if args[1] != "run":
+                    self.assertNotIn("GF_PRIMARY", env)
+                    self.assertNotIn("GF_HTTP", env)
+                elif missing == "http":
+                    Path(env["GF_HTTP"]).unlink()
+                else:
+                    result = replace(result, cleanup_receipt={**result.cleanup_receipt, missing:False})
+                return result
+
+            GoRuntime._run.side_effect = respond
+            root = self.root / missing
+            report = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=root,
+                                    slot_name="slot:coder", probe=True)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["inference"], "UNKNOWN")
+            item, = usage_report(root, report["run_id"])["attempts"]
+            self.assertEqual(item["action"], "MANUAL_REQUIRED")
+            self.assertEqual(item["state"], "UNKNOWN")
 
     def test_ac32_73_74_76_85_runtime_changes_before_dispatch(self):
         self.configure()
@@ -263,17 +300,16 @@ class PolicyTests(unittest.TestCase):
 
     def test_cold_catalog_requires_current_hook_and_cli_agreement(self):
         from gateforge.adapters.go_runtime import GoRuntime
-        from gateforge.adapters.process_utils import ProcessResult
         self.configure()
         self.catalog["data"][0]["variants"] = [{"id":"high"}, {"id":"low"}]
         self.runtime.preflight()
         for failure in ("missing", "cli", "duplicate"):
             def respond(runtime, args, home, env, cwd, timeout):
                 if args[1] == "models" and failure == "missing":
-                    return ProcessResult(0, self.slot["model"], "")
+                    return _finished(0, self.slot["model"], "")
                 result = self.respond(runtime, args, home, env, cwd, timeout)
                 if args[1] == "models" and failure == "cli":
-                    return ProcessResult(0, "other", "")
+                    return _finished(0, "other", "")
                 return result
             if failure == "duplicate":
                 self.catalog["data"][0]["variants"].append({"id":"high", "disabled": True})
@@ -316,16 +352,15 @@ class PolicyTests(unittest.TestCase):
 
     def test_ac53_bound_probe_keeps_usage_on_rejected_replay(self):
         from gateforge.adapters.go_runtime import GoRuntime
-        from gateforge.adapters.process_utils import ProcessResult
         from gateforge.ops.doctor import runtime_report
         from gateforge.ops.usage import usage_report
         from test_usage import sample
         self.configure()
         def respond(runtime, args, home, env, cwd, timeout):
             if args[1] == "run":
-                (home / "primary").touch()
+                _mark_request(env)
                 stream, _ = sample()
-                return ProcessResult(0, "\n".join(map(json.dumps, [*stream, stream[-1]])), "")
+                return _finished(0, "\n".join(map(json.dumps, [*stream, stream[-1]])), "")
             return self.respond(runtime, args, home, env, cwd, timeout)
 
         GoRuntime._run.side_effect = respond
@@ -382,14 +417,13 @@ class PolicyTests(unittest.TestCase):
                     self.runtime._verify_native(args,json.dumps({"data":[dict(row,content=[],credentialID=credential)]}))
 
     def test_ac35_go_error_never_persists_raw_output(self):
-        from gateforge.adapters.process_utils import ProcessResult
         self.configure()
         original = self.respond
         marker = "offline private error canary"
         def fail(runtime, args, home, env, cwd, timeout):
             if args[1] == "run":
-                (home / "primary").touch()
-                return ProcessResult(1, marker, marker)
+                _mark_request(env)
+                return _finished(1, marker, marker)
             return original(runtime, args, home, env, cwd, timeout)
         from gateforge.adapters.go_runtime import GoRuntime
         GoRuntime._run.side_effect = fail
@@ -433,7 +467,7 @@ import cp from 'node:child_process'
 import {syncBuiltinESMExports} from 'node:module'
 cp.execFileSync = (bin, args, opts) => {
   if (bin !== process.execPath || args.join(' ') !== 'api experimental.usage.limits --standalone --log-level none'
-      || opts.env.GF_CATALOG || opts.shell || opts.env.OPENCODE_DB !== process.env.OPENCODE_DB) process.exit(77)
+      || opts.env.GF_CATALOG || opts.env.GF_PRIMARY || opts.env.GF_HTTP || opts.shell || opts.env.OPENCODE_DB !== process.env.OPENCODE_DB) process.exit(77)
   return process.env.USAGE_FIXTURE
 }
 syncBuiltinESMExports()
@@ -444,22 +478,32 @@ const ctx = {
   model:{list:()=>JSON.parse(process.env.MODEL_FIXTURE)}
 }
 await plugin.setup(ctx)
-const e = {kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+const e = {sessionID:'session',kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+if (!process.env.NO_CONTEXT) await hooks.context({...e,system:['item'],tools:{read:{}},options:{}})
 if (process.env.EARLY_HTTP) await hooks['http.request'](e)
 await hooks['model.request'](e)
 if (process.env.REPEAT) await hooks['model.request'](e)
+if (process.env.REVOKE) process.env.GF_PROOF_HASH = 'changed'
 await hooks['http.request'](e)
 if (process.env.SECOND_HTTP) await hooks['http.request'](e)
 """
         (home / "package.json").write_text('{"type":"module"}')
-        env.update(AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage),
+        env.update(GF_PRIMARY=str(home / "primary"), GF_HTTP=str(home / "http"),
+                   AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage),
                    MODEL_FIXTURE=json.dumps(self.catalog))
         for overrides, expected in [({}, 0), ({"REPEAT": "yes"}, 76), ({"SECOND_HTTP":"yes"}, 76),
-                                    ({"EARLY_HTTP":"yes"}, 76), ({"GF_EXPIRY":"1"},76),
+                                    ({"EARLY_HTTP":"yes"}, 76), ({"NO_CONTEXT":"yes"}, 76),
+                                    ({"GF_PRIMARY":""}, 76), ({"GF_CATALOG":str(home/"catalog")},76),
+                                    ({"REVOKE":"yes"},76), ({"GF_EXPIRY":"1"},76),
                                     ({"GF_ACCOUNT":"wrong"},76), ({"GF_MIN_REMAINING":"90"},76),
                                     ({"GF_PROOF_HASH":"wrong"},76), ({"USAGE_FIXTURE":"{}"},76)]:
             with self.subTest(overrides=list(overrides)):
                 (home / "primary").unlink(missing_ok=True)
+                (home / "http").unlink(missing_ok=True)
                 p = subprocess.run([node,"--input-type=module","-e",code], cwd=home, env={**env,**overrides},
                                    capture_output=True,timeout=10)
                 self.assertEqual(p.returncode, expected, p.stderr[:160])
+                if expected == 0:
+                    self.assertTrue((home / "http").is_file())
+                if overrides.get("REVOKE") or overrides.get("GF_CATALOG"):
+                    self.assertFalse((home / "http").exists())
