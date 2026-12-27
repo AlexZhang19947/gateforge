@@ -5,6 +5,7 @@ import json
 import secrets
 import time
 
+from gateforge.adapters.opencode_cli import GO_TITLE
 from gateforge.core.model_invocation import FENCE, digest
 from gateforge.core.probe_plan import PairedGrant, eligible
 from gateforge.core.resolution import reference, require
@@ -46,7 +47,20 @@ def _prepare(db, p, now):
                "updated_at) VALUES (?,1,?,?,'MANUAL_REQUIRED','{}',?,?)", (p.rid, FENCE, "model:"+aid, now, now))
 
 
-def _advance(db, p, stage, now):
+def _verified_response(plan, transport, replies):
+    """Accept only one distinct synthetic primary receipt for this transport."""
+    require(type(replies) is tuple and 1 <= len(replies) <= 2, "MISSING_RECEIPT")
+    row = replies[0]
+    expected = {"plan":plan.ref, "transport":transport, "native":plan.native, "title":GO_TITLE,
+                "model":_MODEL, "variant":"high", "result":"OK", "prompt":"Reply with OK only."}
+    require(type(row) is dict and row.keys() == expected.keys() | {"input", "output"}
+            and all(row[k] == v for k, v in expected.items())
+            and all(type(row[k]) is int and 0 < row[k] < 2**31 for k in ("input","output"))
+            and all(type(r) is dict and digest(r) == digest(row) for r in replies), "INVALID_RECEIPT")
+    return {"receipt_ref":digest(row), "tokens":{"input":row["input"], "output":row["output"]}}
+
+
+def _advance(db, p, stage, now, response):
     if stage in ("PRIMARY", "HTTP"):
         return  # Distinct handoffs, not extra model invocations.
     before = {"DISPATCHED": "PREPARED", "RESULT": "DISPATCHED", "UNKNOWN": "DISPATCHED", "APPLIED": "RESULT"}
@@ -59,15 +73,16 @@ def _advance(db, p, stage, now):
     elif stage in ("RESULT", "UNKNOWN"):
         data["wall_ms"] = (time.time_ns()-data["started_ns"]) // 1_000_000
         if stage == "RESULT":
+            require(response, "MISSING_RECEIPT")
             data["verification"] = {"invocation_id": aid, "request_id": request, "declared_model": _MODEL,
                                     "requested_variant": "high", "identity_status": "VERIFIED", "verified": True,
                                     "meter": {"schema": "meter.v1", "status": "OBSERVED", "steps": 1,
-                                              "tokens": {"input": 4, "output": 1}}}
+                                              "tokens": response["tokens"]}}
     else:
         require(db.execute("DELETE FROM wal_ops WHERE run_id=? AND op_type=? AND idempotency_key=? "
                            "AND state='MANUAL_REQUIRED'", (p.rid, FENCE, "model:"+aid)).rowcount == 1)
         db.execute("INSERT INTO receipts(run_id,receipt_type,payload_json,created_at) VALUES (?,?,?,?)",
-                   (p.rid, "simulated_probe", json.dumps({"attempt_ref": digest(aid)}), now))
+                   (p.rid, "simulated_probe", json.dumps({"attempt_ref": digest(aid), "receipt_ref":response["receipt_ref"]}), now))
     require(db.execute("UPDATE model_invocations SET state=?,checkpoint=?,updated_at=? WHERE attempt_id=? "
                        "AND state=? AND owner_epoch=1", (stage, json.dumps(data), now, aid, before[stage])).rowcount == 1)
     db.execute("INSERT INTO events(run_id,owner_epoch,event_type,payload_json,created_at) VALUES (?,1,?,?,?)",
@@ -82,6 +97,7 @@ class _Controller:
         self.started, self.tick = time.time(), time.monotonic()
         self.deadline = grant.verify(lab, int(self.started))
         self.previous = None
+        self.response = self.transport = None
 
     def _fresh(self):
         require(self.started <= time.time() < self.deadline
@@ -89,43 +105,53 @@ class _Controller:
 
     def _state(self, db):
         head = _chain(db, self.lab._root_id)[-1]
-        eligible(db, self.grant, self.controller, self.previous)
+        peers = eligible(db, self.grant, self.controller, self.previous)
         self._fresh()
-        return head
+        return head, peers
 
     def _head(self):
         with self.lab._transaction() as db:
-            head = self._state(db)
+            head, peers = self._state(db)
         self.lab._check_head([head])
-        return head
+        return head, peers
 
     def handoff(self, purpose):
         # Only the independent simulation witness can acknowledge a handoff.
         # Receipt of permission and the simulated action are indivisible.
         with self.lab._step:
-            head = self._head()
+            expected = {"METADATA":None, "CATALOG":None, "QUOTA":None, "FIXED_TITLE":"DISPATCHED",
+                        "PRIMARY":"PRIMARY", "HTTP":"HTTP", "READBACK":"HTTP", "REAPED":"HTTP"}
+            require(purpose in expected and self.previous == expected[purpose], "WRONG_HANDOFF")
+            head, peers = self._head()
             self._fresh()
             p = self.grant.plan
-            receipt = self.lab._witness.simulate(p, self.controller, head["event_ref"], purpose, self.deadline)
+            receipt = self.lab._witness.simulate(p, self.controller, head["event_ref"], purpose, self.deadline, peers)
             require(receipt == digest(["handoff.v1", p.ref, self.controller, head["event_ref"], purpose]),
                     "HANDOFF_REFUSED")
+            if purpose == "HTTP":
+                self.transport = receipt
+            if purpose == "READBACK":
+                replies = self.lab._witness.responses(p, self.controller, reference(self.transport))
+                self.response = _verified_response(p, self.transport, replies)
 
     def transition(self, stage):
         p, lab = self.grant.plan, self.lab
         with lab._step:
-            head = self._head()
+            if stage in ("RESULT", "APPLIED"):
+                require(self.response, "MISSING_RECEIPT")
+            head, peers = self._head()
             op = digest(["step.v1", self.grant.identity(), self.controller, stage, head["event_ref"]])
             ticket = reference(lab._witness.reserve_step(p, self.controller, head["event_ref"], op,
-                                                         stage, self.deadline))
+                                                         stage, self.deadline, peers))
             with lab._protected_transaction(ticket, op, p.generation) as db:
-                require(self._state(db)["event_ref"] == head["event_ref"], "STALE_AUTHORITY")
+                require(self._state(db) == (head, peers), "STALE_AUTHORITY")
                 now = utc_now_iso()
                 if stage == "REGISTERED":
                     _register(db, self.grant, self.controller, now)
                 elif stage == "PREPARED":
                     _prepare(db, p, now)
                 else:
-                    _advance(db, p, stage, now)
+                    _advance(db, p, stage, now, self.response)
                 step = dict(operation_ref=op, run_id=p.rid, stage=stage, snapshot_ref=step_snapshot(db, p.rid))
                 db.execute("INSERT INTO probe_steps VALUES (:operation_ref,:run_id,:stage,:snapshot_ref)", step)
                 stamp = int(time.time())

@@ -1,6 +1,7 @@
 """Read one consistent ledger snapshot. Never scan project files, sessions or receipts."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import re
 import sqlite3
@@ -150,19 +151,38 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
         store = ControlPlaneStore(state_root / "state.db", read_only=True)
         from gateforge.core.invocation_facts import conflicting_runs
         from gateforge.ops.inspection import ledger_snapshot
-        with ledger_snapshot(store.db_path, legacy=True) as (conn, seals):
-            run = conn.execute("SELECT owner_epoch,repo_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if not run:
-                return {"ok": False, "reason": "RUN_NOT_FOUND"}
-            probe = run_id.startswith("probe_") or run[1] == "synthetic:probe"
-            conflict = probe and run_id in conflicting_runs(conn)
-            seal = seals.get(run_id)
-            rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY updated_at,attempt_id",
-                                (run_id,)).fetchall()
+        probe = run_id.startswith("probe_")
+        conflict = False
+        seal = None
+        if probe:
+            with ledger_snapshot(store.db_path) as (conn, seals):
+                if not conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                    return {"ok": False, "reason": "RUN_NOT_FOUND"}
+                conflict = run_id in conflicting_runs(conn)
+                seal = seals.get(run_id)
+                rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=?", (run_id,)).fetchall()
+        else:
+            # Ordinary attempts may be live. Keep their consistent transaction
+            # and insertion order (timestamps can tie within a second).
+            with closing(store._connect()) as conn:
+                conn.execute("BEGIN")
+                run = conn.execute("SELECT owner_epoch,repo_id,status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if not run:
+                    return {"ok": False, "reason": "RUN_NOT_FOUND"}
+                if run[1] == "synthetic:probe" or run[2] == "SEALED":
+                    return {"ok": False, "reason": "INVALID_PROBE_IDENTITY"}
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
+                    return {"ok": False, "reason": "NO_INVOCATION_LEDGER"}
+                rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
         prices = _rates(rates)
         refs = {digest(r["attempt_id"]) for r in rows if r["state"] != "PREPARED"}
         bills = _billing(billing, digest(run_id), refs)
-        items = [_attempt(r, prices.get("items", {}), bills) for r in rows]
+        # A supplied billing file cannot establish payment for a protected probe.
+        items = [_attempt(r, prices.get("items", {}), {} if probe else bills) for r in rows]
+        if probe:
+            for item in items:
+                if item["attempt_ref"] in bills:
+                    item["unverified_operator_amounts"] = bills[item["attempt_ref"]]
         for row, item in zip(rows, items):
             if seal:
                 item.update(seal)
@@ -170,6 +190,7 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
                 item["action"] = "MANUAL_REQUIRED"
         sent = [item for item in items if item["state"] != "PREPARED"]
         return {"ok": True, "schema": "usage.v1", "run_ref": digest(run_id),
+                **({"probe": seal} if seal else {}),
                 "scope": "observed_delivery_attempts_only", "dispatched": len(sent), "attempts": items,
                 "rate_source_sha256": prices.get("source_sha256"),
                 "billing_source": "operator_receipt" if bills else "UNKNOWN",

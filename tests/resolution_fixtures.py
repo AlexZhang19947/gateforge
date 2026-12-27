@@ -45,9 +45,14 @@ class Witness:
         self.recorded = {}
         self.confirmations = set()
         self.actions = []
-        self.mappings = {}
+        # Pinned independently of any submitted grant. No trust on first use.
+        self.mappings = {digest("new"): ("a"*64, "b"*64, "new", digest("version"))}
         self.controllers = {}
         self.sessions = {}
+        self.transitions = {}
+        self.committed = {}
+        self.replies = {}
+        self.used_sessions = set()
 
     @contextmanager
     def session(self, plan, controller):
@@ -55,6 +60,8 @@ class Witness:
             keys = {plan.native, plan.runtime, plan.permit_serial, plan.limit_serial}
             require(self._intact() and plan.anchor not in self.stops, "WITNESS_UNAVAILABLE")
             require(all(not keys.intersection(other) for other in self.sessions.values()), "SCOPE_BUSY")
+            require(controller not in self.used_sessions, "SESSION_ENDED")
+            self.used_sessions.add(controller)
             self.sessions[controller] = keys
         try:
             yield
@@ -63,7 +70,7 @@ class Witness:
                 self.sessions.pop(controller)
 
 
-    def reserve_step(self, plan, controller, head, operation, stage, deadline):
+    def reserve_step(self, plan, controller, head, operation, stage, deadline, peers):
         # A local state transition cannot substitute for a missing handoff.
         counts = {"REGISTERED":3, "PREPARED":3, "DISPATCHED":3, "PRIMARY":4, "HTTP":5,
                   "RESULT":8, "APPLIED":8, "UNKNOWN":6}
@@ -74,13 +81,20 @@ class Witness:
                     and len(trail[1]) == counts[stage]
                     and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary),
                     "CONTROL_LOST")
-            return self.reserve(plan.root, head, operation, plan.generation)
+            require(peers <= self.sessions.keys(), "ORPHANED_PROBE")
+            ticket = self.reserve(plan.root, head, operation, plan.generation)
+            self.transitions[operation] = (controller, stage, peers)
+            return ticket
 
-    def simulate(self, plan, controller, head, purpose, deadline):
+    def simulate(self, plan, controller, head, purpose, deadline, peers):
         with self.lock:
             require(controller in self.sessions and plan.anchor not in self.stops
                     and self.current(plan.root, head) and self.generation == plan.generation
                     and time.time() < deadline, "CONTROL_LOST")
+            require(peers <= self.sessions.keys(), "ORPHANED_PROBE")
+            stages = {"METADATA":None, "CATALOG":None, "QUOTA":None, "FIXED_TITLE":"DISPATCHED",
+                      "PRIMARY":"PRIMARY", "HTTP":"HTTP", "READBACK":"HTTP", "REAPED":"HTTP"}
+            require(purpose in stages and self.committed.get(controller) == stages[purpose], "WRONG_HANDOFF")
             scope = (plan.workspace, plan.account, plan.runtime, plan.binary)
             require(self.mappings.get(plan.native) == scope, "UNTRUSTED_NATIVE")
             order = ("METADATA", "CATALOG", "QUOTA", "FIXED_TITLE", "PRIMARY", "HTTP", "READBACK", "REAPED")
@@ -89,7 +103,19 @@ class Witness:
                     and order[len(previous[1])] == purpose, "WRONG_HANDOFF")
             previous[1].append(purpose)
             self.actions.append((plan.rid, purpose))
-            return digest(["handoff.v1", plan.ref, controller, head, purpose])
+            ref = digest(["handoff.v1", plan.ref, controller, head, purpose])
+            if purpose == "HTTP":
+                self.replies[controller] = {"title":"GateForge", "prompt":"Reply with OK only.", "result":"OK",
+                                            "model":"opencode-go/deepseek-v4.1-flash", "variant":"high",
+                                            "input":4, "output":1, "transport":ref, "plan":plan.ref, "native":plan.native}
+            return ref
+
+    def responses(self, plan, controller, transport):
+        with self.lock:
+            row = self.replies.get(controller)
+            require(self._intact() and controller in self.sessions and row and row["transport"] == transport
+                    and row["plan"] == plan.ref and plan.anchor not in self.stops, "CONTROL_LOST")
+            return (dict(row),)
 
     @property
     def old_controller(self):
@@ -138,7 +164,9 @@ class Witness:
         # The callback reads memory only, never a service from a DB transaction.
         with self.lock:
             def valid():
+                step = self.transitions.get(operation)
                 return (self._intact() and self.pending == (root, ticket, operation)
+                        and (not step or (step[0] in self.sessions and step[2] <= self.sessions.keys()))
                         and generation == (0 if self.head is None else self.generation))
             require(valid(), "CUSTODY_LOST")
             yield valid
@@ -159,8 +187,24 @@ class Witness:
             self.head = (root, head)
             self.last = (root, ticket, operation, head)
             self.confirmations.add(self.last)
+            if operation in self.transitions:
+                controller, stage, _ = self.transitions[operation]
+                self.committed[controller] = stage
             return head
 
+
+    def settle_frozen(self, root, stopping, stop_ref, ticket, operation, head):
+        with self.lock:
+            require(self.online and not self.old_controller and self.generation == self.reserved_generation
+                    and self.stops.get(stopping) == stop_ref and operation != stopping, "WITNESS_CONFLICT")
+            if self.last == (root, ticket, operation, head):
+                return head
+            require(self.pending == (root, ticket, operation), "WITNESS_CONFLICT")
+            self.pending = None
+            self.head = (root, head)
+            self.last = (root, ticket, operation, head)
+            self.confirmations.add(self.last)
+            return head
 
     def record_stop(self, root, operation, stop_ref, previous, head):
         with self.lock:
@@ -212,7 +256,6 @@ def paired(lab, keys, anchor, **changes):
                  account="b"*64, workspace="a"*64, runtime="new", native=digest("new"), binary=digest("version"),
                  generation=1, cap=1, permit_serial=secrets.token_hex(32), limit_serial=secrets.token_hex(32))
     plan = ProbePlan(**{**facts, **changes})
-    lab._witness.mappings.setdefault(plan.native, (plan.workspace, plan.account, plan.runtime, plan.binary))
     limit = keys.sign("LIMIT_PROOF", plan.ref, serial=plan.limit_serial)
     subject = digest([plan.ref, digest(limit.claims())])
     return PairedGrant(plan, keys.sign("NEW_PROBE", subject, serial=plan.permit_serial), limit)

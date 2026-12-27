@@ -206,6 +206,13 @@ def require_host_custody():
     raise RoutingPolicyError("GO_HOST_CUSTODY_UNAVAILABLE")
 
 
+def require_route_custody(run, role):
+    slot = (run.get("routing_snapshot") or {}).get("frozen_slots", {}).get(role) or {}
+    if (slot.get("subscription_policy") is not None or slot.get("provider_id") == "opencode-go"
+            or str(slot.get("model", "")).startswith("opencode-go/")):
+        require_host_custody()
+
+
 class GoRuntime:
     engine_name = "opencode_cli"
 

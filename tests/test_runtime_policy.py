@@ -171,6 +171,51 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertFalse(self.state.exists())
 
+    def test_host_gate_precedes_driver_lease_callback_and_git(self):
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.drive import drive_run_pipeline
+        from gateforge.ops.verify_and_pr import run_independent_verify
+        self.configure(offline=False)
+        store = ControlPlaneStore(self.state / "state.db")
+        for phase, role in (("IMPLEMENT", "slot:coder"), ("VERIFY", "slot:auditor")):
+            route = {"frozen_slots":{role:self.policy}}
+            rid = "run_" + phase
+            store.create_run(run_id=rid,repo_id="demo",project_id="proj-drive",phase=phase,
+                             status="RUNNING",track="standard",routing_snapshot=route)
+            forbidden = Mock(side_effect=AssertionError("early effects"))
+            with patch("gateforge.ops.drive._acquire_driver_lease", forbidden), patch("subprocess.Popen", forbidden):
+                result = drive_run_pipeline(run_id=rid, state_root=self.state, config_root=self.cfg,
+                                            implement_fn=forbidden, verify_fn=forbidden, ci_runner=forbidden)
+                self.assertEqual(result["stop_reason"],"GO_HOST_CUSTODY_UNAVAILABLE")
+                if phase == "VERIFY":
+                    with self.assertRaisesRegex(RoutingPolicyError,"GO_HOST_CUSTODY_UNAVAILABLE"):
+                        run_independent_verify(run_id=rid,state_root=self.state,repo_path=self.repo,ci_exit_code=0)
+            self.assertFalse((self.state / "model-locks").exists())
+            self.assertEqual(store.get_run(rid)["pre_handoff_retries"],0)
+            forbidden.assert_not_called()
+
+    def test_ordinary_id_is_reserved_before_worktree_creation(self):
+        import sqlite3
+        from gateforge.core.store import ControlPlaneStore
+        self.models["slots"]["slot:coder"] = dict(pool="primary_coder",model="gpt-coder",effort="high")
+        self.save()
+        rid = "run_shared"
+        store = ControlPlaneStore(self.state / "state.db")
+        def competing_registration(**kwargs):
+            self.assertEqual(store.get_run(rid)["status"],"BLOCKED")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.create_run(run_id=rid,project_id="other",repo_id="demo",status="RUNNING",
+                                 phase="IMPLEMENT",track="standard")
+            raise OSError("interrupted worktree")
+        with patch("gateforge.ops.orchestrator.create_isolated_worktree", side_effect=competing_registration) as wt:
+            with self.assertRaisesRegex(OSError,"interrupted worktree"):
+                run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="test",
+                                      config_root=self.cfg,state_root=self.state,run_id=rid)
+            with self.assertRaisesRegex(RuntimeError,"RUN_ID_ALREADY_REGISTERED"):
+                run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="test",
+                                      config_root=self.cfg,state_root=self.state,run_id=rid)
+            wt.assert_called_once()
+
     def test_no_live_go_from_empty_or_replaced_root(self):
         from gateforge.ops.doctor import runtime_report
         from gateforge.ops.orchestrator import delivery_adapter

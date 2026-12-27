@@ -176,6 +176,8 @@ class ProbeTests(unittest.TestCase):
     def test_r38_r56_shared_capacity_and_native_exclusion(self):
         from threading import Event
         self.seal()
+        for name in ("one","two","smaller","third"):
+            self.control.mappings[digest(name)] = ("a"*64,"b"*64,name,digest("version"))
         def fresh(name, cap=2):
             return paired(self.lab,self.keys,self.anchor, runtime=name, native=digest(name),
                           project=digest("project-"+name),cap=cap)
@@ -211,10 +213,10 @@ class ProbeTests(unittest.TestCase):
         grant = self.seal()
         simulate = self.control.simulate
 
-        def revoke(plan, who, head, purpose, expiry):
+        def revoke(plan, who, head, purpose, expiry, peers):
             if purpose == "HTTP":
                 self.control.generation += 1
-            return simulate(plan, who, head, purpose, expiry)
+            return simulate(plan, who, head, purpose, expiry, peers)
 
         with patch.object(self.control,"simulate",side_effect=revoke), self.assertRaises(Refused):
             rehearse(self.lab,grant)
@@ -286,12 +288,21 @@ class ProbeTests(unittest.TestCase):
         sibling = Attempt.prepare(fixture, other, "slot:coder", {"binding":"e"*64}, lambda db:None)
         sibling.advance("PREPARED","DISPATCHED")
         sibling.advance("DISPATCHED","UNKNOWN")
-        first = self.seal()
+        self.lab.migrate()
+        req = proposal(self.lab.review(self.old.attempt_id), self.keys, custody="SEALED_NATIVE")
+        self.anchor = self.lab.seal(req)["operation_ref"]
+        self.now += 4
+        first = paired(self.lab,self.keys,self.anchor)
         second = self.lab.seal(proposal(self.lab.review(sibling.attempt_id),self.keys))
         self.lab.stop(self.old.attempt_id,"REVOKED","e"*64)
         self.now += 12
         with self.assertRaisesRegex(Refused,"ANCHOR_UNAVAILABLE"):
             rehearse(self.lab, first)
+        alias = paired(self.lab,self.keys,second["operation_ref"], workspace="e"*64,
+                       runtime="changed", native=req.facts()["native"])
+        with self.assertRaisesRegex(Refused,"NATIVE_SCOPE_CONFLICT"):
+            rehearse(self.lab,alias)
+        self.control.mappings[digest("independent")] = ("e"*64,"b"*64,"independent",digest("version"))
         permit = paired(self.lab,self.keys,second["operation_ref"], workspace="e"*64,
                         runtime="independent",native=digest("independent"))
         self.assertEqual(rehearse(self.lab,permit)["state"],"APPLIED")
@@ -362,12 +373,128 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(self.control.pending)
 
 
+    def test_no_http_without_registration_and_dispatch(self):
+        grant = self.seal()
+        c = _Controller(self.lab, grant)
+        with self.control.session(grant.plan, c.controller):
+            for action in ("METADATA", "CATALOG", "QUOTA"):
+                c.handoff(action)
+            for action in ("FIXED_TITLE", "PRIMARY", "HTTP"):
+                with self.assertRaisesRegex(Refused,"WRONG_HANDOFF"):
+                    c.handoff(action)
+            self.assertEqual(self.count("probe_grants"), 0)
+            c.transition("REGISTERED")
+            with self.assertRaisesRegex(Refused, "WRONG_HANDOFF"):
+                c.handoff("FIXED_TITLE")
+        with self.assertRaisesRegex(Refused,"SESSION_ENDED"), self.control.session(grant.plan, c.controller):
+            self.fail("ended controller reopened")
+        self.assertNotIn("HTTP",[p for _,p in self.control.actions])
+
+    def test_r60_independent_reply_deduplication_and_conflict(self):
+        grant = self.seal()
+        read = self.control.responses
+
+        def duplicate(*args):
+            item, = read(*args)
+            return item, dict(item)
+        with patch.object(self.control,"responses",side_effect=duplicate):
+            rehearse(self.lab,grant)
+        self.assertEqual(self.count("receipts"),1)
+        self.assertEqual(usage_report(self.root, grant.plan.rid)["observed"]["tokens"]["input"],4)
+        def conflict(*args):
+            item, = read(*args)
+            return item, dict(item,transport="e"*64)
+        with patch.object(self.control,"responses",side_effect=conflict), self.assertRaisesRegex(Refused,"INVALID_RECEIPT"):
+            rehearse(self.lab,paired(self.lab,self.keys,self.anchor))
+        self.assertEqual(self.count("receipts"),1)
+
+    def test_r51_orphaned_dispatch_cannot_use_spare_capacity(self):
+        self.seal()
+        grant = paired(self.lab,self.keys,self.anchor,cap=2)
+        c = _Controller(self.lab,grant)
+        with self.control.session(grant.plan,c.controller):
+            for purpose in ("METADATA","CATALOG","QUOTA"):
+                c.handoff(purpose)
+            for step in ("REGISTERED","PREPARED","DISPATCHED"):
+                c.transition(step)
+        self.control.mappings[digest("spare")] = ("a"*64,"b"*64,"spare",digest("version"))
+        spare = paired(self.lab,self.keys,self.anchor,native=digest("spare"),runtime="spare",cap=2)
+        with self.assertRaisesRegex(Refused,"ORPHANED_PROBE"):
+            rehearse(self.lab,spare)
+        self.assertEqual(len(self.control.actions),3)
+
+    def test_r58_lost_confirmation_during_stop(self):
+        grant = self.seal()
+        commit = self.control.commit
+        def lost(*args):
+            commit(*args)
+            raise OSError
+        with patch.object(self.control,"commit",side_effect=lost), self.assertRaises(OSError):
+            rehearse(self.lab,grant)
+        report = usage_report(self.root,grant.plan.rid)
+        self.assertEqual(report["dispatched"],0)
+        self.assertEqual(report["probe"]["probe_stage"],"REGISTERED")
+        self.assertTrue(report["probe"]["capacity_held"])
+        with patch("gateforge.ops.resolution_lab._append",side_effect=OSError), self.assertRaises(OSError):
+            self.lab.stop(self.old.attempt_id,"REVOKED","e"*64)
+        self.assertFalse(self.lab.receipt(self.old.attempt_id)["witness_current"])
+        stopped = self.lab.stop(self.old.attempt_id,"REVOKED","e"*64)
+        self.assertEqual(stopped,self.lab.stop(self.old.attempt_id,"REVOKED","e"*64))
+        self.assertEqual(usage_report(self.root,grant.plan.rid)["probe"]["audit_state"],"CONFIRMED")
+        self.assertEqual(self.count("probe_grants"),1)
+        self.assertEqual(self.count("receipts"),0)
+        self.assertFalse(self.control.pending)
+        with self.assertRaises(Refused):
+            rehearse(self.lab,grant)
+
+    def test_r49_operator_billing_cannot_prove_zero(self):
+        self.seal()
+        path = self.root/"billing.json"
+        path.write_text(json.dumps({"schema":"billing.v1","currency":"USD","run_ref":digest(self.rid),
+                                    "source":"operator_receipt","items":{digest(self.old.attempt_id):{
+                                        "confirmed":True,"receipt_sha256":"c"*64,"incremental_cash_usd":"0"}}}))
+        report = usage_report(self.root,self.rid,billing=path)
+        self.assertIsNone(report["observed"]["incremental_cash_usd"])
+        self.assertIn("unverified_operator_amounts",report["attempts"][0])
+
+    def test_r55_probe_issue_has_no_client_calls_and_ordinary_lock_is_independent(self):
+        from gateforge.ops.issue_sync import claim_github_issue
+        with patch("gateforge.ops.issue_sync._build_client") as client, self.assertRaises(TransitionError):
+            claim_github_issue(store=self.store, run_id=self.rid, owner_epoch=1, repo_id="github:demo/sample",
+                               issue_number=1, branch_name="topic", base_branch="main",
+                               profile={"integrations":{"github":{"enabled":True}}})
+        client.assert_not_called()
+        with self.old.store.transaction() as db:
+            db.execute("INSERT INTO locks VALUES ('old',1,?,1,1,2)", (self.rid,))
+        self.store.create_run(run_id="ordinary",project_id="other",repo_id="demo",
+                              phase="IMPLEMENT",track="standard",status="RUNNING")
+        OrderedLockManager(self.store,clock_fn=lambda:25).acquire(
+            run_id="ordinary",owner_epoch=1,lock_key="fresh",lock_level=1)
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM locks").fetchone()[0],2)
+
+    def test_ordinary_live_ledger_still_allows_business_reads(self):
+        from gateforge.core.model_invocation import Attempt
+        route = {"frozen_slots":{"slot:coder":{"model":"ordinary","adapter":"codex_cli"}}}
+        run = self.store.create_run(run_id="ordinary",project_id="other",repo_id="demo",phase="IMPLEMENT",
+                                    track="standard",status="RUNNING",routing_snapshot=route)
+        attempt = Attempt.prepare(self.store,run,"slot:coder",{},lambda c: None)
+        attempt.advance("PREPARED","DISPATCHED")
+        with closing(sqlite3.connect(self.store.db_path)) as conn:
+            conn.execute("BEGIN")
+            conn.execute("SELECT * FROM runs").fetchall()
+            self.assertTrue(usage_report(self.root,"ordinary")["ok"])
+            self.assertTrue(resume_run_pipeline(state_root=self.root,run_id="ordinary")["needs_probe"])
+        grant = self.seal()
+        self.assertEqual(rehearse(self.lab,grant)["state"],"APPLIED")
+
+
 class WorkerTests(unittest.TestCase):
     def test_r32_r50_r51_r54_two_process_fences_and_wal_crash(self):
         import os
         import subprocess
         import sys
-        if not hasattr(os, "fork"):
+        if os.name != "posix":
             self.skipTest("requires POSIX process isolation")
         for name in ("migration","registration","crash"):
             with self.subTest(name=name):

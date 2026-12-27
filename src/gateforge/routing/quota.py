@@ -105,6 +105,12 @@ class QuotaManager:
         return data
 
 
+def independent_slot(slot):
+    return (slot.get("subscription_policy") is None and slot.get("adapter") in ("codex_cli", "orca_host")
+            and slot.get("model") and not slot["model"].startswith(("opencode-go/", "opencode/"))
+            and slot.get("provider_id") not in ("opencode", "opencode-go"))
+
+
 def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
     """Check the frozen route as well as the checkpoint, including legacy rows."""
     import json
@@ -155,10 +161,7 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
             checkpoint = json.loads(raw, object_pairs_hook=unique_fields)
             scope = checkpoint.get("allowance")
             frozen = slot.get("subscription_policy")
-            if (frozen is None and scope is None and repo != "synthetic:probe"
-                    and slot.get("adapter") in ("codex_cli", "orca_host")
-                    and slot.get("model") and not slot["model"].startswith(("opencode-go/", "opencode/"))
-                    and slot.get("provider_id") not in ("opencode", "opencode-go")):
+            if scope is None and repo != "synthetic:probe" and not rid.startswith("probe_") and independent_slot(slot):
                 continue
             if (not frozen or not scope or not re.fullmatch("[a-z0-9_-]{1,64}", frozen.get("runtime_id", ""))
                     or not re.fullmatch("[a-f0-9]{64}", frozen.get("workspace_ref", ""))

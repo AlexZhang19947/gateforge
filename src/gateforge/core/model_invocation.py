@@ -76,6 +76,11 @@ def serialize_run(fn):
             from gateforge.core.probe_guard import ordinary
             with closing(ControlPlaneStore(state_root / "state.db", read_only=True)._connect()) as conn:
                 ordinary(conn, run_id)
+                row = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if row:
+                    from gateforge.adapters.go_runtime import require_route_custody
+                    role = "slot:coder" if "run" in kwargs else "slot:auditor"
+                    require_route_custody({"routing_snapshot":json.loads(row[0])}, role)
         root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:

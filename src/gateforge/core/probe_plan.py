@@ -85,7 +85,8 @@ def eligible(db, grant, controller, previous):
         require(not db.execute("SELECT 1 FROM resolution_consumptions WHERE serial IN (?,?)", serials).fetchone()
                 and not db.execute("SELECT 1 FROM probe_grants WHERE permit_serial IN (?,?) OR limit_serial IN (?,?)",
                                    serials*2).fetchone(), "SERIAL_USED")
-    active, cap, owned, matched = 0, p.cap, False, False
+    peers = set()
+    cap, owned, matched = p.cap, False, False
     rows = db.execute("""
         SELECT r.run_id,r.repo_id,r.routing_snapshot_json,m.role,m.state,r.project_id
         FROM runs r LEFT JOIN model_invocations m ON m.run_id=r.run_id
@@ -98,10 +99,22 @@ def eligible(db, grant, controller, previous):
             slots = json.loads(raw, object_pairs_hook=unique_fields)["frozen_slots"]
             candidates = [slots[role]] if role else list(slots.values())
             require(candidates, "INVALID_SCOPE")
+            if repo != "synthetic:probe" and not rid.startswith("probe_") and role:
+                slot = candidates[0]
+                from gateforge.routing.quota import independent_slot
+                if independent_slot(slot):
+                    payload = db.execute("SELECT checkpoint FROM model_invocations WHERE run_id=? "
+                                         "AND state IN ('DISPATCHED','UNKNOWN')", (rid,)).fetchall()
+                    if len(payload) == 1 and json.loads(payload[0][0], object_pairs_hook=unique_fields).get("allowance") is None:
+                        continue
             policies = [_policy(s) for s in candidates]
         except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
             require(False, "INVALID_SCOPE")
         row = db.execute("SELECT * FROM probe_grants WHERE run_id=?", (rid,)).fetchone()
+        historical = db.execute("SELECT native_ref,custody FROM invocation_resolutions WHERE run_id=?",
+                                (rid,)).fetchone()
+        if historical and historical["native_ref"] == p.native:
+            require(rid == anchor["run_id"] and historical["custody"] == "CLEAN_NATIVE", "NATIVE_SCOPE_CONFLICT")
         if rid == anchor["run_id"]:
             policy = policies[0]
             require((policy["workspace_ref"], policy["account_ref"]) == (p.workspace, p.account)
@@ -113,6 +126,10 @@ def eligible(db, grant, controller, previous):
         if rid == p.rid:
             require(previous and row and row["controller"] == controller and row["plan_ref"] == p.ref,
                     "CONTROLLER_MISMATCH")
+            latest = db.execute(
+                "SELECT s.stage,e.kind FROM probe_steps s JOIN resolution_events e "
+                "ON e.operation_ref=s.operation_ref WHERE s.run_id=? ORDER BY e.seq DESC LIMIT 1", (rid,)).fetchone()
+            require(latest and tuple(latest) == (previous, "CONFIRMED"), "STALE_AUTHORITY")
             owned = True
             continue
         for policy in policies:
@@ -126,6 +143,7 @@ def eligible(db, grant, controller, previous):
                 continue
             require(row and not same_native and state != "UNKNOWN", "SCOPE_HELD")
             cap = min(cap, policy["max_in_flight"])
-            active += 1
+            peers.add(row['controller'])
     require(matched and owned == bool(previous), "CONTROLLER_MISMATCH")
-    require(active < cap, "CAPACITY_FULL")
+    require(len(peers) < cap, "CAPACITY_FULL")
+    return frozenset(peers)

@@ -130,6 +130,13 @@ def claim_github_issue(
     if parsed is None:
         return {"claimed": False, "status": "SKIPPED_NON_GITHUB", "issue_number": issue_number}
 
+    run = store.business_run(run_id)
+    if run["repo_id"] != repo_id:
+        from gateforge.core.fsm import TransitionError
+        raise TransitionError("ISSUE_REPOSITORY_MISMATCH")
+    store.assert_epoch(run_id, owner_epoch)
+    from gateforge.routing.quota import check_unscoped_launch
+    check_unscoped_launch(store.db_path.parent)
     gh = _build_client(client)
     if gh is None:
         return {"claimed": False, "status": "SKIPPED_NO_AUTH", "issue_number": issue_number}

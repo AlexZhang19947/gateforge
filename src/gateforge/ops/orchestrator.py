@@ -526,13 +526,6 @@ def run_delivery_pipeline(
     resolved_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
     branch_name = f"gateforge/{resolved_run_id}"
     worktree_path = st_root / "worktrees" / resolved_run_id
-    base_sha = create_isolated_worktree(
-        repo_path=repo_path,
-        base_branch=base_branch,
-        branch_name=branch_name,
-        worktree_path=worktree_path,
-    )
-
     task_contract = make_task_contract(
         run_id=resolved_run_id,
         project_id=project_id,
@@ -556,6 +549,15 @@ def run_delivery_pipeline(
         routing_snapshot=routing,
         branch_name=branch_name,
         worktree_path=str(worktree_path),
+        pending_worktree=True,
+    )
+    # The primary key reserves the ID across every creator before touching Git.
+    # Failed or interrupted setup stays BLOCKED for manual inspection.
+    base_sha = create_isolated_worktree(
+        repo_path=repo_path,
+        base_branch=base_branch,
+        branch_name=branch_name,
+        worktree_path=worktree_path,
     )
     epoch = int(run["owner_epoch"])
     run = fsm.transition(
@@ -945,9 +947,9 @@ def resume_run_pipeline(
 ) -> dict[str, Any]:
     """Reload a run and reconcile all non-terminal WAL ops before continuing."""
     st_root = Path(state_root)
-    from gateforge.ops.inspection import probe_index
-    probes, _ = probe_index(st_root, run_id=run_id)
-    if probes or run_id.startswith("probe_"):
+    if run_id.startswith("probe_"):
+        from gateforge.ops.inspection import probe_index
+        probes, _ = probe_index(st_root, run_id=run_id)
         if run_id not in probes:
             raise TransitionError("PROBE_NOT_FOUND")
         entry = probes[run_id]
@@ -955,7 +957,7 @@ def resume_run_pipeline(
                 "blocked_by_manual_wal": entry["action"] != "CLOSED", "read_only": True}
     store = ControlPlaneStore(st_root / "state.db", read_only=probe_fn is None)
     wal = ExternalWAL(store)
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     pending_before = wal.list_pending_reconcile(run_id)
 
     reconciled: list[dict[str, Any]] = []

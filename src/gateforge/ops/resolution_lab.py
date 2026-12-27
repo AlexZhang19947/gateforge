@@ -38,8 +38,9 @@ class Witness(Protocol):
     Commit is idempotent only for the exact same operation and head.
     """
     def session(self, plan, controller: str) -> ContextManager[None]: ...
-    def reserve_step(self, plan, controller: str, head: str, operation: str, stage: str, deadline: int) -> str: ...
-    def simulate(self, plan, controller: str, head: str, purpose: str, deadline: int) -> str: ...
+    def responses(self, plan, controller: str, transport: str) -> tuple: ...
+    def reserve_step(self, plan, controller: str, head: str, operation: str, stage: str, deadline: int, peers: frozenset) -> str: ...
+    def simulate(self, plan, controller: str, head: str, purpose: str, deadline: int, peers: frozenset) -> str: ...
     def recoverable(self, root: str, operation: str) -> str: ...
     def reserve(self, root: str, previous: str, operation: str, generation: int) -> str: ...
     def protect(self, root: str, ticket: str, operation: str, generation: int) -> ContextManager[Callable[[], bool]]:
@@ -48,6 +49,8 @@ class Witness(Protocol):
     def confirmed(self, root: str, ticket: str, operation: str, head: str) -> bool: ...
     def commit(self, root: str, ticket: str, operation: str, head: str) -> str: ...
     def current(self, root: str, head: str) -> bool: ...
+    def settle_frozen(self, root: str, stopping: str, stop_ref: str,
+                      ticket: str, operation: str, head: str) -> str: ...
     def record_stop(self, root: str, operation: str, stop_ref: str, previous: str, head: str) -> str: ...
     def freeze(self, root: str, operation: str, stop_ref: str) -> str: ...
 
@@ -83,6 +86,12 @@ class Submission:
             require(type(item) is Approval and type(item.signature) is bytes, "APPROVAL_REQUIRED")
             approvals.append([purpose, item.claims(), hashlib.sha256(item.signature).hexdigest()])
         return digest(["seal.v1", asdict(self.subject), self.review_ref(), approvals])
+
+
+def _ack(pending):
+    operation = pending["operation_ref"]
+    return _event(pending["event_ref"], pending["seq"]+1, operation, "CONFIRMED",
+                  digest(["ack", operation, pending["proof_ref"]]), pending["recorded_at"])
 
 
 def _append(db, row):
@@ -274,8 +283,7 @@ class OfflineLedger:
                 confirmed = None
                 # Same deterministic commit reference after response loss.
                 ticket = pending["proof_ref"]
-                event = _event(pending["event_ref"], pending["seq"]+1, operation, "CONFIRMED",
-                               digest(["ack", operation, ticket]), pending["recorded_at"])
+                event = _ack(pending)
         if confirmed:
             require(self._witness.confirmed(self._root_id, ticket, operation, confirmed) is True
                     and self._witness.current(self._root_id, pending["event_ref"]) is True,
@@ -391,7 +399,6 @@ class OfflineLedger:
                 require(receipt["audit_state"] in ("PENDING_CONFIRM", "CONFIRMED"), "ALREADY_BLOCKED")
                 require(receipt["audit_ref"] == next(e["event_ref"] for e in reversed(history)
                                                      if e["operation_ref"] == op), "AUDIT_CONFLICT")
-                event = _event(head["event_ref"], head["seq"]+1, op, kind, evidence_ref, int(time.time()))
         # Revoke at the witness first, even if confirmation is still pending.
         # A failed local write leaves a permanent external freeze.
         stop_ref = digest(["stop.v1", self._root_id, op, kind, evidence_ref])
@@ -401,12 +408,23 @@ class OfflineLedger:
                                               row["event_ref"]) == row["event_ref"], "WITNESS_UNAVAILABLE")
             return row["event_ref"]
         require(self._witness.freeze(self._root_id, op, stop_ref) == stop_ref, "WITNESS_UNAVAILABLE")
+        # Never bury an unrelated pending record under the stop. Freeze first,
+        # then finish only its exact audit acknowledgement before appending.
+        ack = None
+        if head["kind"] == "PENDING_CONFIRM" and head["operation_ref"] != op:
+            ack = _ack(head)
+            require(self._witness.settle_frozen(self._root_id, op, stop_ref, head["proof_ref"],
+                                                head["operation_ref"], ack[-1]) == ack[-1], "AUDIT_CONFLICT")
+        previous = ack[-1] if ack else head["event_ref"]
+        event = _event(previous, head["seq"] + (2 if ack else 1), op, kind, evidence_ref, int(time.time()))
         with self._transaction(write=True) as db:
             current = _chain(db, self._root_id)[-1]
             if current["event_ref"] != event[-1]:
                 require(current["event_ref"] == head["event_ref"], "AUDIT_CONFLICT")
+                if ack:
+                    _append(db, ack)
                 _append(db, event)
                 _chain(db, self._root_id)
-        require(self._witness.record_stop(self._root_id, op, stop_ref, head["event_ref"],
+        require(self._witness.record_stop(self._root_id, op, stop_ref, previous,
                                           event[-1]) == event[-1], "WITNESS_UNAVAILABLE")
         return event[-1]

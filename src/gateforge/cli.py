@@ -311,8 +311,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Run environment and configuration self-check")
     p_doc.add_argument("--project", default=None)
     levels = p_doc.add_mutually_exclusive_group()
-    levels.add_argument("--runtime", action="store_true", help="Check subscription metadata without inference")
-    levels.add_argument("--probe", action="store_true", help="Authorize one metered synthetic OK invocation")
+    levels.add_argument("--runtime", action="store_true", help="Check metadata eligibility (live Go requires independent host custody)")
+    levels.add_argument("--probe", action="store_true", help="Check probe eligibility (live Go requires independent host custody)")
     p_doc.add_argument("--slot", choices=("coder", "auditor"), default="coder")
 
     p_run = sub.add_parser("run", help="Plan or start a delivery run")

@@ -1,5 +1,7 @@
-"""Standalone, single-threaded test process. Fork only disposable fixtures."""
-from contextlib import closing
+"""Standalone, single-threaded test process. Spawn workers for disposable fixtures only."""
+from copy import copy
+import multiprocessing
+from threading import Lock, RLock
 import os
 from pathlib import Path
 import sqlite3
@@ -25,62 +27,84 @@ def fixture():
     return lab, keys, attempt
 
 
+CTX = multiprocessing.get_context("spawn")
+
+
+def _transfer(lab):
+    # Only the owner keeps the TemporaryDirectory. No handle, connection or
+    # inherited interpreter lock crosses the process boundary.
+    child = copy(lab)
+    child._witness = copy(lab._witness)
+    del child._tmp, child._migration, child._access, child._step, child._witness.lock
+    return child
+
+
+def _open(lab):
+    lab._migration, lab._access, lab._step = Lock(), Lock(), Lock()
+    lab._witness.lock = RLock()
+    lab._owned()
+
+
+def _worker(lab, grant, now, gate, loser):
+    _open(lab)
+    time.time = lambda: now
+    original = lab._witness.reserve
+    confirm = lab.confirm
+
+    def synchronize(*args):
+        ticket = original(*args)
+        gate.wait(timeout=8)
+        return ticket
+
+    def settle(op):
+        # Wait until the losing worker has closed its last SQLite handle.
+        assert loser.wait(8)
+        lab.confirm = confirm
+        try:
+            return confirm(op)
+        except UnstableSnapshot:
+            return lab.recover_audit(op)
+
+    lab._witness.reserve = synchronize
+    lab.confirm = settle
+    try:
+        if grant is None:
+            lab.migrate()
+        else:
+            control = _Controller(lab, grant)
+            with lab._witness.session(grant.plan, control.controller):
+                for action in ("METADATA", "CATALOG", "QUOTA"):
+                    control.handoff(action)
+                control.transition("REGISTERED")
+    except Refused as exc:
+        assert str(exc) == ("VERSION_MISMATCH" if grant is None else "SERIAL_USED"), str(exc)
+        loser.set()
+        raise SystemExit(3)
+
+
 def race(migrate):
     """Contend at BEGIN IMMEDIATE even if both workers got a reservation.
 
-    The forked test doubles intentionally have independent memory. The test
-    therefore exercises the SQLite fence independently of witness exclusion.
+    The synthetic witnesses have independent memory. The test therefore
+    exercises SQLite exclusion independently of witness exclusion.
     """
     lab, keys, attempt = fixture()
+    grant = None
     if not migrate:
         lab.migrate()
         anchor = lab.seal(proposal(lab.review(attempt.attempt_id), keys))["operation_ref"]
-        now = int(time.time())+5
-        time.time = lambda: now
+    now = int(time.time())+5
+    time.time = lambda: now
+    if not migrate:
         grant = paired(lab, keys, anchor)
-    ready, announce = os.pipe()
-    wait, release = os.pipe()
-    workers = []
-    for _ in range(2):
-        pid = os.fork()
-        if pid:
-            workers.append(pid)
-            continue
-        os.close(ready)
-        os.close(release)
-        original = lab._witness.reserve
-
-        def synchronize(*args):
-            ticket = original(*args)
-            os.write(announce,b"r")
-            assert os.read(wait,1) == b"g"
-            return ticket
-
-        lab._witness.reserve = synchronize
-        try:
-            if migrate:
-                lab.migrate()
-            else:
-                control = _Controller(lab, grant)
-                with lab._witness.session(grant.plan, control.controller):
-                    for action in ("METADATA", "CATALOG", "QUOTA"):
-                        control.handoff(action)
-                    control.transition("REGISTERED")
-        except (Refused, UnstableSnapshot):
-            os._exit(3)
-        except Exception:
-            import traceback
-            traceback.print_exc()
-            os._exit(4)
-        os._exit(0)
-    os.close(announce)
-    os.close(wait)
-    assert os.read(ready,1)+os.read(ready,1) == b"rr"
-    os.write(release,b"gg")
-    os.close(ready)
-    os.close(release)
-    statuses = [os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]) for pid in workers]
-    assert 3 in statuses and set(statuses) <= {0,3}, statuses
+    args = (_transfer(lab), grant, now, CTX.Barrier(2), CTX.Event())
+    workers = [CTX.Process(target=_worker, args=args) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(12)
+    statuses = [worker.exitcode for worker in workers]
+    assert sorted(statuses) == [0, 3], statuses
     with lab._transaction(write=True) as db:
         events = _chain(db, lab._root_id)
         assert sum(e["kind"] == "MIGRATED" for e in events) == 1
@@ -92,48 +116,49 @@ def race(migrate):
     print("migration" if migrate else "registration", "writers", sorted(statuses), "single durable row", flush=True)
 
 
+def _crash_worker(lab, req, send):
+    _open(lab)
+    original = lab._witness.reserve
+
+    def reserve(*args):
+        ticket = original(*args)
+        send.send(ticket)
+        return ticket
+
+    def interrupt(*args):
+        os._exit(11)
+
+    lab._witness.reserve = reserve
+    lab.confirm = interrupt
+    write = lab._seal_tx
+    readers = []
+
+    def hold(*args):
+        db = sqlite3.connect(lab.fixture.db_path)
+        readers.append(db)
+        db.execute("BEGIN")
+        db.execute("SELECT status FROM runs").fetchall()
+        write(*args)
+
+    lab._seal_tx = hold
+    lab.seal(req)
+
+
 def crash():
     lab, keys, attempt = fixture()
     lab.migrate()
     req = proposal(lab.review(attempt.attempt_id), keys)
-    # Keep the external reservation in the parent. Exit the worker immediately
-    # after local COMMIT with a read connection still pinning the old WAL.
-    original = lab._witness.reserve
-    pending, send = os.pipe()
-    pid = os.fork()
-    if not pid:
-        os.close(pending)
-
-        def reserve(*args):
-            ticket = original(*args)
-            os.write(send, ticket.encode())
-            return ticket
-
-        def interrupt(*args):
-            os._exit(11)
-
-        lab._witness.reserve = reserve
-        lab.confirm = interrupt
-        write = lab._seal_tx
-        readers = []
-
-        def hold(*args):
-            db = sqlite3.connect(lab.fixture.db_path)
-            readers.append(db)
-            db.execute("BEGIN")
-            db.execute("SELECT status FROM runs").fetchall()
-            write(*args)
-
-        lab._seal_tx = hold
-        try:
-            lab.seal(req)
-        finally:
-            os._exit(4)
-    os.close(send)
-    code = os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])
-    ticket = os.read(pending,64).decode()
-    os.close(pending)
-    assert code == 11 and len(ticket) == 64
+    # Preserve the external ticket in this process when the worker exits
+    # just after local COMMIT with a reader still pinning the WAL.
+    pending, send = CTX.Pipe(duplex=False)
+    child = CTX.Process(target=_crash_worker, args=(_transfer(lab),req,send))
+    child.start()
+    send.close()
+    child.join(10)
+    assert child.exitcode == 11
+    ticket = pending.recv()
+    pending.close()
+    assert len(ticket) == 64
     lab._witness.pending = (lab._root_id, ticket, req.operation())
     path = Path(str(lab.fixture.db_path)+"-wal")
     assert path.stat().st_size > 0

@@ -109,7 +109,8 @@ class OrderedLockManager:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
 
             # Prune expired locks using monotonic clock.
-            conn.execute("DELETE FROM locks WHERE expires_mono <= ?", (now,))
+            conn.execute("DELETE FROM locks WHERE expires_mono <= ? AND (lock_key=? OR owner_run_id=?)",
+                         (now, lock_key, run_id))
 
             # Enforce strict total order: cannot acquire a level <= max level currently held by this run.
             held = conn.execute(

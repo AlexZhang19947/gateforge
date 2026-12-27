@@ -167,6 +167,7 @@ class RunStateMachine:
         routing_snapshot: dict[str, Any],
         branch_name: str | None = None,
         worktree_path: str | None = None,
+        pending_worktree: bool = False,
     ) -> dict[str, Any]:
         validate_task_contract(task_contract)
         run = self.store.create_run(
@@ -174,7 +175,7 @@ class RunStateMachine:
             project_id=task_contract["project_id"],
             repo_id=task_contract["repo_id"],
             phase="SCOUT",
-            status="READY",
+            status="BLOCKED" if pending_worktree else "READY",
             track=task_contract["track"],
             task_kind=task_contract["task_kind"],
             routing_snapshot=routing_snapshot,

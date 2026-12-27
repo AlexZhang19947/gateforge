@@ -447,6 +447,8 @@ def run_independent_verify(
     repo_root = Path(repo_path)
     store = ControlPlaneStore(st_root / "state.db")
     run = store.business_run(run_id)
+    from gateforge.adapters.go_runtime import require_route_custody
+    require_route_custody(run, "slot:auditor")
     live_epoch = int(run["owner_epoch"])
     if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
         raise EpochConflictError(

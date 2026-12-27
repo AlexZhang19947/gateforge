@@ -190,7 +190,7 @@ def _acquire_driver_lease(
             raise KeyError(f"Run not found: {run_id}")
         if int(row["owner_epoch"]) != owner_epoch:
             raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
-        conn.execute("DELETE FROM locks WHERE expires_mono <= ?", (now,))
+        conn.execute("DELETE FROM locks WHERE expires_mono <= ? AND lock_key=?", (now, lock_key))
         existing = conn.execute("SELECT owner_run_id, owner_epoch FROM locks WHERE lock_key = ?", (lock_key,)).fetchone()
         if existing is not None and str(existing["owner_run_id"]) != driver_id:
             raise LockContentionError(
@@ -690,9 +690,9 @@ def drive_run_pipeline(
     human confirmation halt at `GATE_DONE` (never setting `human_confirmed=True`).
     """
     from gateforge.ops.inspection import probe_index
-    probes, _ = probe_index(Path(state_root) if state_root is not None else default_state_root(), run_id=run_id)
-    if run_id.startswith("probe_") or probes:
+    if run_id.startswith("probe_"):
         if dry_run:
+            probes, _ = probe_index(Path(state_root) if state_root is not None else default_state_root(), run_id=run_id)
             return {"ok": True, "dry_run": True, "side_effects": "none", "planned_phases": [],
                     "halt_reason": "PROBE_RUN_RESERVED", "probe": probes.get(run_id)}
         raise TransitionError("PROBE_RUN_RESERVED")
@@ -719,7 +719,7 @@ def drive_run_pipeline(
                 "target_phase": target_phase,
             }
         ro_store = ControlPlaneStore(db_path, read_only=True)
-        run = ro_store.get_run(run_id)
+        run = ro_store.business_run(run_id)
         wal = ExternalWAL(ro_store)
         halt_reason = _check_halt_reason(run=run, owner_epoch=int(run["owner_epoch"]), wal=wal)
         cur_order = _PHASE_ORDER.get(str(run["phase"]), 99)
@@ -766,11 +766,29 @@ def drive_run_pipeline(
         check_unscoped_launch(st_root)
     except TransitionError as exc:
         return {"ok": False, "stop_reason": str(exc), "steps_executed": 0, "steps": []}
+    from gateforge.adapters.go_runtime import require_route_custody
+    from gateforge.routing.policy import RoutingPolicyError
+
+    def static_gate(current):
+        # Validate every reachable model stage before taking the driver lease.
+        start = _PHASE_ORDER.get(current["phase"], 0)
+        if start <= _PHASE_ORDER["IMPLEMENT"] <= target_order:
+            require_route_custody(current, "slot:coder")
+        if start <= _PHASE_ORDER["VERIFY"] <= target_order:
+            require_route_custody(current, "slot:auditor")
+
+    if (st_root / "state.db").exists():
+        initial = ControlPlaneStore(st_root / "state.db", read_only=True).business_run(run_id)
+        try:
+            static_gate(initial)
+        except RoutingPolicyError as exc:
+            return {"ok": False, "stop_reason": str(exc), "steps_executed": 0, "steps": []}
     store = ControlPlaneStore(st_root / "state.db")
     fsm = RunStateMachine(store)
     wal = ExternalWAL(store)
 
-    initial_run = store.get_run(run_id)
+    initial_run = store.business_run(run_id)
+    static_gate(initial_run)
     owner_epoch = int(initial_run["owner_epoch"])
     profile, profile_error = _load_profile_strict(str(initial_run.get("project_id") or ""), cfg_root)
 
@@ -960,6 +978,7 @@ def drive_run_pipeline(
                     step_record["action"] = "advance_to_implement"
 
                 elif current_phase == "IMPLEMENT":
+                    static_gate(run)
                     if implement_fn is not None:
                         impl_res = implement_fn(run=run, store=store, fsm=fsm, owner_epoch=owner_epoch)
                     else:
@@ -986,6 +1005,7 @@ def drive_run_pipeline(
                         step_record["detail"] = redact_obj(impl_res)
 
                 elif current_phase == "VERIFY":
+                    static_gate(run)
                     active_cid = run.get("active_candidate_id")
                     if verify_fn is not None:
                         ver_res = verify_fn(run=run, store=store, fsm=fsm, owner_epoch=owner_epoch)
