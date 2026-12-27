@@ -1,0 +1,180 @@
+"""Durable delivery-model intents. A committed DISPATCHED may already have cost money."""
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+import sqlite3
+from functools import wraps
+from pathlib import Path
+from contextlib import closing
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from gateforge.core.fsm import TransitionError
+from gateforge.core.redactor import redact_obj
+from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
+
+TERMINAL = ("APPLIED", "FAILED_CONFIRMED", "REJECTED")
+UNRESOLVED = ("DISPATCHED", "UNKNOWN", "CHECKING")
+FENCE = "model_invocation_v1"
+Guard = Callable[[Any], None]
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def serialize_run(fn):
+    """Serialize result consumers across direct run/verify and drive, including same-epoch processes.
+
+    Use a separate, empty per-run SQLite lock file. Process death releases the OS lock.
+    No control-plane transaction is held during a model request or local check.
+    """
+    @wraps(fn)
+    def serialized(**kwargs):
+        from gateforge.routing.config import default_state_root
+        run_id = kwargs.get("run_id") or kwargs.get("run", {}).get("run_id")
+        if run_id is None:
+            run_id = kwargs["run_id"] = "run_" + uuid.uuid4().hex[:12]
+        root = Path(kwargs.get("state_root") or default_state_root()) / "model-locks"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                raise TransitionError("Another controller owns this model invocation") from exc
+            return fn(**kwargs)
+    return serialized
+
+
+def pending(store: ControlPlaneStore, run_id: str) -> dict | None:
+    with closing(store._connect()) as conn:
+        # Old read-only snapshots must not be migrated by a preview.
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
+            return None
+        row = conn.execute("SELECT * FROM model_invocations WHERE run_id=? "
+                           "AND state NOT IN ('APPLIED','FAILED_CONFIRMED','REJECTED')", (run_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def summary(store: ControlPlaneStore, run: dict) -> dict | None:
+    row = pending(store, run["run_id"])
+    if not row:
+        return None
+    uncertain = row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
+    return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
+            "action": "MANUAL_REQUIRED" if uncertain else "CONTINUE_ORIGINAL",
+            "may_redispatch": False}
+
+
+@dataclass(frozen=True)
+class Attempt:
+    store: ControlPlaneStore
+    request_id: str
+    attempt_id: str
+    run_id: str
+    epoch: int
+    guard: Guard
+
+    @classmethod
+    def prepare(cls, store: ControlPlaneStore, run: dict, role: str, inputs: dict, guard: Guard) -> Attempt:
+        """One immutable scope per frozen route. A changed payload cannot buy another claim."""
+        rid, phase, epoch = run["run_id"], run["phase"], run["owner_epoch"]
+        round_no = run["round"] + int(phase == "IMPLEMENT")
+        candidate = run["active_candidate_id"] or ""
+        route = run["routing_snapshot"]
+        # Only a persisted policy-approved switch after confirmed failure opens another scope.
+        key = digest([rid, phase, role, round_no, candidate, len(route.get("switch_history", []))])
+        fingerprint = digest([route, run["repo_id"], run["branch_name"], run["worktree_path"], inputs])
+        with store.transaction() as conn:
+            guard(conn)
+            row = conn.execute("SELECT * FROM model_invocations WHERE request_id=?", (key,)).fetchone()
+            if row:
+                if row["fingerprint"] != fingerprint or row["owner_epoch"] != epoch:
+                    raise TransitionError("Model request conflict: input, route or owner changed")
+                if row["state"] in TERMINAL + UNRESOLVED:
+                    raise TransitionError("Model attempt cannot be reissued: " + row["state"])
+                return cls(store, key, row["attempt_id"], rid, epoch, guard)
+            if conn.execute("SELECT 1 FROM model_invocations WHERE run_id=? AND state NOT IN "
+                            "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone():
+                raise TransitionError("Another model attempt requires reconciliation")
+            aid = uuid.uuid4().hex
+            now = utc_now_iso()
+            conn.execute("INSERT INTO model_invocations(request_id,attempt_id,run_id,owner_epoch,phase,role,"
+                         "round,candidate,fingerprint,state,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'PREPARED',?)",
+                         (key, aid, rid, epoch, phase, role, round_no, candidate, fingerprint, now))
+            conn.execute("UPDATE model_invocations SET checkpoint=? WHERE request_id=?",
+                         (json.dumps({"input": inputs}, sort_keys=True), key))
+            # A compatibility fence, not an external request. Older clients understand MANUAL_REQUIRED.
+            conn.execute("INSERT INTO wal_ops(run_id,owner_epoch,op_type,idempotency_key,state,request_json,"
+                         "created_at,updated_at) VALUES(?,?,?,?,'MANUAL_REQUIRED','{}',?,?)",
+                         (rid, epoch, FENCE, "model:" + aid, now, now))
+            return cls(store, key, aid, rid, epoch, guard)
+
+    def read(self) -> tuple[str, dict]:
+        with closing(self.store._connect()) as conn:
+            row = conn.execute("SELECT state,checkpoint FROM model_invocations WHERE attempt_id=?",
+                               (self.attempt_id,)).fetchone()
+            return row["state"], json.loads(row["checkpoint"])
+
+    def advance_tx(self, conn, expected: str, state: str, **fields) -> None:
+        allowed = {
+            "PREPARED": {"DISPATCHED"},
+            "DISPATCHED": {"UNKNOWN", "FAILED_CONFIRMED", "REJECTED", "RESULT"},
+            "RESULT": {"COMMITTING", "APPLIED"},
+            "COMMITTING": {"COMMITTED"},
+            "COMMITTED": {"CHECKING"},
+            "CHECKING": {"CHECKED", "REJECTED"},
+            "CHECKED": {"APPLIED", "REJECTED"},
+        }
+        if state not in allowed.get(expected, set()):
+            raise TransitionError("Invalid invocation transition")
+        self.guard(conn)
+        row = conn.execute("SELECT m.state,m.checkpoint,r.owner_epoch FROM model_invocations m JOIN runs r "
+                           "ON m.run_id=r.run_id WHERE m.request_id=? AND m.attempt_id=? AND m.owner_epoch=?",
+                           (self.request_id, self.attempt_id, self.epoch)).fetchone()
+        if not row or row["owner_epoch"] != self.epoch:
+            raise EpochConflictError("Stale model invocation owner")
+        if row["state"] != expected:
+            raise TransitionError("Stale invocation checkpoint: " + row["state"])
+        payload = json.loads(row["checkpoint"])
+        if payload.keys() & fields.keys():
+            raise TransitionError("Cannot overwrite model evidence")
+        payload.update(redact_obj(fields))
+        conn.execute("UPDATE model_invocations SET state=?,checkpoint=?,updated_at=? WHERE attempt_id=?",
+                     (state, json.dumps(payload, sort_keys=True), utc_now_iso(), self.attempt_id))
+        if state in TERMINAL:
+            conn.execute("DELETE FROM wal_ops WHERE run_id=? AND op_type=? AND idempotency_key=?",
+                         (self.run_id, FENCE, "model:" + self.attempt_id))
+        self.store._append_event_tx(conn, self.run_id, self.epoch, "MODEL_" + state,
+                                    {"attempt_id": self.attempt_id, "request_id": self.request_id})
+
+    def advance(self, expected: str, state: str, **fields) -> None:
+        with self.store.transaction() as conn:
+            self.advance_tx(conn, expected, state, **fields)
+
+    def dispatch(self, fn):
+        # BEGIN IMMEDIATE and the expected-state comparison select the sole caller.
+        self.advance("PREPARED", "DISPATCHED")
+        try:
+            return fn()
+        except Exception:
+            self.advance("DISPATCHED", "UNKNOWN")
+            raise
+
+    def receipt(self, evidence: dict, *, candidate_id=None):
+        """Idempotently project a durable result into the existing receipts interface."""
+        with self.store.transaction() as conn:
+            self.guard(conn)
+            rows = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND receipt_type='model_verification'",
+                                (self.run_id,))
+            for (raw,) in rows:
+                prior = json.loads(raw)
+                if prior.get("invocation_id") == self.attempt_id:
+                    if prior != redact_obj(evidence):
+                        raise TransitionError("Conflicting model receipt")
+                    return
+            conn.execute("INSERT INTO receipts(run_id,receipt_type,candidate_id,payload_json,created_at) "
+                         "VALUES(?,'model_verification',?,?,?)",
+                         (self.run_id, candidate_id, json.dumps(redact_obj(evidence), sort_keys=True), utc_now_iso()))

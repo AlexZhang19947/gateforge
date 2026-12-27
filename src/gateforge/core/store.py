@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,9 +36,6 @@ def utc_now_iso() -> str:
 
 
 SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA synchronous = FULL;
 
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
@@ -60,6 +58,26 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS model_invocations (
+    request_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL UNIQUE,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    owner_epoch INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    role TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    candidate TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'PREPARED','DISPATCHED','UNKNOWN','FAILED_CONFIRMED','REJECTED',
+        'RESULT','COMMITTING','COMMITTED','CHECKING','CHECKED','APPLIED'
+    )),
+    checkpoint TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS model_single_pending ON model_invocations(run_id)
+    WHERE state NOT IN ('APPLIED','FAILED_CONFIRMED','REJECTED');
 
 CREATE TABLE IF NOT EXISTS events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -161,7 +179,31 @@ class ControlPlaneStore:
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn:
-            conn.executescript(SCHEMA_SQL)
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                return
+            if version != 0:
+                raise RuntimeError("Unsupported GateForge state version, use the matching release")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] != 0:
+                return  # Another initializer won. Closing releases the transaction.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():
+                # Freeze writers, then use a separate reader so WAL frames are included.
+                with tempfile.NamedTemporaryFile(prefix=self.db_path.name + ".pre-invocations-",
+                                                 dir=self.db_path.parent, delete=False) as tmp:
+                    backup = tmp.name
+                with closing(self._connect()) as source, closing(sqlite3.connect(backup)) as target:
+                    target.execute("PRAGMA locking_mode=EXCLUSIVE")
+                    source.backup(target)
+                    target.execute("PRAGMA journal_mode=DELETE")
+                    if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise RuntimeError("State backup integrity check failed")
+            for statement in SCHEMA_SQL.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            conn.execute("PRAGMA user_version=1")
+            conn.execute("COMMIT")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -290,6 +332,8 @@ class ControlPlaneStore:
 
         enforce_wal_clean = bool(require_no_blocking_wal) or (fields.get("phase") == "CLOSED")
         with self.transaction() as conn:
+            if pre_commit_check is not None:
+                pre_commit_check(conn)
             if enforce_wal_clean:
                 blocking = conn.execute(
                     """
@@ -302,8 +346,6 @@ class ControlPlaneStore:
                     raise BlockingWALError(
                         f"Run {run_id} has {int(blocking['cnt'])} pending or MANUAL_REQUIRED WAL op(s)"
                     )
-            if pre_commit_check is not None:
-                pre_commit_check(conn)
             cur = conn.execute(
                 f"UPDATE runs SET {', '.join(set_clauses)} WHERE {' AND '.join(where_clauses)}",
                 params,

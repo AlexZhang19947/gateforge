@@ -15,6 +15,7 @@ from gateforge.adapters.codex_cli import CodexCliAdapter
 from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
 from gateforge.adapters.orca_host import OrcaHostAdapter
 from gateforge.contracts.schemas import make_task_contract
+from gateforge.core import model_invocation as models
 from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
@@ -29,7 +30,6 @@ from gateforge.routing.config import (
 )
 from gateforge.routing.identity import resolve_adapter, verify_invocation
 from gateforge.routing.policy import (
-    RoutingPolicyError,
     FORBIDDEN_SWITCH_REASONS,
     UNSUPPORTED_POLICIES,
     PoolSwitchDeniedError,
@@ -44,7 +44,7 @@ from gateforge.verification.pre_handoff import (
 )
 
 
-class OrchestratorGitError(RuntimeError):
+class OrchestratorGitError(execution.TransitionError):
     """Raised when an isolated git worktree or diff operation fails."""
 
 
@@ -201,7 +201,7 @@ def _freeze_output(path: Path, head: str) -> tuple[str, list[str]]:
         return git("write-tree"), paths
 
 
-def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branch, check):
+def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branch, check, attempt):
     check()
     if (_git_text(worktree_path, ["branch", "--show-current"]).strip() != branch
             or _freeze_output(worktree_path, input_head) != frozen):
@@ -209,15 +209,20 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
     tree, paths = frozen
     if not paths:
         return
-    _run_git(worktree_path, ["--literal-pathspecs", "add", "--", *paths])
+    with attempt.store.transaction() as conn:
+        attempt.guard(conn)
+        _run_git(worktree_path, ["--literal-pathspecs", "add", "--", *paths])
     if (_git_text(worktree_path, ["write-tree"]).strip() != tree
             or _git_text(worktree_path, ["diff", "--name-only"])
             or _git_text(worktree_path, ["ls-files", "-o", "--exclude-standard"])
             or _git_text(worktree_path, ["rev-parse", "HEAD"]).strip() != input_head):
         raise OrchestratorGitError("Staged tree differs from frozen output")
     check()
-    _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
-                             "commit", "-m", f"gateforge: deliver {run_id}"])
+    with attempt.store.transaction() as conn:
+        attempt.guard(conn)
+        _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
+                                 "commit", "-m", f"gateforge: deliver {run_id}", "-m",
+                                 f"GateForge-Attempt: {attempt.attempt_id}"])
     if (_git_text(worktree_path, ["rev-parse", "HEAD^{tree}"]).strip() != tree
             or _git_text(worktree_path, ["rev-parse", "HEAD^"]).strip() != input_head):
         raise OrchestratorGitError("Commit differs from frozen output")
@@ -236,6 +241,69 @@ def _collect_git_facts(worktree_path: Path, base_sha: str) -> dict[str, Any]:
         "diff_text": diff_text,
         "changed_files": changed_files,
     }
+
+
+def _coder_prompt(run, goal):
+    return (f"Task contract {run['run_id']}: {goal}\n"
+            f"Repository: {run['repo_id']} on branch {run['branch_name']}\n"
+            "Modify files only inside the current working directory. Do NOT push, open PRs, or call external APIs.")
+
+
+def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, check=None):
+    def guard(conn):
+        execution.guard_tx(conn, run, "IMPLEMENT")
+        if check:
+            check(conn)
+    inputs = {"prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
+              "checks": execution.digest(commands), "profile": execution.digest(profile)}
+    return models.Attempt.prepare(store, run, "slot:coder", inputs, guard)
+
+
+def _save_result(attempt, run, evidence, invocation, wt, input_head):
+    if invocation is None or invocation.timed_out:
+        state = "UNKNOWN"
+    elif invocation.exit_code:
+        state = "FAILED_CONFIRMED" if _is_executor_confirmed_stopped(invocation) else "UNKNOWN"
+    elif not evidence["verified"]:
+        state = "REJECTED"
+    else:
+        state = "RESULT"
+    fields = {}
+    if state == "RESULT":
+        tree, paths = _freeze_output(wt, input_head)
+        fields = {"tree": tree, "paths_digest": execution.digest(paths), "changed": bool(paths)}
+    evidence["request_id"] = attempt.request_id
+    attempt.advance("DISPATCHED", state, verification=evidence, **fields)
+    attempt.receipt(evidence)
+
+
+def _commit_once(attempt, run, wt, check):
+    """Never replay git commit. Reconcile a completed commit using its tree, parent and unique trailer."""
+    state, data = attempt.read()
+    parent = data["input"]["input_head"]
+    branch = run["branch_name"]
+    if state == "RESULT":
+        frozen = _freeze_output(wt, parent)
+        if frozen[0] != data["tree"] or execution.digest(frozen[1]) != data["paths_digest"]:
+            raise OrchestratorGitError("Frozen output changed")
+        attempt.advance("RESULT", "COMMITTING")
+        _commit_worktree_changes(wt, run["run_id"], frozen=frozen, input_head=parent, branch=branch,
+                                 check=check, attempt=attempt)
+    head = _git_text(wt, ["rev-parse", "HEAD"]).strip()
+    _check_tree(wt, branch, head)
+    if _git_text(wt, ["rev-parse", "HEAD^{tree}"]).strip() != data["tree"]:
+        raise OrchestratorGitError("Commit not confirmed or output tree changed")
+    if data["changed"]:
+        if (_git_text(wt, ["show", "-s", "--format=%P", "HEAD"]).strip() != parent
+                or _git_text(wt, ["show", "-s", "--format=%B", "HEAD"]).strip().splitlines()[-1]
+                != "GateForge-Attempt: " + attempt.attempt_id):
+            raise OrchestratorGitError("Cannot prove original commit")
+    elif head != parent:
+        raise OrchestratorGitError("Unexpected commit")
+    if state in {"RESULT", "COMMITTING"}:
+        attempt.advance("COMMITTING", "COMMITTED", head=head)
+    elif data["head"] != head:
+        raise OrchestratorGitError("Candidate HEAD changed")
 
 
 def _summary(
@@ -352,6 +420,7 @@ def _is_executor_confirmed_stopped(invocation: EngineInvocationResult) -> bool:
     return False
 
 
+@models.serialize_run
 def run_delivery_pipeline(
     *,
     project_id: str,
@@ -494,20 +563,22 @@ def run_delivery_pipeline(
     adapter = adapter_override if adapter_override is not None else select_adapter_for_slot(slot_cfg)
     declared_model = str(slot_cfg.get("model", ""))
     effort = str(slot_cfg.get("effort", "medium"))
-    prompt = (
-        f"Task contract {resolved_run_id}: {goal}\n"
-        f"Repository: {repo_cfg['repo_id']} on branch {branch_name}\n"
-        "Modify files only inside the current working directory."
-    )
+    prompt = _coder_prompt(run, task_contract["objective"])
+    profile_verification = profile.get("verification") or {}
+    repo_verification = repo_cfg.get("verification") or {}
+    commands = (list(local_check_commands) if local_check_commands is not None else
+                list(repo_verification.get("l1_commands") or profile_verification.get("l1_commands") or []))
 
     effective_timeout = resolve_executor_timeout_seconds(track, timeout_seconds)
     pool_switch_record: dict[str, Any] | None = None
 
     while True:
         _check_tree(worktree_path, branch_name, base_sha)
-        invocation_id = uuid.uuid4().hex
+        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile)
+        invocation_id = attempt.attempt_id
         execution.guard(store, run, "IMPLEMENT")
         invocation_error: str | None = None
+        attempt.advance("PREPARED", "DISPATCHED")
         try:
             invocation = _invoke_adapter(
                 adapter,
@@ -522,8 +593,6 @@ def run_delivery_pipeline(
             invocation_error = f"executor_error: {exc}"
 
         execution.guard(store, run, "IMPLEMENT")
-        if invocation and not invocation.exit_code and not invocation.timed_out:
-            frozen = _freeze_output(worktree_path, base_sha)
         model_verified = False
         model_verification_blocked = False
         verification_payload: dict[str, Any]
@@ -548,7 +617,7 @@ def run_delivery_pipeline(
             owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
             input_head=base_sha, round=int(run["round"]) + 1,
         )
-        store.add_receipt(resolved_run_id, epoch, "model_verification", verification_payload)
+        _save_result(attempt, run, verification_payload, invocation, worktree_path, base_sha)
 
         if invocation is None:
             reason = invocation_error or "executor invocation failed"
@@ -615,7 +684,8 @@ def run_delivery_pipeline(
                 model_verified=model_verified,
             )
             stopped = _is_executor_confirmed_stopped(invocation)
-            if slot_cfg.get("fallback_pools") and partial_files == [] and not inv_timed_out:
+            if (slot_cfg.get("fallback_pools") and not declared_model.startswith("opencode-go/")
+                    and partial_files == [] and not inv_timed_out and stopped):
                 try:
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
                         store=store,
@@ -703,8 +773,7 @@ def run_delivery_pipeline(
             recovery_suggestion=suggestion,
             pool_switch=pool_switch_record,
         )
-    _commit_worktree_changes(worktree_path, resolved_run_id, frozen=frozen, input_head=base_sha,
-                             branch=branch_name, check=lambda: execution.guard(store, run, "IMPLEMENT"))
+    _commit_once(attempt, run, worktree_path, lambda: execution.guard(store, run, "IMPLEMENT"))
     facts = _collect_git_facts(worktree_path, base_sha)
     head_sha = facts["head_sha"]
     merge_tree_sha = facts["merge_tree_sha"]
@@ -712,13 +781,7 @@ def run_delivery_pipeline(
     changed_files = facts["changed_files"]
 
     cas = RedactedCAS(st_root / "cas")
-    if local_check_commands is not None:
-        commands = list(local_check_commands)
-    else:
-        profile_verification = profile.get("verification") or {}
-        repo_verification = repo_cfg.get("verification") or {}
-        commands = list(repo_verification.get("l1_commands") or profile_verification.get("l1_commands") or [])
-
+    attempt.advance("COMMITTED", "CHECKING")
     local_checks: list[LocalCheckResult] = run_local_checks(
         commands=commands,
         cwd=worktree_path,
@@ -759,6 +822,7 @@ def run_delivery_pipeline(
     failed_checks = [c for c in local_checks if c.returncode != 0]
     scan_clean = bool(handoff["control_plane_facts"].get("secret_scan_ok"))
     if failed_checks or not scan_clean:
+        attempt.advance("CHECKING", "REJECTED")
         reasons: list[str] = []
         if failed_checks:
             reasons.append(
@@ -796,13 +860,14 @@ def run_delivery_pipeline(
         )
 
     _check_tree(worktree_path, branch_name, head_sha)
+    attempt.advance("CHECKING", "CHECKED", handoff=handoff)
     execution.bind_execution(store, run, handoff, verification_payload, base_sha, invocation_id)
     run = fsm.submit_handoff(
         resolved_run_id,
         epoch,
         handoff,
         high_risk_paths=high_risk_paths,
-        extra_pre_commit_check=lambda conn: execution.guard_tx(conn, run, "IMPLEMENT"),
+        extra_pre_commit_check=lambda conn: attempt.advance_tx(conn, "CHECKED", "APPLIED", candidate=candidate_id),
     )
     return _summary(
         run=run,
@@ -830,7 +895,7 @@ def resume_run_pipeline(
 ) -> dict[str, Any]:
     """Reload a run and reconcile all non-terminal WAL ops before continuing."""
     st_root = Path(state_root)
-    store = ControlPlaneStore(st_root / "state.db")
+    store = ControlPlaneStore(st_root / "state.db", read_only=probe_fn is None)
     wal = ExternalWAL(store)
     run = store.get_run(run_id)
     pending_before = wal.list_pending_reconcile(run_id)
@@ -855,7 +920,11 @@ def resume_run_pipeline(
         pending_wal = []
         message = "no pending WAL operations"
 
-    manual_required_wal = wal.list_manual_required(run_id)
+    model = models.summary(store, run)
+    if model is not None:
+        needs_probe = needs_probe or model["action"] == "MANUAL_REQUIRED"
+        message = "Model invocation: " + model["action"]
+    manual_required_wal = [op for op in wal.list_manual_required(run_id) if op["op_type"] != models.FENCE]
     blocked_by_manual_wal = bool(manual_required_wal)
     if blocked_by_manual_wal:
         message = "WAL operation(s) in MANUAL_REQUIRED state block automatic progression"
@@ -873,6 +942,7 @@ def resume_run_pipeline(
         "worktree_path": run.get("worktree_path"),
         "branch_name": run.get("branch_name"),
         "needs_probe": needs_probe,
+        "model_invocation": model,
         "blocked_by_manual_wal": blocked_by_manual_wal,
         "manual_required_wal": manual_required_wal,
         "message": message,

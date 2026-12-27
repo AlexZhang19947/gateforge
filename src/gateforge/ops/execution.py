@@ -1,19 +1,15 @@
 """Shared pre-dispatch checks and candidate-bound evidence. No model selection here."""
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Any
 
 from gateforge.contracts.schemas import CandidateIdentity
 from gateforge.core.fsm import TransitionError
+from gateforge.core.model_invocation import FENCE, digest
 from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.routing.identity import verify_invocation
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = None) -> None:
@@ -29,8 +25,9 @@ def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = No
     pending = conn.execute(
         "SELECT 1 FROM wal_ops WHERE run_id=? AND state IN "
         "('INTENT_RECORDED','DISPATCHED','UNKNOWN','RECONCILE','MANUAL_REQUIRED') "
+        "AND NOT (op_type=? AND ? IN ('IMPLEMENT','VERIFY')) "
         "AND NOT (idempotency_key=coalesce(?, '') AND state='INTENT_RECORDED')",
-        (run["run_id"], own_operation),
+        (run["run_id"], FENCE, phase, own_operation),
     ).fetchone()
     if pending:
         raise TransitionError("Unresolved external operation")
@@ -70,7 +67,7 @@ def _check_identity(slot, record, track):
         raise TransitionError("Stored identity differs from frozen route")
 
 
-def bind_execution(store, run, handoff, evidence, input_head, invocation_id):
+def bind_execution(store, run, handoff, evidence, input_head, invocation_id, *, recover=False):
     """Claim one invocation for one candidate in the same write transaction."""
     candidate = CandidateIdentity.from_dict(handoff["candidate"])
     payload = {
@@ -87,8 +84,13 @@ def bind_execution(store, run, handoff, evidence, input_head, invocation_id):
             raise TransitionError("Unexpected execution handoff")
         _verify_coder(conn, run, handoff, payload)
         rows = conn.execute("SELECT payload_json FROM receipts WHERE receipt_type='execution_binding'")
-        if any(json.loads(row[0])["invocation_id"] == invocation_id for row in rows):
-            raise TransitionError("Invocation already bound")
+        for row in rows:
+            prior = json.loads(row[0])
+            if prior["invocation_id"] == invocation_id:
+                if recover and prior == payload:
+                    handoff["execution_binding"] = digest(payload)
+                    return
+                raise TransitionError("Invocation already bound")
         conn.execute("INSERT INTO receipts (run_id,receipt_type,candidate_id,payload_json,created_at) "
                      "VALUES (?, 'execution_binding', ?, ?, ?)",
                      (run["run_id"], candidate.candidate_id, json.dumps(payload, sort_keys=True), utc_now_iso()))

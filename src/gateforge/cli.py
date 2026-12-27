@@ -121,7 +121,7 @@ def _peek_run(state_root: Path, run_id: str) -> dict[str, Any] | None:
     if not db_path.exists():
         return None
     try:
-        return ControlPlaneStore(db_path).get_run(run_id)
+        return ControlPlaneStore(db_path, read_only=True).get_run(run_id)
     except Exception:
         return None
 
@@ -267,7 +267,7 @@ def _preview_open_pr_request(
         db_path = Path(state_root) / "state.db"
         if db_path.exists():
             try:
-                handoffs = ControlPlaneStore(db_path).get_contracts(str(run.get("run_id")), "execution_handoff.v1")
+                handoffs = ControlPlaneStore(db_path, read_only=True).get_contracts(str(run.get("run_id")), "execution_handoff.v1")
                 if handoffs:
                     candidate = handoffs[-1].get("candidate") or {}
                     for key in ("base_sha", "head_sha", "merge_tree_sha"):
@@ -563,8 +563,9 @@ def main(argv: list[str] | None = None) -> int:
             report = reconcile_runs_readonly(state_root=state_root, project_id=args.project)
             print(json.dumps(report, indent=2))
             return 0
-        store = _store(args.state_root)
-        print(json.dumps({"runs": store.list_runs(project_id=args.project)}, indent=2))
+        path = state_root / "state.db"
+        runs = ControlPlaneStore(path, read_only=True).list_runs(args.project) if path.exists() else []
+        print(json.dumps({"runs": runs}, indent=2))
         return 0
 
     if args.command == "abort":

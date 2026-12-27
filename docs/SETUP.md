@@ -143,3 +143,14 @@ The provider or an explicit compatible adapter selects the executor. Renaming a 
 OpenCode verification requires a complete ordered set of observed assistant steps from the same session and native message IDs. A partial page, unknown step, retry, auxiliary model event or inconsistent identity prevents handoff. Evidence covers observed steps only. Vendor revision and billing may remain unknown. Keep the original worktree and receipts on any failure. A legacy run missing candidate evidence requires manual reconciliation.
 
 The Python review override requires explicit permission, a matching candidate ID, actor, reason and authorization reference. It produces a distinct override receipt. The caller is responsible for authenticating the approver. PR creation requires a current upheld verdict, matching candidate and branch, and valid authority. Preview commands do not prove execution readiness.
+
+### Recover a delivery model call
+
+Run `gateforge resume <run_id>` to inspect the original attempt. Use `status --reconcile` for a read-only inventory. These inspections never start an inference request. A caller-supplied probe for an external write cannot authorize a new model call.
+
+- `PREPARED` records intent before dispatch. The original run can claim it once. `DISPATCHED`, `UNKNOWN`, an interrupted local check, or a changed owner require manual reconciliation. Preserve the state directory and worktree. Do not launch a replacement run to resolve uncertainty.
+- For a known implementation result, use `gateforge drive <run_id> --until implement` with the original config. GateForge checks the input and output tree before continuing. If commit started, it requires the original commit, parent, tree and attempt trailer. It will not repeat an uncertain commit or test command. A failed check, expired lease, missing original worktree or changed policy blocks progression.
+- For a saved review, use the original verify command with fresh observed CI evidence. The reviewer result is reused only for the same candidate and routing. Subsequent validation is still required.
+- GateForge serializes direct and driven delivery attempts in the same state root. It cannot deduplicate independent run IDs, provider-internal requests, or unrelated clients.
+
+Before upgrading, stop writers and preserve the complete state directory. First writable open of a version-zero database with runs creates a private, integrity-checked SQLite backup beside it (`*.pre-invocations-*`). Read-only previews do not migrate. A pending attempt also leaves a manual WAL guard understood by the preceding release. Never mix executable versions or roll back over newly dispatched work. Only restore a verified pre-upgrade snapshot to a separate directory when there have been no subsequent external effects or unsettled operations. Compare runs and receipts before switching. Keep the original state for reconciliation.

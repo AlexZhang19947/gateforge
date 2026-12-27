@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from gateforge.core import model_invocation as models
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.wal import ExternalWAL
 
@@ -223,7 +224,12 @@ def reconcile_runs_readonly(
             last_exit_code=last_exit_code,
             external_state=external_state,
         )
+        model = models.summary(store, run)
+        if model:
+            classification = "MODEL_" + model["state"]
+            recommendation = model["action"]
         entry = {
+            "model_invocation": model,
             "run_id": run_id,
             "project_id": run.get("project_id"),
             "repo_id": run.get("repo_id"),
