@@ -187,10 +187,11 @@ def reconcile_runs_readonly(
 
     from gateforge.ops.inspection import probe_index
     probes, count = probe_index(state_root, project_id=project_id)
-    if probes and len(probes) == count:
+    if probes:
         manual = [r for r in probes.values() if r["action"] == "MANUAL_REQUIRED"]
         return {"read_only": True, "side_effects": "none", "db_exists": True, "total_runs": count,
-                "running_runs": len(manual), "orphan_candidates": manual, "runs": list(probes.values())}
+                "running_runs": sum(r["status"] == "RUNNING" for r in probes.values()),
+                "scope": "STATIC_ONLY", "orphan_candidates": manual, "runs": list(probes.values())}
     store = ControlPlaneStore(db_path, read_only=True)
     wal = ExternalWAL(store)
     runs = store.list_runs(project_id=project_id)
@@ -198,12 +199,6 @@ def reconcile_runs_readonly(
     running_count = 0
 
     for run in runs:
-        if run["run_id"] in probes:
-            entry = probes[run["run_id"]]
-            if entry["action"] == "MANUAL_REQUIRED":
-                orphan_candidates.append(entry)
-                running_count += 1
-            continue
         if run.get("status") != "RUNNING":
             continue
         running_count += 1
@@ -273,5 +268,5 @@ def reconcile_runs_readonly(
         "total_runs": len(runs),
         "running_runs": running_count,
         "orphan_candidates": orphan_candidates,
-        "runs": [probes.get(r["run_id"], r) for r in runs],
+        "runs": runs,
     }

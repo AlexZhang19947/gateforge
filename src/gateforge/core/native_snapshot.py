@@ -20,7 +20,7 @@ def require_quiescent_native(path):
         with snapshot(path, NATIVE_TABLES, private=True) as db:
             pending = db.execute(
                 "SELECT 1 FROM session_v2 WHERE version IS NOT '2.6.7' OR time_suspended IS NOT NULL "
-                "OR doorbell IS NOT 0 OR time_idle IS NULL OR resume_attempts IS NOT 0 "
+                "OR parent_id IS NOT NULL OR doorbell IS NOT 0 OR time_idle IS NULL OR resume_attempts IS NOT 0 "
                 "OR (time_busy IS NOT NULL AND time_busy > time_idle) LIMIT 1"
             ).fetchone()
             if pending or any(db.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone()

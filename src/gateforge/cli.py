@@ -689,6 +689,7 @@ def _main(argv: list[str] | None = None) -> int:
                 cli_bin=args.crossproof_bin,
             )
             artifact = build_rfc_with_verifier(
+                state_root=state_root,
                 external_authorization=args.external_authorization,
                 topic=args.topic,
                 verifier=cp_policy["verifier"],

@@ -34,7 +34,8 @@ def history():
 def replay(stream, page):
     run = Mock(side_effect=[(0, "\n".join(map(json.dumps, stream)), ""),
                             (0, json.dumps(page), "")])
-    result = OpenCodeCliAdapter()._exchange(run, prompt="test", cwd=".", model=MODEL, effort="high")
+    from offline_adapters import replay_recording
+    result = replay_recording(OpenCodeCliAdapter(), run, prompt="test", cwd=".", model=MODEL, effort="high")
     return result, run
 
 

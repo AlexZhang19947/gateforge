@@ -108,8 +108,9 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("--auto", args)
         self.assertNotIn("GF_PRIVATE_MARKER", env)
         if args[1] == "run":
-            self.assertEqual(args[:-2].count("--title"), 1)
-            self.assertEqual(args[-4:-1], ["--title", "GateForge", "--"])
+            options = args[:-2] if args[-2] == "--" else args
+            self.assertEqual(options.count("--title"), 1)
+            self.assertEqual(options[-2:], ["--title", "GateForge"])
             _mark_request(env)
             step, page = history()
             for item in step:
@@ -396,19 +397,32 @@ class PolicyTests(unittest.TestCase):
         with patch("gateforge.adapters.go_runtime.sandbox", side_effect=lambda argv, **kw: argv), \
              patch("gateforge.adapters.go_runtime.run_in_process_group", return_value=_finished(0, "", "")) as launch:
             from gateforge.adapters.go_runtime import GoRuntime
-            # Exercise the real transport underneath the offline _run fixture.
-            self.original_run(self.runtime, args, home, {}, home, 1)
-            argv = launch.call_args.args[0]
-            self.assertEqual(argv[-2:], ["--title", "GateForge"])
-            self.assertNotIn(prompt, argv)
-            self.assertEqual(launch.call_args.kwargs["input_text"], prompt)
-            self.assertEqual(GoRuntime._run.call_count, 0)
+            with self.assertRaisesRegex(RoutingPolicyError, "NATIVE_CONTEXT_REQUIRED"):
+                self.original_run(self.runtime, args, home, {}, home, 1)
+            launch.assert_not_called()
             for bad in (args[:-4] + args[-2:], args[:2] + ["--title", "other"] + args[2:],
                         args[:2] + ["--title=other"] + args[2:], args[:2] + ["--"] + args[2:],
                         args[:-3] + ["", *args[-2:]]):
                 with self.assertRaisesRegex(RoutingPolicyError, "FIXED_TITLE_REQUIRED"):
                     self.runtime._checked(bad, home, {}, home, 1)
             self.assertEqual(GoRuntime._run.call_count, 0)
+
+        # Run the full bound protocol but intercept the actual process boundary.
+        from gateforge.ops.doctor import runtime_report
+        commands = []
+        def simulate(cmd, *, cwd, env, input_text, **kwargs):
+            commands.append((cmd, input_text))
+            return self.respond(self.runtime, cmd, Path(env["HOME"]), env, Path(cwd), 1)
+        with patch.object(GoRuntime, "_run", self.original_run), \
+             patch("gateforge.adapters.go_runtime.sandbox", side_effect=lambda argv, **kw: argv), \
+             patch("gateforge.adapters.go_runtime.run_in_process_group", side_effect=simulate):
+            result = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=self.state,
+                                    slot_name="slot:coder", probe=True)
+        self.assertTrue(result["ok"], result)
+        argv, stdin = next(pair for pair in commands if pair[0][1] == "run")
+        self.assertEqual(argv[-2:], ["--title", "GateForge"])
+        self.assertNotIn(stdin, argv)
+        self.assertEqual(stdin, "Reply with OK only.")
 
     def test_hook_denial_beats_markers_and_never_unlocks_replay(self):
         from gateforge.adapters.go_runtime import GoRuntime

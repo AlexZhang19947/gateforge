@@ -105,41 +105,76 @@ class QuotaManager:
         return data
 
 
-def require_capacity(conn, policy: dict, *, owner=None) -> None:
+def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
     """Check the frozen route as well as the checkpoint, including legacy rows."""
     import json
     import re
     from gateforge.core.fsm import TransitionError
     from gateforge.core.metering import unique_fields
 
-    if not policy:
-        return
+    from gateforge.core.model_invocation import digest, FENCE
+    external = policy is None
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
         raise TransitionError("GO_SCOPE_UNVERIFIED")
-    cap = policy["max_in_flight"]
+    cap = 1 if external else policy["max_in_flight"]
     active = 0
     owned = False
+    # v1 may have crashed between registration and preparation. A missing
+    # attempt is not a free slot. Only the transaction dispatching its own
+    # exact PREPARED row can cross this barrier.
+    pending = conn.execute(
+        "SELECT r.routing_snapshot_json,m.role,m.state,m.attempt_id,r.run_id "
+        "FROM runs r LEFT JOIN model_invocations m ON m.run_id=r.run_id "
+        "WHERE r.repo_id='synthetic:probe' AND (m.state IS NULL OR m.state NOT IN "
+        "('DISPATCHED','UNKNOWN','APPLIED','FAILED_CONFIRMED','REJECTED'))")
+    for route, role, state, aid, rid in pending:
+        if (preparing and state == "PREPARED" and preparing.attempt_id == aid and preparing.run_id == rid):
+            continue
+        try:
+            slots = json.loads(route, object_pairs_hook=unique_fields)["frozen_slots"]
+            prior = [slots[role]] if role else slots.values()
+            scopes = [s.get("subscription_policy") or {} for s in prior]
+            if external or not scopes or any(not s.get("workspace_ref") or not s.get("runtime_id")
+                                 or s["workspace_ref"] == policy["workspace_ref"]
+                                 or s["runtime_id"] == policy["runtime_id"] for s in scopes):
+                raise TransitionError("PROBE_ALREADY_REGISTERED")
+        except (KeyError, ValueError, AttributeError, TypeError, RecursionError):
+            raise TransitionError("GO_SCOPE_UNVERIFIED") from None
     rows = conn.execute(
         "SELECT m.state,m.checkpoint,m.role,m.attempt_id,m.owner_epoch,r.owner_epoch,"
-        "r.routing_snapshot_json,r.project_id,r.repo_id,m.run_id,m.request_id "
+        "r.routing_snapshot_json,r.project_id,r.repo_id,m.run_id,m.request_id,m.phase,m.round,m.candidate,"
+        "r.branch_name,r.worktree_path,m.fingerprint "
         "FROM model_invocations m LEFT JOIN runs r ON m.run_id=r.run_id "
         "WHERE m.state IN ('DISPATCHED','UNKNOWN')")
-    for state, raw, role, aid, epoch, current, route, project, repo, rid, request in rows:
+    for record in rows:
+        (state, raw, role, aid, epoch, current, route, project, repo, rid, request,
+         phase, round_no, candidate, branch, worktree, fingerprint) = record
         try:
-            slot = json.loads(route, object_pairs_hook=unique_fields)["frozen_slots"][role]
+            frozen_route = json.loads(route, object_pairs_hook=unique_fields)
+            slot = frozen_route["frozen_slots"][role]
             checkpoint = json.loads(raw, object_pairs_hook=unique_fields)
             scope = checkpoint.get("allowance")
             frozen = slot.get("subscription_policy")
             if (frozen is None and scope is None and repo != "synthetic:probe"
-                    and slot.get("model") and not slot["model"].startswith("opencode-go/")
-                    and slot.get("provider_id") != "opencode-go"):
+                    and slot.get("adapter") in ("codex_cli", "orca_host")
+                    and slot.get("model") and not slot["model"].startswith(("opencode-go/", "opencode/"))
+                    and slot.get("provider_id") not in ("opencode", "opencode-go")):
                 continue
+            expected = digest([rid, phase, role, round_no, candidate, len(frozen_route.get("switch_history", []))])
+            fence = conn.execute("SELECT 1 FROM wal_ops WHERE run_id=? AND owner_epoch=? AND op_type=? "
+                                 "AND idempotency_key=? AND state='MANUAL_REQUIRED'",
+                                 (rid, epoch, FENCE, "model:" + aid)).fetchone()
+            if (not fence or request != expected or role not in ("slot:coder", "slot:auditor")
+                    or digest([frozen_route, repo, branch, worktree, checkpoint["input"]]) != fingerprint):
+                raise TransitionError("GO_SCOPE_UNVERIFIED")
             if (not frozen or not scope or not re.fullmatch("[a-z0-9_-]{1,64}", frozen.get("runtime_id", ""))
                     or not re.fullmatch("[a-f0-9]{64}", frozen.get("workspace_ref", ""))
                     or type(frozen["max_in_flight"]) is not int or frozen["max_in_flight"] > 32
                     or type(scope["max_in_flight"]) is not int or scope["max_in_flight"] < 1
                     or any(scope[k] != frozen[k] for k in ("workspace_ref", "max_in_flight"))):
                 raise TransitionError("GO_SCOPE_UNVERIFIED")
+            if external:
+                raise TransitionError("GO_ALLOWANCE_UNRESOLVED" if state == "UNKNOWN" else "GO_CONCURRENCY_LIMIT")
             if scope["workspace_ref"] != policy["workspace_ref"]:
                 if frozen["runtime_id"] == policy["runtime_id"]:
                     raise TransitionError("GO_RUNTIME_SCOPE_CONFLICT")
@@ -164,7 +199,12 @@ def require_capacity(conn, policy: dict, *, owner=None) -> None:
         raise TransitionError("GO_CONCURRENCY_LIMIT")
 
 
-def check_capacity(state_root, policy: dict, *, owner=None) -> None:
+def check_unscoped_launch(state_root):
+    """External scripts/callbacks have no proof of separation from this root."""
+    check_capacity(state_root, None)
+
+
+def check_capacity(state_root, policy: dict | None, *, owner=None) -> None:
     import sqlite3
     from gateforge.core.fsm import TransitionError
     from gateforge.core.snapshot import local_file
@@ -177,8 +217,19 @@ def check_capacity(state_root, policy: dict, *, owner=None) -> None:
         with closing(ControlPlaneStore(path, read_only=True)._connect()) as conn:
             conn.execute("PRAGMA trusted_schema=OFF")
             conn.execute("BEGIN")
-            if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0 and external_legacy_only(conn, policy):
+                return  # Existing v0 migration creates the legacy manual fence.
+            if version != 1:
                 raise TransitionError("GO_SCOPE_UNVERIFIED")
             require_capacity(conn, policy, owner=owner)
     except (OSError, ValueError, sqlite3.Error):
         raise TransitionError("GO_SCOPE_UNVERIFIED") from None
+
+def external_legacy_only(conn, policy):
+    """Only truly pre-invocation state can enter the existing migration path."""
+    return (policy is None
+            and not conn.execute("SELECT 1 FROM sqlite_master WHERE name='model_invocations'").fetchone()
+            and not conn.execute("SELECT 1 FROM runs WHERE repo_id='synthetic:probe' "
+                                 "OR substr(run_id,1,6)='probe_'").fetchone()
+            and not conn.execute("SELECT 1 FROM wal_ops WHERE op_type='model_invocation_v1'").fetchone())

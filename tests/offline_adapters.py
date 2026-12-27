@@ -13,3 +13,15 @@ def allow_recorded_opencode(case):
     selector = patch("gateforge.ops.orchestrator._unbound_adapter", side_effect=recorded)
     selector.start()
     case.addCleanup(selector.stop)
+
+
+def replay_recording(adapter, recorded, *, prompt, cwd, model, effort):
+    from gateforge.adapters.process_utils import call_runner
+    steps = adapter.protocol(prompt=prompt, model=model, effort=effort)
+    cmd, timeout = next(steps)
+    while True:
+        reply = call_runner(recorded, cmd, cwd=cwd, timeout_seconds=timeout)
+        try:
+            cmd, timeout = steps.send(reply)
+        except StopIteration as done:
+            return done.value

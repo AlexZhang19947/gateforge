@@ -127,7 +127,10 @@ def _make_adapter(
     repo_path: Path | None,
     state_root: Path,
 ) -> Any:
-    if (participant.get("provider") in ("opencode", "opencode-go", "deepseek", "opencode_cli")
+    if (participant.get("provider_id") in ("opencode", "opencode-go")
+            or participant.get("engine") == "opencode_cli"
+            or str(participant.get("declared_model", "")).startswith(("opencode/", "opencode-go/"))
+            or participant.get("provider") in ("opencode", "opencode-go", "deepseek", "opencode_cli")
             or participant.get("adapter") == "opencode_cli"
             or str(participant.get("model", "")).startswith(("opencode/", "opencode-go/"))):
         raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
@@ -560,7 +563,9 @@ def run_discuss(
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
     verifier_mode = _normalize_verifier_mode(verifier)
+    from gateforge.routing.quota import check_unscoped_launch
     state = Path(state_root)
+    check_unscoped_launch(state)
     state.mkdir(parents=True, exist_ok=True)
     cwd = Path(repo_path) if repo_path is not None else state
     prompt = _build_discuss_prompt(topic=topic, repo_path=repo_path)
@@ -700,6 +705,7 @@ def run_discuss(
 
 def build_rfc_with_verifier(
     *,
+    state_root: Path | None = None,
     topic: str,
     rfc_id: str | None = None,
     verifier: str = "none",
@@ -716,6 +722,10 @@ def build_rfc_with_verifier(
     """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
     verifier_mode = _normalize_verifier_mode(verifier)
     artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier)
+    from gateforge.routing.config import default_state_root
+    from gateforge.routing.quota import check_unscoped_launch
+    if verifier != "none":
+        check_unscoped_launch(state_root or default_state_root())
     cp_result, verifier_meta = _run_optional_crossproof(
         topic=topic,
         verifier=verifier_mode,

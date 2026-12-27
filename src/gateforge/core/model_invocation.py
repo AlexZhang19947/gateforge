@@ -59,7 +59,10 @@ def serialize_run(fn):
             run_id = kwargs["run_id"] = "run_" + uuid.uuid4().hex[:12]
         if run_id.startswith("probe_"):
             raise TransitionError("PROBE_RUN_RESERVED")
-        root = Path(kwargs.get("state_root") or default_state_root()) / "model-locks"
+        from gateforge.routing.quota import check_unscoped_launch
+        state_root = Path(kwargs.get("state_root") or default_state_root())
+        check_unscoped_launch(state_root)
+        root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:
             try:
@@ -172,7 +175,7 @@ class Attempt:
             slot = json.loads(route[0]).get("frozen_slots", {}).get(role[0], {})
             policy = slot.get("subscription_policy")
             if policy:
-                require_capacity(conn, policy)
+                require_capacity(conn, policy, preparing=self)
                 fields["allowance"] = {k: policy[k] for k in ("workspace_ref", "max_in_flight")}
         if payload.keys() & fields.keys():
             raise TransitionError("Cannot overwrite model evidence")

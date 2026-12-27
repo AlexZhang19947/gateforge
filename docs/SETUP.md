@@ -307,3 +307,12 @@ authority. Other engines retain their selectors. Use only the original
 authorized state and config roots. This stage does not implement trusted host
 registration, cross-root rollback protection, native recovery control or
 revocation after a process has started. It cannot certify safe release.
+
+When a status query includes a probe, the entire result uses a static redacted
+view. Ordinary rows in that result say `STATIC_ONLY`. The query does not visit
+their worktrees or contact outside services. Scope the query to an unrelated
+project for its normal status view. In a state root with unresolved protected
+work, unscoped delivery callbacks and external verifiers may also be blocked.
+External Crossproof processes receive a temporary clean home and isolated
+database path. Host credentials and configuration are not inherited. A locally
+configured verifier may therefore need explicit isolated provisioning.

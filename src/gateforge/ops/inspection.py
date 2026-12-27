@@ -15,11 +15,12 @@ from gateforge.core.snapshot import UnstableSnapshot, local_file, snapshot
 
 _LEDGER = {
     "runs": {"run_id", "owner_epoch", "repo_id", "branch_name", "worktree_path",
-             "routing_snapshot_json", "project_id", "active_executor_pid"},
+             "routing_snapshot_json", "project_id", "active_executor_pid", "active_candidate_id", "external_pr_number"},
     "model_invocations": {"run_id", "attempt_id", "request_id", "owner_epoch", "phase", "role",
                           "round", "candidate", "state", "fingerprint", "checkpoint"},
     "wal_ops": {"run_id", "op_type", "idempotency_key", "owner_epoch", "state"},
     "events": {"run_id", "owner_epoch", "event_type", "payload_json", "event_id"},
+    "receipts": {"run_id"}, "contracts": {"run_id"},
     "locks": {"owner_run_id"},
     "domain_claims": {"run_id"},
 }
@@ -44,8 +45,14 @@ def _native_evidence(db, slot):
     # convenient "latest" session or follow an ID into a personal database.
     rows = db.execute("SELECT id,version,parent_id,time_suspended,time_busy,time_idle,"
                       "resume_attempts,doorbell,model FROM session_v2 LIMIT 2").fetchall()
-    if len(rows) != 1 or rows[0]["parent_id"] is not None:
-        return {"status": "AMBIGUOUS", "claim": "UNKNOWN"}
+    children = _count(db, "SELECT count(parent_id) FROM session_v2")
+    queue = _count(db, "SELECT count(*) FROM session_inbox")
+    jobs = _count(db, "SELECT count(*) FROM job")
+    automations = _count(db, "SELECT count(*) FROM automation")
+    activity = {"children": children, "queued": queue, "jobs": jobs, "automations": automations}
+    if len(rows) != 1 or children:
+        return {**activity, "status": "AMBIGUOUS", "claim": "UNKNOWN",
+                "recovery_risk": "PRESENT" if any(activity.values()) else "UNVERIFIED"}
     row = rows[0]
     if row["version"] != "2.6.7":
         return {"status": "UNSUPPORTED_VERSION", "claim": "UNKNOWN"}
@@ -56,16 +63,12 @@ def _native_evidence(db, slot):
     matches = (model.get("providerID") == slot.get("provider_id") == "opencode-go"
                and bool(slot.get("model_id")) and model.get("id") == slot["model_id"]
                and bool(slot.get("effort")) and model.get("variant") == slot["effort"])
-    queue = _count(db, "SELECT count(*) FROM session_inbox")
-    jobs = _count(db, "SELECT count(*) FROM job")
-    automations = _count(db, "SELECT count(*) FROM automation")
     claimed = row["time_suspended"] is not None
     return {
         "status": "OBSERVED", "claim": "PRESENT" if claimed else "NOT_OBSERVED",
         "model_matches": matches, "attribution": "UNVERIFIED", "resume_attempts": row["resume_attempts"],
         "wake_pending": bool(row["doorbell"]), "busy_recorded": row["time_busy"] is not None,
-        "idle_recorded": row["time_idle"] is not None, "queued": queue, "jobs": jobs,
-        "automations": automations,
+        "idle_recorded": row["time_idle"] is not None, **activity,
         "recovery_risk": "PRESENT" if (claimed or row["doorbell"] or queue or jobs or automations
                                          or row["time_idle"] is None) else "UNVERIFIED",
         "assistant_messages": _count(db, "SELECT count(session_id) FROM session_message "
@@ -84,6 +87,7 @@ def _ledger_evidence(db, key):
     rows = db.execute(
         "SELECT m.attempt_id,m.request_id,m.run_id,m.owner_epoch,m.phase,m.role,m.round,m.candidate,"
         "m.fingerprint,m.state,m.checkpoint,r.owner_epoch AS epoch,r.repo_id,r.branch_name,r.worktree_path,"
+        "r.active_candidate_id,r.external_pr_number,"
         "r.routing_snapshot_json,r.project_id,r.active_executor_pid FROM model_invocations m "
         "JOIN runs r ON r.run_id=m.run_id WHERE m.attempt_id=? LIMIT 2", (key,)).fetchall()
     if not rows:
@@ -124,15 +128,21 @@ def _ledger_evidence(db, key):
         "event_sequence_matches": sequence_ok and events == ["RUN_CREATED", "MODEL_DISPATCHED", "MODEL_UNKNOWN"],
         "single_attempt": _count(db, "SELECT count(run_id) FROM model_invocations WHERE run_id=?", rid) == 1,
     }
+    counts = {
+        "locks": _count(db, "SELECT count(owner_run_id) FROM locks WHERE owner_run_id=?", rid),
+        "claims": _count(db, "SELECT count(run_id) FROM domain_claims WHERE run_id=?", rid),
+        "receipts": _count(db, "SELECT count(run_id) FROM receipts WHERE run_id=?", rid),
+        "contracts": _count(db, "SELECT count(run_id) FROM contracts WHERE run_id=?", rid),
+    }
+    checks["no_business_effects_recorded"] = not any(counts.values()) and all(row[k] is None for k in (
+        "worktree_path", "active_executor_pid", "branch_name", "active_candidate_id", "external_pr_number"))
     checks["consistent"] = state == "UNKNOWN" and all(checks.values())
     return slot, {
         "execution_state": state, "attempt_ref": digest(key), "request_ref": digest(row["request_id"]),
         "run_ref": digest(rid), "project_ref": digest(row["project_id"]), "checkpoint_ref": digest(checkpoint),
         "wall_ms": integer(checkpoint.get("wall_ms")), "diagnostic": diagnostic(checkpoint.get("diagnostic")),
         "ledger": checks, "origin": "UNVERIFIED", "process_terminal": "UNVERIFIED",
-        "pid_recorded": row["active_executor_pid"] is not None,
-        "locks": _count(db, "SELECT count(owner_run_id) FROM locks WHERE owner_run_id=?", rid),
-        "claims": _count(db, "SELECT count(run_id) FROM domain_claims WHERE run_id=?", rid),
+        "pid_recorded": row["active_executor_pid"] is not None, **counts,
     }
 
 
@@ -173,7 +183,7 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
         pending = ledger["execution_state"] not in TERMINAL
         gaps = ["ORIGIN_UNVERIFIED", "PROCESS_TERMINATION_UNVERIFIED", "PROVIDER_STATUS_UNKNOWN",
                 "NO_RELEASE_AUTHORITY"]
-        if not ledger["ledger"]["consistent"]:
+        if not ledger["ledger"]["consistent"] and ledger["ledger"]["probe_label"]:
             gaps.append("PROBE_CHAIN_INCOMPLETE")
         if native["claim"] == "PRESENT":
             gaps.append("NATIVE_CLAIM_PRESENT")
@@ -189,29 +199,38 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
 
 
 def probe_index(state_root: Path, project_id=None, run_id=None):
-    """Never send a synthetic probe down business recovery, Git or PID paths."""
-    from gateforge.core.fsm import TransitionError
+    """Project a mixed probe scope in one static view, with no business callbacks."""
+    from gateforge.core.fsm import TransitionError, VALID_STATUSES
 
     path = state_root / "state.db"
     if not path.exists() and not path.is_symlink():
         return {}, 0
     try:
-        probes = {}
-        tables = {"runs": {"run_id", "repo_id", "project_id"},
+        result = {}
+        tables = {"runs": {"run_id", "repo_id", "project_id", "status"},
                   "model_invocations": {"run_id", "attempt_id", "state"}}
-        with snapshot(path, tables, version=1) as db:
-            rows = db.execute("SELECT run_id,repo_id FROM runs WHERE (? IS NULL OR project_id=?) "
+        with snapshot(path, tables, version=(0, 1)) as db:
+            rows = db.execute("SELECT run_id,repo_id,status FROM runs WHERE (? IS NULL OR project_id=?) "
                               "AND (? IS NULL OR run_id=?)", (project_id, project_id, run_id, run_id)).fetchall()
-            for rid, repo in rows:
-                if repo != "synthetic:probe" and not rid.startswith("probe_"):
+
+            def is_probe(rid, repo):
+                return repo == "synthetic:probe" or rid.startswith("probe_")
+
+            if not any(is_probe(rid, repo) for rid, repo, _ in rows):
+                return {}, len(rows)
+            for rid, repo, status in rows:
+                if not is_probe(rid, repo):
+                    result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",
+                                   "status": status if status in VALID_STATUSES else "UNKNOWN"}
                     continue
                 calls = db.execute("SELECT attempt_id,state FROM model_invocations WHERE run_id=? LIMIT 2",
                                    (rid,)).fetchall()
                 single = len(calls) == 1
                 state = calls[0][1] if single and calls[0][1] in _STATES else "UNVERIFIED"
-                probes[rid] = {"run_ref": digest(rid), "attempt_ref": digest(calls[0][0]) if single else None,
+                result[rid] = {"run_ref": digest(rid), "attempt_ref": digest(calls[0][0]) if single else None,
                                "execution_state": state, "may_redispatch": False,
+                               "status": status if status in VALID_STATUSES else "UNKNOWN",
                                "action": "CLOSED" if state in TERMINAL else "MANUAL_REQUIRED"}
-        return probes, len(rows)
+        return result, len(rows)
     except _ERRORS:
         raise TransitionError("EVIDENCE_UNSTABLE") from None

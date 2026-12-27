@@ -109,9 +109,14 @@ def _snapshot(path: Path, tables: dict, *, private=False, version=None):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("PRAGMA query_only=ON")
+        actual = db.execute("PRAGMA user_version").fetchone()[0]
+        if version is not None and actual not in (version if isinstance(version, tuple) else (version,)):
+            raise UnstableSnapshot
         # Check only projected relations. Unrelated FTS tables may coexist.
         for name in tables:
             row = db.execute("SELECT type,sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
+            if not row and actual == 0 and version == (0, 1) and name == "model_invocations":
+                continue
             if not row or row[0] != "table" or not row[1].upper().startswith("CREATE TABLE "):
                 raise UnstableSnapshot
             # A generated column can read an unlisted field without a separate

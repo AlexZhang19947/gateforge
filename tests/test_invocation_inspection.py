@@ -286,4 +286,150 @@ class InspectTests(unittest.TestCase):
                 delivery_adapter(slot, self.root, self.root, "demo", "slot:coder", fake)
             with self.assertRaisesRegex(RuntimeError, "ISOLATION_REQUIRED"):
                 _make_adapter(factory=fake, participant=slot, repo_path=None, state_root=self.root)
+        with self.assertRaisesRegex(RuntimeError, "ISOLATION_REQUIRED"):
+            _make_adapter(factory=fake, participant={"declared_model":"opencode-go/other",
+                                                     "provider_id":"opencode-go"},
+                          repo_path=None, state_root=self.root)
         fake.assert_not_called()
+
+    def test_unknown_control_schema_is_not_a_v1_ledger(self):
+        with closing(sqlite3.connect(self.root / "state.db")) as db:
+            db.execute("PRAGMA user_version=999")
+        self.assertEqual(self.inspect(code=1)["reason"], "EVIDENCE_UNSTABLE")
+
+    def test_idle_child_is_still_a_native_hazard(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.core.native_snapshot import require_quiescent_native
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("""
+                UPDATE session_v2 SET time_idle=2, time_suspended=NULL;
+                INSERT INTO session_v2 VALUES('child','2.6.7','PRIVATE_MARKER',NULL,0,2,1,0,'{}');
+            """)
+        result = self.inspect("--native-snapshot", self.db)
+        self.assertEqual(result["native"]["children"], 1)
+        self.assertEqual(result["native"]["recovery_risk"], "PRESENT")
+        with self.assertRaisesRegex(TransitionError, "NATIVE_RECOVERY_UNRESOLVED"):
+            require_quiescent_native(self.db)
+
+    def test_incomplete_probe_holds_across_project_names(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.routing.quota import check_capacity
+        with closing(sqlite3.connect(self.root / "state.db")) as db:
+            for state in ("PREPARED", "RESULT", "CHECKING", "NO_ATTEMPT"):
+                if state == "NO_ATTEMPT":
+                    db.execute("DELETE FROM model_invocations")
+                else:
+                    db.execute("UPDATE model_invocations SET state=?", (state,))
+                db.commit()
+                with self.subTest(state=state), self.assertRaisesRegex(TransitionError, "PROBE_ALREADY_REGISTERED"):
+                    check_capacity(self.root, {"workspace_ref":"a"*64, "max_in_flight":2, "runtime_id":"synthetic"})
+
+    def test_route_and_allowance_rewrite_cannot_hide_unknown(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.routing.quota import check_capacity
+        with self.attempt.store.transaction() as db:
+            route = json.loads(db.execute("SELECT routing_snapshot_json FROM runs").fetchone()[0])
+            raw = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
+            route["frozen_slots"]["slot:coder"]["subscription_policy"].update(
+                runtime_id="moved", workspace_ref="e"*64)
+            raw["allowance"]["workspace_ref"] = "e"*64
+            db.execute("UPDATE runs SET routing_snapshot_json=?", (json.dumps(route),))
+            db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(raw),))
+        with self.assertRaisesRegex(TransitionError, "GO_SCOPE_UNVERIFIED"):
+            check_capacity(self.root, {"workspace_ref":"a"*64, "max_in_flight":1, "runtime_id":"synthetic"})
+
+    def test_mixed_snapshot_no_live_callbacks_or_route_dump(self):
+        from gateforge.ops.reconcile import reconcile_runs_readonly
+        self.attempt.store.create_run(run_id="ordinary", project_id="demo", repo_id="local:demo",
+                                      phase="IMPLEMENT", track="standard", status="RUNNING",
+                                      routing_snapshot={"sensitive": "PRIVATE_MARKER"})
+        def forbidden(*args, **kwargs):
+            self.fail("mixed inspection launched external checks")
+        with patch.object(ControlPlaneStore, "_connect", side_effect=forbidden):
+            result = reconcile_runs_readonly(state_root=self.root, worktree_inspector=forbidden,
+                                             pid_alive_fn=forbidden, external_probe_fn=forbidden)
+            self.assertEqual(result["total_runs"], 2)
+            self.assertNotIn("PRIVATE_MARKER", json.dumps(result))
+            self.assertNotIn(str(self.root), json.dumps(result))
+            for cmd in (["status"], ["status", "--reconcile"]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(main(["--state-root", str(self.root), *cmd]), 0)
+                self.assertNotIn("PRIVATE_MARKER", out.getvalue())
+                self.assertNotIn(str(self.root), out.getvalue())
+
+    def test_old_schema_business_status_remains_available(self):
+        with self.attempt.store.transaction() as db:
+            db.execute("DROP TABLE model_invocations")
+            db.execute("PRAGMA user_version=0")
+        from gateforge.ops.inspection import probe_index
+        # A damaged legacy probe is never treated as ordinary. Check a true
+        # pre-invocation snapshot separately.
+        from gateforge.core.fsm import TransitionError
+        with self.assertRaisesRegex(TransitionError, "EVIDENCE_UNSTABLE"):
+            probe_index(self.root)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ControlPlaneStore(root / "state.db")
+            store.create_run(run_id="ordinary", project_id="demo", repo_id="local:demo",
+                             phase="IMPLEMENT", track="standard", status="RUNNING")
+            with store.transaction() as db:
+                db.execute("DROP TABLE model_invocations")
+                db.execute("PRAGMA user_version=0")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(["--state-root", tmp, "status"]), 0)
+            self.assertIn("ordinary", out.getvalue())
+
+    def test_usage_never_suggests_continuing_a_probe(self):
+        from gateforge.ops.usage import usage_report
+        with self.attempt.store.transaction() as db:
+            db.execute("UPDATE model_invocations SET state='RESULT'")
+        item, = usage_report(self.root, self.attempt.run_id)["attempts"]
+        self.assertEqual(item["action"], "MANUAL_REQUIRED")
+
+    def test_probe_business_effects_are_conflicts(self):
+        with self.attempt.store.transaction() as db:
+            db.execute("INSERT INTO locks VALUES ('lock',1,?,1,1,2)", (self.attempt.run_id,))
+            db.execute("INSERT INTO receipts(run_id,receipt_type,payload_json,created_at) VALUES (?,?,?,?)",
+                       (self.attempt.run_id, "unexpected", "{}", "offline"))
+        report = self.inspect()
+        self.assertFalse(report["ledger"]["consistent"])
+        self.assertEqual((report["locks"],report["receipts"]), (1,1))
+
+    def test_protected_root_blocks_external_entrypoints_before_locks(self):
+        from unittest.mock import Mock
+        from gateforge.core.fsm import TransitionError
+        from gateforge.ops.orchestrator import run_delivery_pipeline
+        from gateforge.ops.drive import drive_run_pipeline
+        from gateforge.ops.verify_and_pr import run_independent_verify
+        self.attempt.store.create_run(run_id="ordinary", project_id="demo", repo_id="local:demo",
+                                      phase="IMPLEMENT", track="standard", status="READY")
+        callback = Mock()
+        options = dict(state_root=self.root, run_id="ordinary")
+        with patch("subprocess.Popen") as proc, patch("gateforge.ops.drive._acquire_driver_lease") as lease:
+            for fn, extras in ((run_delivery_pipeline, dict(project_id="demo", goal="test")),
+                               (drive_run_pipeline, dict(implement_fn=callback)),
+                               (run_independent_verify, dict(repo_path=self.root))):
+                with self.assertRaisesRegex(TransitionError, "GO_ALLOWANCE_UNRESOLVED"):
+                    fn(**options, **extras)
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(out):
+                self.assertNotEqual(main(["--state-root",str(self.root),"discuss","--topic","offline",
+                                          "--verifier","crossproof","--external-authorization","synthetic"]),0)
+            self.assertIn("GO_ALLOWANCE_UNRESOLVED",out.getvalue())
+            callback.assert_not_called()
+            lease.assert_not_called()
+            proc.assert_not_called()
+        self.assertFalse((self.root / "model-locks").exists())
+
+    def test_external_process_has_no_inherited_database(self):
+        import os
+        from gateforge.adapters.crossproof import _external_process
+        with patch.dict(os.environ, {"OPENCODE_DB":str(self.db), "OPENCODE_SERVER":"private"}), \
+             patch("gateforge.adapters.crossproof.run_in_process_group") as launch:
+            _external_process(["synthetic"], cwd=None, timeout_seconds=1)
+        env = launch.call_args.kwargs["env"]
+        self.assertNotEqual(env["OPENCODE_DB"], str(self.db))
+        self.assertNotIn("OPENCODE_SERVER", env)
+        self.assertNotEqual(env["HOME"], os.environ["HOME"])

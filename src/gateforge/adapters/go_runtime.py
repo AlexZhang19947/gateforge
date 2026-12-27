@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -207,6 +208,7 @@ class GoRuntime:
         self.directory = self.root / "go" / slot["subscription_policy"]["runtime_id"]
         self.db = self.directory / "opencode.db"
         self.approval = self.directory / "billing.json"
+        self._launch_context = None
         self.identity = None
         self.report = {}
 
@@ -293,14 +295,44 @@ class GoRuntime:
                    OPENCODE_DISABLE_FILEWATCHER="true", OPENCODE_DISABLE_FREE_MODELS="true",
                    GF_MODE=self.mode, GF_MODEL=self.slot["model_id"],
                    GF_VARIANT=self.slot["effort"])
+        self._launch_context = (home, work, env.copy())
         return env
 
     def _run(self, args, home, env, cwd, timeout):
+        # The physical boundary rechecks the admission and accepts only the
+        # operations built by this runtime, even if reached without _checked.
+        require(self._launch_context is not None, "NATIVE_CONTEXT_REQUIRED")
+        expected_home, expected_work, base = self._launch_context
+        require((home, cwd) == (expected_home, expected_work)
+                and (home / "guard" / "index.js").read_text() == _PLUGIN, "NATIVE_CONTEXT_REQUIRED")
+        executable, proof, _, proof_hash = self._binding()
+        require(args[0] == str(executable), "UNAPPROVED_EXECUTABLE")
+        dynamic = {"GF_EXPIRY", "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
+                   "GF_MIN_REMAINING", "GF_PRIMARY", "GF_HTTP", "GF_CATALOG"}
+        require({k: v for k, v in env.items() if k not in dynamic} == base, "NATIVE_CONTEXT_REQUIRED")
+        metadata = (["auth", "list", "--format", "json"], ["api", "experimental.usage.limits"], ["models"])
+        tail = ["--standalone", "--log-level", "none"]
         prompt = None
         if args[1] == "run":
-            require(args[-2] == "--", "INVALID_INVOCATION")
+            require(active_dispatch() is not None and self.identity and env.get("GF_PRIMARY")
+                    and env.get("GF_HTTP") and not env.get("GF_CATALOG"), "GO_DISPATCH_NOT_BOUND")
+            require(env.get("GF_PROOF_HASH") == proof_hash and time.time() < proof["expires_at"],
+                    "RUNTIME_DRIFT")
+            expected = OpenCodeCliAdapter(binary=args[0]).build_command(
+                prompt=args[-1], model=self.slot["model"], effort=self.slot["effort"])
+            require(args == expected and (self.mode != "probe" or args[-1] == "Reply with OK only."),
+                    "INVALID_INVOCATION")
             args, prompt = args[:-2], args[-1]
+        else:
+            require(not env.get("GF_PRIMARY") and not env.get("GF_HTTP"), "METADATA_SCOPE_CONFLICT")
+            lookup = (len(args) == 12 and args[1:7] == ["api", *tail, "session.message.list", "--param"]
+                      and re.fullmatch(r"sessionID=ses_[\w-]+", args[7])
+                      and args[8:] == ["--param", "type=assistant", "--param", "order=asc"])
+            require((args[-3:] == tail and args[1:-3] in metadata)
+                    or (lookup and active_dispatch() is not None), "INVALID_INVOCATION")
+        require_quiescent_native(self.db)
         cmd = sandbox(args, home=home, work=cwd, mode=self.mode, db=self.db)
+        self._guard()
         return run_in_process_group(cmd, cwd=str(cwd), env=env, timeout_seconds=timeout, input_text=prompt)
 
     def _checked(self, args, home, env, work, timeout):
@@ -405,8 +437,16 @@ class GoRuntime:
                 if not raw.timed_out and raw.exit_code == 0:
                     self._verify_native(args, raw.stdout)
                 return replace(raw, stderr="")
-            result = OpenCodeCliAdapter(binary=binary)._exchange(
-                guarded, prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
+            protocol = OpenCodeCliAdapter(binary=binary).protocol(
+                prompt=prompt, model=model, effort=effort, timeout_seconds=timeout_seconds)
+            args, limit = next(protocol)
+            while True:
+                reply = guarded(args, timeout_seconds=limit)
+                try:
+                    args, limit = protocol.send(reply)
+                except StopIteration as done:
+                    result = done.value
+                    break
             if "diagnostic" in self.report:
                 # Stop immediately. The preflight snapshot is not a post-call reading.
                 self.report.pop("used_pct", None)

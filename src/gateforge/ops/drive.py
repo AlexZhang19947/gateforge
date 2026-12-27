@@ -755,6 +755,8 @@ def drive_run_pipeline(
             "human_confirmed": False,
         }
 
+    from gateforge.routing.quota import check_unscoped_launch
+    check_unscoped_launch(st_root)
     store = ControlPlaneStore(st_root / "state.db")
     fsm = RunStateMachine(store)
     wal = ExternalWAL(store)
@@ -796,6 +798,7 @@ def drive_run_pipeline(
 
     try:
         while len(steps) < max_steps:
+            check_unscoped_launch(st_root)
             run = store.get_run(run_id)
             halt = _check_halt_reason(run=run, owner_epoch=owner_epoch, wal=wal)
             if halt is not None:

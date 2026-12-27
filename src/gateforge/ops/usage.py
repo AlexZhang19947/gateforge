@@ -174,7 +174,7 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
         bills = _billing(billing, digest(run_id), refs)
         items = [_attempt(r, prices.get("items", {}), bills) for r in rows]
         for row, item in zip(rows, items):
-            if row["owner_epoch"] != run[0] and item["state"] not in TERMINAL:
+            if (run_id.startswith("probe_") or row["owner_epoch"] != run[0]) and item["state"] not in TERMINAL:
                 item["action"] = "MANUAL_REQUIRED"
         sent = [item for item in items if item["state"] != "PREPARED"]
         return {"ok": True, "schema": "usage.v1", "run_ref": digest(run_id),

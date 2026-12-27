@@ -492,6 +492,19 @@ def parse_crossproof_decide_output(
     )
 
 
+def _external_process(cmd, *, cwd, timeout_seconds):
+    """Never expose the host OpenCode database or config to a verifier."""
+    import tempfile
+    from gateforge.adapters.isolation import clean_env
+
+    with tempfile.TemporaryDirectory(prefix="gf-verifier-") as tmp:
+        home = Path(tmp).resolve()
+        env = clean_env(home)
+        env.update(OPENCODE_DB=str(home / "isolated.db"), OPENCODE_DISABLE_PROJECT_CONFIG="true",
+                   OPENCODE_DISABLE_AUTOUPDATE="true", OPENCODE_DISABLE_CLAUDE_CODE="true")
+        return run_in_process_group(cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+
+
 def run_crossproof_decide(
     *,
     question: str,
@@ -547,7 +560,7 @@ def run_crossproof_decide(
         demo_scripted=demo_scripted,
     )
 
-    exec_fn = runner or run_in_process_group
+    exec_fn = runner or _external_process
     try:
         proc = exec_fn(
             cmd,
@@ -795,7 +808,7 @@ def run_crossproof_verify(
         offline=offline,
         verifier_plugin=verifier_plugin,
     )
-    exec_fn = runner or run_in_process_group
+    exec_fn = runner or _external_process
     try:
         proc = exec_fn(
             cmd,
@@ -950,7 +963,7 @@ def run_crossproof_xray(
         discrete_x_cols=tuple(redact_text(str(c)) for c in discrete_x_cols),
         trace_root=redact_text(str(trace_root)) if trace_root is not None else None,
     )
-    exec_fn = runner or run_in_process_group
+    exec_fn = runner or _external_process
     try:
         proc = exec_fn(
             cmd,

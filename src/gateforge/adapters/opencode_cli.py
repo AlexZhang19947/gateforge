@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Generator
 
 from gateforge.core.metering import stream_meter, tokens
 from gateforge.adapters.base import EngineInvocationResult
-from gateforge.adapters.process_utils import call_runner
+from gateforge.adapters.process_utils import ProcessResult
 from gateforge.adapters.opencode_runtime import observed_events, parse_stream, read_steps, selector
 
 
@@ -29,8 +29,7 @@ class OpenCodeCliAdapter:
         executable: str | None = None,
         opencode_bin: str | None = None,
     ) -> None:
-        # An arbitrary callable is not evidence of a bound native target.
-        self._runner = runner
+        # Keep constructor compatibility. A runner never grants native access.
         self._binary = opencode_bin or executable or binary
 
     def build_command(self, *, prompt: str, model: str, effort: str, read_only: bool = False) -> list[str]:
@@ -54,14 +53,12 @@ class OpenCodeCliAdapter:
             raise RuntimeError("GO_BINDING_REQUIRED")
         raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
 
-    def _exchange(self, transport, *, prompt: str, cwd: str, model: str, effort: str,
-                  timeout_seconds: float = 600.0) -> EngineInvocationResult:
-        """Protocol codec for the bound runtime and hermetic recorded fixtures."""
-        if not callable(transport):
-            raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
+    def protocol(self, *, prompt: str, model: str, effort: str, timeout_seconds: float = 600.0
+                 ) -> Generator[tuple[list[str], float], ProcessResult, EngineInvocationResult]:
+        """Yield command data and parse replies. Only GoRuntime owns transport."""
         cmd = self.build_command(prompt=prompt, model=model, effort=effort)
         deadline = time.monotonic() + timeout_seconds
-        raw = call_runner(transport, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
+        raw = yield cmd, timeout_seconds
         counts = observed_events(raw.stdout)
         costs = {}
         session = actual = None
@@ -75,7 +72,7 @@ class OpenCodeCliAdapter:
                 lookup = [self._binary, "api", "--standalone", "--log-level", "none",
                           "session.message.list", "--param", "sessionID=" + session,
                           "--param", "type=assistant", "--param", "order=asc"]
-                page = call_runner(transport, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
+                page = yield lookup, min(30, remaining)
                 if page.exit_code or page.timed_out:
                     raise ValueError("native lookup incomplete")
                 steps = read_steps(page.stdout, session, ids, text, counts, costs)
