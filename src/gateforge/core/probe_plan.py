@@ -71,6 +71,16 @@ def _policy(slot):
     return policy
 
 
+def require_unused(db, serials, reason="SERIAL_USED"):
+    """All five purposes share a serial namespace, in both directions."""
+    for serial in serials:
+        used = db.execute(
+            "SELECT 1 FROM resolution_consumptions WHERE serial=? UNION ALL "
+            "SELECT 1 FROM probe_grants WHERE permit_serial=? OR limit_serial=? LIMIT 1",
+            (serial, serial, serial)).fetchone()
+        require(not used, reason)
+
+
 def eligible(db, grant, controller, previous):
     """Only this transaction's exact controller may exclude its own live row."""
     p = grant.plan
@@ -82,9 +92,7 @@ def eligible(db, grant, controller, previous):
     require(min(grant.limit.issued_at, grant.permit.issued_at) > anchor["committed_at"], "OLD_AUTHORITY")
     serials = (p.permit_serial, p.limit_serial)
     if not previous:
-        require(not db.execute("SELECT 1 FROM resolution_consumptions WHERE serial IN (?,?)", serials).fetchone()
-                and not db.execute("SELECT 1 FROM probe_grants WHERE permit_serial IN (?,?) OR limit_serial IN (?,?)",
-                                   serials*2).fetchone(), "SERIAL_USED")
+        require_unused(db, serials)
     peers = set()
     cap, owned, matched = p.cap, False, False
     rows = db.execute("""

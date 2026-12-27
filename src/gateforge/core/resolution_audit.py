@@ -29,7 +29,7 @@ def _seal_ref(db, operation):
     return digest(["sealed.v1", dict(resolution), [dict(g) for g in grants], facts])
 
 
-STAGES = ("REGISTERED", "PREPARED", "DISPATCHED", "PRIMARY", "HTTP", "RESULT", "APPLIED")
+STAGES = ("REGISTERED", "PREPARED", "DISPATCHED", "PRIMARY", "HTTP_READY", "HTTP", "RESULT", "APPLIED")
 
 
 def step_snapshot(db, rid):
@@ -50,7 +50,11 @@ def _chain(db, root):
     steps = {r["operation_ref"]: r for r in db.execute("SELECT * FROM probe_steps")}
     total = len(steps)
     last = {}
+    high_water = 0
     for n, row in enumerate(events, 1):
+        stamp = row["recorded_at"]
+        require(type(stamp) is int and stamp >= high_water, "CLOCK_ROLLBACK")
+        high_water = stamp
         require(tuple(row) == _event(previous, n, *tuple(row)[2:6]), "AUDIT_CONFLICT")
         op, kind = row["operation_ref"], row["kind"]
         proof = reference(row["proof_ref"])
@@ -67,7 +71,9 @@ def _chain(db, root):
             prior = last.get(rid)
             index = STAGES.index(prior["stage"])+1 if prior and prior["stage"] in STAGES else 0
             require((index < len(STAGES) and step["stage"] == STAGES[index] and (index or not prior))
-                    or (prior and prior["stage"] == "HTTP" and step["stage"] == "UNKNOWN"), "AUDIT_CONFLICT")
+                    or (prior and prior["stage"] in ("HTTP_READY", "HTTP") and step["stage"] == "UNKNOWN")
+                    or (prior and prior["stage"] == "HTTP_READY" and step["stage"] == "NOT_HANDED_OFF"),
+                    "AUDIT_CONFLICT")
             last[rid] = step
         elif kind == "PENDING_CONFIRM":
             require(states.get(op) in ("SEALED", "MIGRATED", "PROBE_STEP")
@@ -124,7 +130,7 @@ def sealed_index(db):
                 and row["sealed_epoch"] == row["original_epoch"]+1 and rid not in result, "AUDIT_CONFLICT")
         event = latest[row["operation_ref"]]
         result[rid] = {
-            "run_state": "SEALED", "resolution_state": row["decision"], "audit_state": event["kind"],
+            "custody": row["custody"], "run_state": "SEALED", "resolution_state": row["decision"], "audit_state": event["kind"],
             "audit_ref": event["event_ref"], "action": "SEALED", "may_redispatch": False,
             "capacity_released": False, "capacity_held": True,
             "hold_reason": "LIVE_GUARANTEE_UNVERIFIED" if event["kind"] == "CONFIRMED" else event["kind"],

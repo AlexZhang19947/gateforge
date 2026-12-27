@@ -26,8 +26,7 @@ from gateforge.ops.reconcile import reconcile_runs_readonly
 from gateforge.ops.resolution_lab import OfflineLedger
 from gateforge.ops.usage import usage_report
 from gateforge.routing.quota import check_capacity
-from resolution_fixtures import Authorities, Witness, paired, proposal
-from test_invocation_inspection import seed_ledger
+from resolution_fixtures import Authorities, Witness, historical, paired, proposal
 
 
 class ProbeTests(unittest.TestCase):
@@ -36,7 +35,7 @@ class ProbeTests(unittest.TestCase):
         self.lab = OfflineLedger(self.keys, self.control)
         self.addCleanup(self.lab.close)
         self.root = self.lab.fixture.db_path.parent
-        self.old = seed_ledger(self.root, cap=2)
+        self.old = historical(self.lab, cap=2)
         self.rid = self.old.run_id
         self.store = ControlPlaneStore(self.root / "state.db")
         self.now = int(time.time())
@@ -276,18 +275,7 @@ class ProbeTests(unittest.TestCase):
 
 
     def test_r38_unrelated_seal_survives_other_workspace_stop(self):
-        from legacy_probe import LegacyStore
-        from gateforge.core.model_invocation import Attempt
-        fixture = LegacyStore(self.lab.fixture.db_path)
-        route = fixture.get_run(self.rid)["routing_snapshot"]
-        route["frozen_slots"]["slot:coder"]["subscription_policy"].update(
-            runtime_id="independent", workspace_ref="e"*64)
-        other = fixture.create_run(run_id="probe_"+"e"*64, project_id="other",
-                                   repo_id="synthetic:probe", phase="IMPLEMENT",
-                                   track="standard", status="RUNNING", routing_snapshot=route)
-        sibling = Attempt.prepare(fixture, other, "slot:coder", {"binding":"e"*64}, lambda db:None)
-        sibling.advance("PREPARED","DISPATCHED")
-        sibling.advance("DISPATCHED","UNKNOWN")
+        sibling = historical(self.lab, project="other", workspace="e"*64, runtime="independent", cap=2)
         self.lab.migrate()
         req = proposal(self.lab.review(self.old.attempt_id), self.keys, custody="SEALED_NATIVE")
         self.anchor = self.lab.seal(req)["operation_ref"]
@@ -336,7 +324,7 @@ class ProbeTests(unittest.TestCase):
             with self.subTest(stage=stop):
                 lab = OfflineLedger(self.keys, Witness())
                 self.addCleanup(lab.close)
-                old = seed_ledger(lab.fixture.db_path.parent)
+                old = historical(lab)
                 lab.migrate()
                 anchor = lab.seal(proposal(lab.review(old.attempt_id), self.keys))["operation_ref"]
                 self.now += 2
@@ -525,7 +513,7 @@ class ProbeTests(unittest.TestCase):
                                     track="standard",status="RUNNING",routing_snapshot=route)
         attempt = Attempt.prepare(store,run,"slot:coder",{},lambda c: None)
         attempt.advance("PREPARED","DISPATCHED")
-        old = seed_ledger(root, cap=2)
+        old = historical(lab, cap=2)
         with closing(sqlite3.connect(store.db_path)) as conn:
             conn.execute("BEGIN")
             conn.execute("SELECT * FROM runs").fetchall()

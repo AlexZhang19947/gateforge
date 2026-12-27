@@ -24,6 +24,15 @@ class Target:
     start_ms: int
     end_ms: int
     target_ref: str
+    project_ref: str
+    binding: str
+    origin: str | None = None
+    native: str | None = None
+    session: str | None = None
+    view_ref: str | None = None
+    generation: int | None = None
+    provider: str | None = None
+    matches: int | None = None
 
 
 def target(db, key, root_ref, build_ref):
@@ -56,7 +65,8 @@ def target(db, key, root_ref, build_ref):
     start = number(checkpoint["started_ns"]) // 1_000_000
     end = start + number(checkpoint["wall_ms"])
     anchor = digest(["probe-target.v1", reference(root_ref), reference(build_ref), r, m, w, events])
-    return Target(rid, key, m["request_id"], r["owner_epoch"], start, end, anchor), slot
+    return Target(rid, key, m["request_id"], r["owner_epoch"], start, end, anchor,
+                  digest(r["project_id"]), checkpoint["input"]["binding"]), slot
 
 
 def _read_evidence(path):

@@ -384,3 +384,22 @@ request with one receipt. Only temporary fixtures run this protocol. If the
 test worker exits with unmerged SQLite WAL frames, static queries stop.
 Explicit recovery on the owned test ledger can reconcile an exact pending
 operation. It never resumes a request. No production database can be supplied.
+
+The lab reconstructs the original runtime from independent, contemporaneous
+evidence. Revision `c8dd102` used the runtime binding in its run ID. Revision
+`769f517` used the grant and included a fixed title in the binding. The two
+plugin snapshots under `tests/fixtures` are inert inputs from those revisions.
+A missing archive or ambiguous session keeps the hold. A single matching
+request still requires independent evidence of the outcome and coverage.
+
+Only v1 supports an explicit native snapshot for inspection. The v2 test ledger
+rejects arbitrary native paths, including for sibling attempts. After a
+`SEALED_NATIVE` disposition the lab can consult only a current, redacted view
+from the same custodian. The witness keeps a non-decreasing time floor even
+during revocation. All approval and limit serials share one namespace.
+
+`HTTP_READY` records preparation. Only independent evidence of a closed
+controller can record `NOT_HANDED_OFF`. An uncertain handoff or missing
+response leaves the attempt held as `UNKNOWN`. If the witness is unreachable,
+local negative evidence remains unconfirmed. Never retry a transport or
+clear an unmatched reservation to repair the audit.

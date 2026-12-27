@@ -15,7 +15,7 @@ from unittest.mock import patch
 from gateforge.cli import main
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.resolution import BLOCKED, NOT_SENT, RISK, TERMINAL, Refused
-from resolution_fixtures import manifest, proposal
+from resolution_fixtures import historical, manifest, proposal
 from test_invocation_inspection import native, seed_ledger
 
 
@@ -123,7 +123,7 @@ class ResolutionTests(unittest.TestCase):
         self.keys, self.witness = Authorities(), Witness()
         self.lab = OfflineLedger(self.keys, self.witness)
         self.addCleanup(self.lab.close)
-        self.attempt = seed_ledger(self.lab.fixture.db_path.parent)
+        self.attempt = historical(self.lab)
         self.key = self.attempt.attempt_id
         self.original = self.attempt.read()
 
@@ -148,7 +148,9 @@ class ResolutionTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_events").fetchone()[0], 6)
 
     def test_terminal_unknown_amount_is_not_risk(self):
-        request = self.prepare(TERMINAL)
+        attempt = historical(self.lab, project="terminal", workspace="e"*64, runtime="other", matches=1)
+        self.lab.migrate()
+        request = proposal(self.lab.review(attempt.attempt_id), self.keys, TERMINAL)
         result = self.lab.seal(request)
         self.assertEqual(result["decision"], TERMINAL)
         self.assertIsNone(result["incremental_cash_usd"])
@@ -229,9 +231,16 @@ class ResolutionTests(unittest.TestCase):
     def test_r06_expiry_and_rollback_in_transaction(self):
         req = self.prepare()
         now = req.approval.issued_at
-        with patch("gateforge.ops.resolution_lab.time.time", side_effect=[now, now, now+300]), \
+        original = self.lab._seal_tx
+        def expire(*args):
+            nonlocal now
+            original(*args)
+            now += 300
+
+        with patch("time.time", side_effect=lambda: now), patch.object(self.lab, "_seal_tx", side_effect=expire), \
              self.assertRaisesRegex(Refused, "APPROVAL_EXPIRED"):
             self.lab.seal(req)
+        self.assertIsNotNone(self.witness.pending)
         self.assertIsNone(self.lab.receipt(self.key))
 
     def test_generation_drift_fails_to_reserve(self):
@@ -343,7 +352,7 @@ class ResolutionTests(unittest.TestCase):
                 witness = Witness()
                 lab = OfflineLedger(self.keys,witness)
                 self.addCleanup(lab.close)
-                key = seed_ledger(lab.fixture.db_path.parent).attempt_id
+                key = historical(lab).attempt_id
                 lab.migrate()
                 req = proposal(lab.review(key),self.keys,RISK)
                 class Interrupted(sqlite3.Connection):
@@ -375,7 +384,9 @@ class ResolutionTests(unittest.TestCase):
     def test_r10_conflicting_submissions_can_commit_only_once(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
-        req = self.prepare()
+        target = historical(self.lab, project="contested", workspace="e"*64, runtime="other", matches=1)
+        self.lab.migrate()
+        req = proposal(self.lab.review(target.attempt_id), self.keys, send="AT_MOST_ONE")
         other = proposal(req.subject, self.keys, TERMINAL)
         barrier = Barrier(2)
 
@@ -392,7 +403,7 @@ class ResolutionTests(unittest.TestCase):
         with self.lab._transaction() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0],2)
-            self.assertEqual(db.execute("SELECT owner_epoch FROM runs").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT owner_epoch FROM runs WHERE run_id=?",(target.run_id,)).fetchone()[0],2)
 
     def test_seal_history_and_resources_immutable(self):
         req = self.prepare()
@@ -447,7 +458,7 @@ class ResolutionTests(unittest.TestCase):
         request = self.prepare()
         other = OfflineLedger(self.keys, Witness())
         self.addCleanup(other.close)
-        attempt = seed_ledger(other.fixture.db_path.parent)
+        attempt = historical(other)
         other.migrate()
         with self.assertRaises(Refused):
             other.seal(replace(request, subject=other.review(attempt.attempt_id)))
@@ -457,20 +468,7 @@ class ResolutionTests(unittest.TestCase):
             self.lab.seal(request)
 
     def add_sibling(self):
-        from gateforge.core.model_invocation import Attempt
-        run = self.lab.fixture.get_run(self.attempt.run_id)
-        route = run["routing_snapshot"]
-        route["frozen_slots"]["slot:coder"]["subscription_policy"].update(
-            workspace_ref="e"*64, runtime_id="other")
-        from legacy_probe import LegacyStore
-        fixture = LegacyStore(self.lab.fixture.db_path)
-        sibling = fixture.create_run(run_id="probe_"+"b"*64, project_id="second",
-                                             repo_id="synthetic:probe", phase="IMPLEMENT", track="standard",
-                                             status="RUNNING", routing_snapshot=route)
-        other = Attempt.prepare(fixture, sibling, "slot:coder", {"binding":"b"*64}, lambda c: None)
-        other.advance("PREPARED", "DISPATCHED")
-        other.advance("DISPATCHED", "UNKNOWN")
-        return other
+        return historical(self.lab, project="second", workspace="e"*64, runtime="other")
 
     def test_no_approval_reuse_across_attempts(self):
         other = self.add_sibling()

@@ -26,7 +26,7 @@ from gateforge.ops.resolution_lab import OfflineLedger
 from gateforge.ops.verify_and_pr import open_pr_with_wal
 from gateforge.routing.quota import check_unscoped_launch
 from gateforge.core.resolution import Refused
-from resolution_fixtures import Authorities, Witness, proposal
+from resolution_fixtures import Authorities, Witness, historical, proposal
 from test_invocation_inspection import seed_ledger
 
 
@@ -147,7 +147,7 @@ class BusinessGuards(unittest.TestCase):
             lab=OfflineLedger(keys,control)
             self.addCleanup(lab.close)
             root=lab.fixture.db_path.parent
-            a=seed_ledger(root)
+            a=historical(lab)
             holder=a.run_id+":drv:holder"
             if early:
                 _acquire_driver_lease(a.store,run_id=a.run_id,owner_epoch=1,driver_id=holder)
@@ -171,7 +171,7 @@ class BusinessGuards(unittest.TestCase):
         keys=Authorities()
         lab=OfflineLedger(keys,Witness())
         self.addCleanup(lab.close)
-        a=seed_ledger(lab.fixture.db_path.parent)
+        a=historical(lab)
         lab.migrate()
         lab.seal(proposal(lab.review(a.attempt_id),keys))
         with self.assertRaises(sqlite3.IntegrityError),lab._transaction(write=True) as db:
@@ -456,7 +456,7 @@ class BusinessGuards(unittest.TestCase):
         keys,control=Authorities(),Witness()
         lab=OfflineLedger(keys,control)
         self.addCleanup(lab.close)
-        a=seed_ledger(lab.fixture.db_path.parent)
+        a=historical(lab)
         lab.migrate()
         request=proposal(lab.review(a.attempt_id),keys)
         reserve=control.reserve

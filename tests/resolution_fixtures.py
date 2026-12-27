@@ -53,10 +53,55 @@ class Witness:
         self.committed = {}
         self.replies = {}
         self.used_sessions = set()
+        self.floors = {}
+        self.archive = {}
+        self.origins = {}
+        self.views = {}
+        self.ended = set()
+        self.sealed_views = {}
+
+    def pin(self, root, attempt, origin_ref, operation, custody):
+        key = (root, attempt)
+
+        def intact():
+            history = self.archive.get(key)
+            return (self.online and history is not None and history.ref == self.origins.get(key) == origin_ref
+                    and self.views.get(key) == history.view)
+        if custody == "SEALED_NATIVE":
+            with self.lock:
+                require(intact(), "ORIGIN_UNVERIFIED")
+                self.sealed_views[operation] = (key, self.views[key])
+        return intact
+
+    def origin(self, root, attempt):
+        with self.lock:
+            key = (root, attempt)
+            item = self.archive.get(key)
+            require(self.online and item and self.origins.get(key) == item.ref
+                    and self.views.get(key) == item.view, "ORIGIN_UNVERIFIED")
+            return item
+
+    def view(self, root, attempt):
+        with self.lock:
+            view = self.views.get((root, attempt))
+            require(self._intact() and view and view.generation == self.generation, "CUSTODY_LOST")
+            return view
+
+    def observe_time(self, root, stamp):
+        with self.lock:
+            require(self.online, "WITNESS_UNAVAILABLE")
+            floor = max(self.floors.get(root, 0), stamp)
+            self.floors[root] = floor
+            return floor
+
+    def _timely(self, root):
+        now = int(time.time())
+        return self.observe_time(root, now) == now
 
     @contextmanager
     def session(self, plan, controller, deadline):
         with self.lock:
+            require(self._timely(plan.root), "CLOCK_ROLLBACK")
             keys = {plan.native, plan.runtime, plan.permit_serial, plan.limit_serial}
             require(self._intact() and plan.anchor not in self.stops, "WITNESS_UNAVAILABLE")
             require(all(not keys.intersection(other[0]) for other in self.sessions.values()), "SCOPE_BUSY")
@@ -73,21 +118,26 @@ class Witness:
 
 
     def _held(self, controller, expected=None):
-        if controller not in self.sessions:
+        if controller not in self.sessions or controller in self.ended:
             return False
         _, plan, deadline, tick, started = self.sessions[controller]
-        return ((expected is None or expected == plan) and plan.anchor not in self.stops
+        if plan.anchor in self.sealed_views:
+            key, view = self.sealed_views[plan.anchor]
+            if (self.views.get(key) != view or not view.observed <= time.time() < view.expires
+                    or view.native == plan.native or (plan.account, plan.workspace) != (view.account, view.workspace)):
+                return False
+        return (self._timely(plan.root) and (expected is None or expected == plan) and plan.anchor not in self.stops
                 and self.generation == plan.generation and started <= time.time() < deadline
                 and 0 <= time.monotonic()-tick < deadline-started
                 and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary))
 
     def reserve_step(self, plan, controller, head, operation, stage, deadline, peers):
         # A local state transition cannot substitute for a missing handoff.
-        counts = {"REGISTERED":3, "PREPARED":3, "DISPATCHED":3, "PRIMARY":4, "HTTP":5,
+        counts = {"REGISTERED":3, "PREPARED":3, "DISPATCHED":3, "PRIMARY":4, "HTTP_READY":5, "HTTP":6,
                   "RESULT":8, "APPLIED":8, "UNKNOWN":6}
         with self.lock:
             previous = {"REGISTERED":None, "PREPARED":"REGISTERED", "DISPATCHED":"PREPARED",
-                        "PRIMARY":"DISPATCHED", "HTTP":"PRIMARY", "RESULT":"HTTP",
+                        "PRIMARY":"DISPATCHED", "HTTP_READY":"PRIMARY", "HTTP":"HTTP_READY", "RESULT":"HTTP",
                         "APPLIED":"RESULT", "UNKNOWN":"HTTP"}
             require(stage in previous and self.committed.get(controller) == previous[stage], "INVALID_STEP")
             trail = self.controllers.get(controller)
@@ -108,7 +158,7 @@ class Witness:
                     and time.time() < deadline, "CONTROL_LOST")
             require(all(self._held(peer) for peer in peers), "ORPHANED_PROBE")
             stages = {"METADATA":None, "CATALOG":None, "QUOTA":None, "FIXED_TITLE":"DISPATCHED",
-                      "PRIMARY":"PRIMARY", "HTTP":"HTTP", "READBACK":"HTTP", "REAPED":"HTTP"}
+                      "PRIMARY":"PRIMARY", "HTTP":"HTTP_READY", "READBACK":"HTTP", "REAPED":"HTTP"}
             require(purpose in stages and self.committed.get(controller) == stages[purpose], "WRONG_HANDOFF")
             scope = (plan.workspace, plan.account, plan.runtime, plan.binary)
             require(self.mappings.get(plan.native) == scope, "UNTRUSTED_NATIVE")
@@ -125,10 +175,20 @@ class Witness:
                                             "input":4, "output":1, "transport":ref, "plan":plan.ref, "native":plan.native}
             return ref
 
+    def close_transport(self, plan, controller):
+        with self.lock:
+            require(self.online and controller in self.sessions and self.sessions[controller][1] == plan,
+                    "WITNESS_UNAVAILABLE")
+            self.ended.add(controller)
+            trail = self.controllers.get(controller)
+            require(trail and trail[0] == plan.ref and trail[1][:5] ==
+                    ["METADATA","CATALOG","QUOTA","FIXED_TITLE","PRIMARY"], "CONTROL_LOST")
+            return "NOT_HANDED_OFF" if len(trail[1]) == 5 else "POSSIBLY_SENT"
+
     def responses(self, plan, controller, transport):
         with self.lock:
             row = self.replies.get(controller)
-            require(self._intact() and controller in self.sessions and row and row["transport"] == transport
+            require(self._intact() and self._held(controller,plan) and row and row["transport"] == transport
                     and row["plan"] == plan.ref and plan.anchor not in self.stops, "CONTROL_LOST")
             return (dict(row),)
 
@@ -168,6 +228,7 @@ class Witness:
             require(self.head is None or self._intact(), "GENERATION_MISMATCH")
             expected = 0 if self.head is None else self.generation
             require(self.pending is None and generation == expected, "GENERATION_MISMATCH")
+            require(self._timely(root), "CLOCK_ROLLBACK")
             self.reserved_generation = self.generation
             ticket = secrets.token_hex(32)
             self.pending = (root, ticket, operation)
@@ -180,7 +241,7 @@ class Witness:
         with self.lock:
             def valid():
                 step = self.transitions.get(operation)
-                return (self._intact() and self.pending == (root, ticket, operation)
+                return (self._intact() and self._timely(root) and self.pending == (root, ticket, operation)
                         and (not step or (self._held(step[0]) and all(self._held(peer) for peer in step[2])))
                         and generation == (0 if self.head is None else self.generation))
             require(valid(), "CUSTODY_LOST")
@@ -257,7 +318,9 @@ def manifest(target, start, end, *, decision=NOT_SENT, **changes):
 
 
 def proposal(subject, authorities, decision=NOT_SENT, **changes):
-    raw = manifest(subject.target_ref, subject.start_ms, subject.end_ms, decision=decision, **changes)
+    refs = dict(origin=subject.origin, session=subject.session, native=subject.native, isolation=subject.view_ref,
+                provider=subject.provider, generation=subject.generation)
+    raw = manifest(subject.target_ref, subject.start_ms, subject.end_ms, decision=decision, **{**refs, **changes})
     attestation = authorities.sign("ATTEST_EVIDENCE", digest(json.loads(raw)))
     draft = Submission(subject, decision, raw, attestation, attestation)
     review = draft.review_ref()
@@ -274,3 +337,51 @@ def paired(lab, keys, anchor, **changes):
     limit = keys.sign("LIMIT_PROOF", plan.ref, serial=plan.limit_serial)
     subject = digest([plan.ref, digest(limit.claims())])
     return PairedGrant(plan, keys.sign("NEW_PROBE", subject, serial=plan.permit_serial), limit)
+
+
+def historical(lab, *, revision=None, project="PRIVATE_MARKER", workspace="a"*64, runtime="synthetic", cap=1,
+               matches=0, neighbors=0):
+    """Create the historical facts before migration. Reproduce both original writers independently."""
+    from pathlib import Path
+    from gateforge.core.model_invocation import Attempt
+    from gateforge.core.probe_origin import C8, Candidate, CustodyView, Origin
+    from legacy_probe import LegacyStore
+
+    store = LegacyStore(lab.fixture.db_path)
+    account = "b"*64
+    policy = dict(account_ref=account, workspace_ref=workspace, runtime_id=runtime, max_in_flight=cap)
+    slot = dict(model="opencode-go/deepseek-v4.1-flash", provider_id="opencode-go",
+                model_id="deepseek-v4.1-flash", effort="high", subscription_policy=policy)
+    binary, directory = "/fixture/program", "/fixture/go/" + runtime
+    device, inode = 7, 1 + int(digest([project, runtime])[:10], 16)
+    binary_hash = digest("fixture-binary")
+    checked = int(time.time()) - 60
+    proof = dict(checked_at=checked, expires_at=checked+3600, account_ref=account, workspace_ref=workspace,
+                 auto_purchase=False, allow_paid_fallback=False, use_balance=False,
+                 project_id=project, binary_sha256=binary_hash)
+    rev = revision or C8
+    plugin = (Path(__file__).parent/"fixtures"/("go-plugin-"+rev[:7]+".txt")).read_text()
+    inputs = [slot, project, "probe", directory, (device, inode), binary, binary_hash, proof, plugin, "standalone"]
+    identity = digest(inputs if rev == C8 else inputs + ["GateForge"])
+    suffix = identity if rev == C8 else digest(["go-probe-v1", project, account, workspace, checked])
+    run = store.create_run(run_id="probe_"+suffix, project_id=project, repo_id="synthetic:probe",
+                           phase="IMPLEMENT", status="RUNNING", track="standard",
+                           routing_snapshot={"frozen_slots": {"slot:coder": slot}})
+    attempt = Attempt.prepare(store, run, "slot:coder", {"binding":identity}, lambda conn: None)
+    attempt.advance("PREPARED", "DISPATCHED")
+    attempt.advance("DISPATCHED", "UNKNOWN")
+    stamp = attempt.read()[1]["started_ns"]//1_000_000
+    session, snapshot = secrets.token_hex(32), secrets.token_hex(32)
+    observed = max(stamp//1000, int(time.time()))
+    view = CustodyView(lab._root_id, attempt.attempt_id, digest("custodian"), digest(["native.v1", device, inode]),
+                       session, snapshot, account, workspace, 1, observed, observed+300)
+    rows = tuple(Candidate(digest(["req", i]), session if i >= neighbors else digest(["other", i]),
+                           slot["model"], "high") for i in range(matches+neighbors))
+    claim = hashlib.sha256(rev.encode()).hexdigest() if rev == C8 else None
+    history = Origin(rev, claim, project, directory, device, inode, binary, binary_hash, json.dumps(proof), plugin,
+                     attempt.request_id, stamp, session, snapshot, 1, view, rows)
+    key = (lab._root_id, attempt.attempt_id)
+    lab._witness.archive[key] = history
+    lab._witness.origins[key] = history.ref
+    lab._witness.views[key] = view
+    return attempt

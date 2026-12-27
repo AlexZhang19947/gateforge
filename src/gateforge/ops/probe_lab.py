@@ -8,7 +8,7 @@ import time
 from gateforge.adapters.opencode_cli import GO_TITLE
 from gateforge.core.model_invocation import FENCE, digest
 from gateforge.core.probe_plan import PairedGrant, eligible
-from gateforge.core.resolution import reference, require
+from gateforge.core.resolution import Refused, reference, require
 from gateforge.core.resolution_audit import STAGES, _chain, _event, step_snapshot
 from gateforge.core.store import utc_now_iso
 from gateforge.ops.resolution_lab import OfflineLedger, _append
@@ -62,7 +62,7 @@ def _verified_response(plan, transport, replies):
 
 
 def _advance(db, p, stage, now, response):
-    if stage in ("PRIMARY", "HTTP"):
+    if stage in ("PRIMARY", "HTTP_READY", "HTTP", "NOT_HANDED_OFF"):
         return  # Distinct handoffs, not extra model invocations.
     before = {"DISPATCHED": "PREPARED", "RESULT": "DISPATCHED", "UNKNOWN": "DISPATCHED", "APPLIED": "RESULT"}
     row = db.execute("SELECT * FROM model_invocations WHERE run_id=?", (p.rid,)).fetchone()
@@ -96,6 +96,7 @@ class _Controller:
         require(type(lab) is OfflineLedger and type(grant) is PairedGrant)
         self.lab, self.grant = lab, grant
         self.controller = secrets.token_hex(32)
+        lab._observe_time()
         self.started, self.tick = time.time(), time.monotonic()
         self.deadline = grant.verify(lab, int(self.started))
         self.previous = None
@@ -114,7 +115,11 @@ class _Controller:
     def _head(self):
         with self.lab._transaction() as db:
             head, peers = self._state(db)
+            anchor = db.execute("SELECT attempt_id,custody FROM invocation_resolutions WHERE operation_ref=?",
+                                (self.grant.plan.anchor,)).fetchone()
         self.lab._check_head([head])
+        if anchor["custody"] == "SEALED_NATIVE":
+            self.lab.custody_view(anchor["attempt_id"])
         return head, peers
 
     def handoff(self, purpose):
@@ -122,7 +127,7 @@ class _Controller:
         # Receipt of permission and the simulated action are indivisible.
         with self.lab._step:
             expected = {"METADATA":None, "CATALOG":None, "QUOTA":None, "FIXED_TITLE":"DISPATCHED",
-                        "PRIMARY":"PRIMARY", "HTTP":"HTTP", "READBACK":"HTTP", "REAPED":"HTTP"}
+                        "PRIMARY":"PRIMARY", "HTTP":"HTTP_READY", "READBACK":"HTTP", "REAPED":"HTTP"}
             require(purpose in expected and self.previous == expected[purpose], "WRONG_HANDOFF")
             head, peers = self._head()
             self._fresh()
@@ -157,16 +162,60 @@ class _Controller:
                     _prepare(db, p, now)
                 else:
                     _advance(db, p, stage, now, self.response)
-                step = dict(operation_ref=op, run_id=p.rid, stage=stage, snapshot_ref=step_snapshot(db, p.rid))
-                db.execute("INSERT INTO probe_steps VALUES (:operation_ref,:run_id,:stage,:snapshot_ref)", step)
-                stamp = int(time.time())
-                event = _event(head["event_ref"], head["seq"]+1, op, "PROBE_STEP", digest(step), stamp)
-                _append(db, event)
-                _append(db, _event(event[-1], event[0]+1, op, "PENDING_CONFIRM", ticket, stamp))
-                _chain(db, p.root)
+                _record_step(db, p, stage, op, ticket, head, int(time.time()))
                 self._fresh()
             lab.confirm(op)
             self.previous = stage
+
+
+def _record_step(db, plan, stage, op, ticket, head, stamp):
+    step = dict(operation_ref=op, run_id=plan.rid, stage=stage, snapshot_ref=step_snapshot(db, plan.rid))
+    db.execute("INSERT INTO probe_steps VALUES (:operation_ref,:run_id,:stage,:snapshot_ref)", step)
+    event = _event(head["event_ref"], head["seq"]+1, op, "PROBE_STEP", digest(step), stamp)
+    _append(db, event)
+    _append(db, _event(event[-1], event[0]+1, op, "PENDING_CONFIRM", ticket, stamp))
+    _chain(db, plan.root)
+
+
+def _transport_failure(control):
+    """Record only negative facts. No fresh action, release or inferred response."""
+    lab, plan = control.lab, control.grant.plan
+    if control.previous not in ("HTTP_READY", "HTTP"):
+        return
+    with lab._step:
+        with lab._transaction() as db:
+            head = _chain(db, plan.root)[-1]
+            row = db.execute(
+                "SELECT s.stage,g.controller,e.kind FROM probe_grants g JOIN probe_steps s USING(run_id) "
+                "JOIN resolution_events e USING(operation_ref) WHERE g.run_id=? ORDER BY e.seq DESC LIMIT 1",
+                (plan.rid,)).fetchone()
+            # A lost acknowledgement already has its own durable recovery path.
+            if (not row or tuple(row) != (control.previous, control.controller, "CONFIRMED")
+                    or head["kind"] == "PENDING_CONFIRM"):
+                return
+        stage = "UNKNOWN"
+        try:
+            state = lab._witness.close_transport(plan, control.controller)
+            if state == "NOT_HANDED_OFF" and control.previous == "HTTP_READY" and not control.transport:
+                stage = state
+        except (OSError, Refused):
+            pass  # An unobserved handoff is never proof of zero sends.
+        op = digest(["transport-stop.v1", plan.ref, control.controller, stage, head["event_ref"]])
+        try:
+            ticket = reference(lab._witness.reserve(plan.root, head["event_ref"], op, plan.generation))
+        except (OSError, Refused):
+            ticket = None
+        # Without the independent reservation the new local head cannot be
+        # confirmed or authorize any action. Preserve the manual WAL in both cases.
+        transaction = (lab._protected_transaction(ticket, op, plan.generation) if ticket else
+                       lab._transaction(write=True))
+        with transaction as db:
+            require(_chain(db, plan.root)[-1] == head, "AUDIT_CONFLICT")
+            _advance(db, plan, stage, utc_now_iso(), None)
+            stamp = max(head["recorded_at"], int(time.time()))
+            _record_step(db, plan, stage, op, ticket or digest(["local-stop.v1", op]), head, stamp)
+        if ticket:
+            lab.confirm(op)
 
 
 def rehearse(lab: OfflineLedger, grant: PairedGrant, *, outcome="OK"):
@@ -175,7 +224,11 @@ def rehearse(lab: OfflineLedger, grant: PairedGrant, *, outcome="OK"):
     control = _Controller(lab, grant)
     control._head()
     with lab._witness.session(grant.plan, control.controller, control.deadline):
-        return _run(control, outcome)
+        try:
+            return _run(control, outcome)
+        except Exception:
+            _transport_failure(control)
+            raise
 
 
 def _run(control, outcome):
@@ -186,8 +239,10 @@ def _run(control, outcome):
         control.transition(stage)
         if stage == "DISPATCHED":
             control.handoff("FIXED_TITLE")
-        if stage in ("PRIMARY", "HTTP"):
+        if stage == "PRIMARY":
             control.handoff(stage)
+        if stage == "HTTP_READY":
+            control.handoff("HTTP")
         if stage == "HTTP":
             if outcome == "UNKNOWN":
                 control.transition("UNKNOWN")

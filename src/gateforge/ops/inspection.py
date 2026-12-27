@@ -194,7 +194,12 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
             if evidence is None:
                 return {**blocked, "reason": "ATTEMPT_NOT_FOUND"}
             slot, ledger = evidence
-            if ledger["ledger"]["probe_label"]:
+            # v2 has no trusted CLI mapping from arbitrary paths to custody.
+            # A sibling run, a renamed file or a legacy hint cannot establish ownership.
+            legacy = db.execute("PRAGMA user_version").fetchone()[0] == 1
+            if not legacy and native_snapshot is not None:
+                return {**blocked, "reason": "CUSTODIAN_VIEW_REQUIRED"}
+            if legacy and ledger["ledger"]["probe_label"]:
                 ledger["legacy_claim"] = _legacy_claim(state_root)
             native = {"status": "NOT_SUPPLIED", "claim": "UNKNOWN"}
             if native_snapshot is not None:

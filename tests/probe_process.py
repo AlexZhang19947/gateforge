@@ -16,14 +16,13 @@ from gateforge.core.resolution_audit import _chain
 from gateforge.core.snapshot import UnstableSnapshot
 from gateforge.ops.probe_lab import _Controller, rehearse
 from gateforge.ops.resolution_lab import OfflineLedger
-from resolution_fixtures import Authorities, Witness, paired, proposal
-from test_invocation_inspection import seed_ledger
+from resolution_fixtures import Authorities, Witness, historical, paired, proposal
 
 
 def fixture():
     keys = Authorities()
     lab = OfflineLedger(keys, Witness())
-    attempt = seed_ledger(lab.fixture.db_path.parent)
+    attempt = historical(lab)
     return lab, keys, attempt
 
 
