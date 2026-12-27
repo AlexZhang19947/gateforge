@@ -33,6 +33,7 @@ def seed_ledger(root, state="UNKNOWN", *, cap=1, verified=False):
         if verified:
             proof["verification"] = {
                 "source":"native_assistant_message", "identity_status":"VERIFIED", "verified":True,
+                "actual_model":slot["model"], "session_id":"ses_synthetic",
                 "completed":True, "invocation_id":attempt.attempt_id, "request_id":attempt.request_id,
                 "slot":"slot:coder", "track":"standard", "declared_model":slot["model"], "requested_variant":"high",
                 "native_steps":[{"model":slot["model_id"], "provider":"opencode-go", "variant":"high",
@@ -502,7 +503,8 @@ class InspectTests(unittest.TestCase):
         from gateforge.ops.orchestrator import resume_run_pipeline
         from gateforge.ops.usage import usage_report
         from gateforge.routing.quota import check_capacity, check_unscoped_launch
-        for mutation in ("valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal"):
+        for mutation in ("valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
+                         "wrong-model", "missing-session", "missing-message"):
             with self.subTest(mutation=mutation):
                 root = self.root / mutation
                 attempt = seed_ledger(root, "RESULT", verified=mutation != "no-proof")
@@ -512,7 +514,17 @@ class InspectTests(unittest.TestCase):
                     pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
                     require_no_blocking_wal=True)
                 with attempt.store.transaction() as db:
-                    if mutation == "running":
+                    if mutation in ("wrong-model", "missing-session", "missing-message"):
+                        ck = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
+                        v = ck["verification"]
+                        if mutation == "wrong-model":
+                            v["actual_model"] = "other"
+                        elif mutation == "missing-session":
+                            del v["session_id"]
+                        else:
+                            del v["native_steps"][0]["message_id"]
+                        db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(ck),))
+                    elif mutation == "running":
                         db.execute("UPDATE runs SET status='RUNNING'")
                     elif mutation == "epoch":
                         db.execute("UPDATE runs SET owner_epoch=2")

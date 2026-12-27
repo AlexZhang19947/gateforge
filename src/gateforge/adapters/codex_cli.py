@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
@@ -53,6 +54,9 @@ class CodexCliAdapter:
     ) -> None:
         self._runner = runner
         self._binary = executable or binary
+
+    def is_available(self) -> bool:
+        return self._runner is not None or shutil.which(self._binary) is not None
 
     def build_command(self, *, prompt: str, model: str, effort: str, read_only: bool = False) -> list[str]:
         cmd = [

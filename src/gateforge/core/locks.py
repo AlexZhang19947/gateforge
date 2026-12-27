@@ -38,16 +38,25 @@ class LegacyOwnershipConflictError(RuntimeError):
     """Raised when a PR/branch is still actively owned by the legacy autopilot."""
 
 
+def _owned(db, run_id: str, epoch: int, *, acquiring=False):
+    row = db.execute("SELECT owner_epoch,status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if not row or row["owner_epoch"] != epoch:
+        raise EpochConflictError("Stale resource owner")
+    if acquiring and row["status"] in ("CANCELLED", "SUPERSEDED", "COMPLETED", "TAKEN_OVER"):
+        raise EpochConflictError("Inactive resource owner")
+
+
 class DomainClaimRegistry:
     """Non-blocking soft domain claims for scheduling awareness during development."""
 
     def __init__(self, store: ControlPlaneStore) -> None:
         self.store = store
 
-    def claim(self, *, repo_id: str, domain_id: str, run_id: str) -> list[str]:
+    def claim(self, *, repo_id: str, domain_id: str, run_id: str, owner_epoch: int = 1) -> list[str]:
         """Record a soft domain claim and return any other runs currently claiming the same domain."""
         claim_key = f"{repo_id}:{domain_id}:{run_id}"
         with self.store.transaction(run_id=run_id) as conn:
+            _owned(conn, run_id, owner_epoch, acquiring=True)
             others = [
                 r["run_id"]
                 for r in conn.execute(
@@ -64,8 +73,9 @@ class DomainClaimRegistry:
             )
         return others
 
-    def release_all(self, run_id: str) -> None:
+    def release_all(self, run_id: str, *, owner_epoch: int = 1) -> None:
         with self.store.transaction(run_id=run_id) as conn:
+            _owned(conn, run_id, owner_epoch)
             conn.execute("DELETE FROM domain_claims WHERE run_id = ?", (run_id,))
 
     def list_claims(self, repo_id: str, domain_id: str) -> list[str]:
@@ -104,9 +114,7 @@ class OrderedLockManager:
         expires = now + ttl_seconds
 
         with self.store.transaction(run_id=run_id) as conn:
-            run_row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            if run_row is None or int(run_row["owner_epoch"]) != owner_epoch:
-                raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
+            _owned(conn, run_id, owner_epoch, acquiring=True)
 
             # Prune expired locks using monotonic clock.
             conn.execute("DELETE FROM locks WHERE expires_mono <= ? AND (lock_key=? OR owner_run_id=?)",
@@ -154,9 +162,10 @@ class OrderedLockManager:
             )
             return cur.rowcount == 1
 
-    def release_all_for_run(self, run_id: str) -> int:
+    def release_all_for_run(self, run_id: str, *, owner_epoch: int = 1) -> int:
         with self.store.transaction(run_id=run_id) as conn:
-            cur = conn.execute("DELETE FROM locks WHERE owner_run_id = ?", (run_id,))
+            _owned(conn, run_id, owner_epoch)
+            cur = conn.execute("DELETE FROM locks WHERE owner_run_id=? AND owner_epoch=?", (run_id,owner_epoch))
             return cur.rowcount
 
     def assert_locks_valid_in_tx(

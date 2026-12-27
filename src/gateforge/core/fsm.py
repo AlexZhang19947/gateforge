@@ -189,7 +189,8 @@ class RunStateMachine:
             task_contract,
         )
         for dom in task_contract.get("shared_domains", []):
-            self.claims.claim(repo_id=task_contract["repo_id"], domain_id=dom, run_id=run["run_id"])
+            self.claims.claim(repo_id=task_contract["repo_id"], domain_id=dom, run_id=run["run_id"],
+                              owner_epoch=run["owner_epoch"])
         return run
 
     def transition(

@@ -781,16 +781,20 @@ def open_pr_with_wal(
     key = f"pr_create:{repo_id}:{branch_name}"
 
     def before_write(conn: Any) -> None:
+        from gateforge.routing.quota import require_capacity
+        require_capacity(conn, None)
         guard_tx(conn, run, "MERGE", own_operation=key)
         verified = require_release(conn, run, head=request.get("head_sha"))
         if pre_dispatch_tx_check:
             pre_dispatch_tx_check(conn)
+            require_capacity(conn, None)
         for field in ("base_sha", "head_sha", "merge_tree_sha"):
             request[field] = verified[field]
 
     with store.transaction(run_id=run_id) as conn:
         before_write(conn)
     if run.get("worktree_path"):
+        check_unscoped_launch(st_root)
         wt = Path(run["worktree_path"])
         if _git_bytes(wt, ["rev-parse", "HEAD"]).decode().strip() != request["head_sha"]:
             raise VerifyGitError("PR head drift")

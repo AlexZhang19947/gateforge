@@ -85,6 +85,7 @@ def serialize_run(fn=None, *, role="slot:auditor", before_lock=None):
                 if row:
                     from gateforge.adapters.go_runtime import require_route_custody
                     require_route_custody({"routing_snapshot":json.loads(row[0])}, role)
+        state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:
@@ -201,6 +202,8 @@ class Attempt:
             role = conn.execute("SELECT role FROM model_invocations WHERE attempt_id=?", (self.attempt_id,)).fetchone()
             slot = json.loads(route[0]).get("frozen_slots", {}).get(role[0], {})
             policy = slot.get("subscription_policy")
+            if not policy:
+                require_capacity(conn, None)
             if policy:
                 require_capacity(conn, policy, preparing=self)
                 fields["allowance"] = {k: policy[k] for k in ("workspace_ref", "max_in_flight")}

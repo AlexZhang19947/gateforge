@@ -282,7 +282,9 @@ class ControlPlaneStore:
                 (run_id, project_id, repo_id, phase, status, track, task_kind, snap, branch_name, worktree_path, now, now),
             )
             self._append_event_tx(conn, run_id, 1, "RUN_CREATED", {"phase": phase, "status": status, "track": track})
-        return self.get_run(run_id)
+            # Return only the row observed in this transaction. A later owner
+            # must not lend its epoch to the caller by winning a second read.
+            return self.decode_runs(conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)))[0]
 
     def get_run(self, run_id: str) -> dict[str, Any]:
         with closing(self._connect()) as conn:
@@ -435,7 +437,9 @@ class ControlPlaneStore:
                     conn.execute("DELETE FROM domain_claims WHERE run_id=?", (run_id,))
             if event_type:
                 self._append_event_tx(conn, run_id, new_epoch, event_type, event_payload or {})
-        return self.get_run(run_id)
+            # Return only the row observed in this transaction. A later owner
+            # must not lend its epoch to the caller by winning a second read.
+            return self.decode_runs(conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)))[0]
 
     def assert_epoch(self, run_id: str, expected_epoch: int) -> None:
         with closing(self._connect()) as conn:

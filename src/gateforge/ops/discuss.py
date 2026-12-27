@@ -49,7 +49,8 @@ def write_rfc_artifact(*, artifact: dict[str, Any], state_root: Path) -> Path:
     if not rfc_id:
         raise ValueError("RFC artifact is missing rfc_id")
     path = _rfc_path(state_root, rfc_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    Path(state_root).mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     sanitized = _redact_artifact(artifact)
     path.write_text(json.dumps(sanitized, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     return path
@@ -566,7 +567,10 @@ def run_discuss(
     from gateforge.routing.quota import check_unscoped_launch
     state = Path(state_root)
     check_unscoped_launch(state)
-    state.mkdir(parents=True, exist_ok=True)
+    if verifier_mode == "crossproof":
+        from gateforge.adapters.crossproof import check_verifier
+        check_verifier(verifier_mode, crossproof_bin, crossproof_runner)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     cwd = Path(repo_path) if repo_path is not None else state
     prompt = _build_discuss_prompt(topic=topic, repo_path=repo_path)
 

@@ -139,8 +139,8 @@ class ExternalWAL:
         pre_dispatch_tx_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         """Record intent, enforce strict idempotency & state guards, claim dispatch right, and confirm."""
-        from gateforge.routing.quota import check_unscoped_launch, require_capacity
-        check_unscoped_launch(self.store.db_path.parent)
+        from gateforge.routing.quota import check_store_launch, require_capacity
+        check_store_launch(self.store)
         op = self.plan_and_record_intent(
             run_id=run_id,
             owner_epoch=owner_epoch,
@@ -176,7 +176,7 @@ class ExternalWAL:
             pre_commit_check=check_dispatch,
         )
         try:
-            check_unscoped_launch(self.store.db_path.parent)
+            check_store_launch(self.store)
             result = dispatch_fn(request)
         except Exception as exc:
             self._transition_state(
@@ -240,6 +240,8 @@ class ExternalWAL:
         serializes concurrent reconcile attempts per op via an exclusive lease lock
         re-verified before committing the terminal state.
         """
+        from gateforge.routing.quota import check_store_launch, require_capacity
+        check_store_launch(self.store)
         reconciled: list[dict[str, Any]] = []
         for op in self.list_pending_reconcile(run_id):
             op_id = int(op["op_id"])
@@ -253,6 +255,7 @@ class ExternalWAL:
             lease_expires_mono = lease_acquired_mono + reconcile_lease_seconds
 
             def _claim_reconcile_lock(conn: Any) -> None:
+                require_capacity(conn, None)
                 now_m = time.monotonic()
                 conn.execute("DELETE FROM locks WHERE lock_key = ? AND expires_mono <= ?", (lock_key, now_m))
                 existing = conn.execute("SELECT owner_run_id FROM locks WHERE lock_key = ?", (lock_key,)).fetchone()
@@ -294,6 +297,7 @@ class ExternalWAL:
                 pre_commit_check=_claim_reconcile_lock,
             )
             try:
+                check_store_launch(self.store)
                 outcome = probe_fn(op)
                 updated = self._transition_state(
                     op_id,

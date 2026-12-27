@@ -1,7 +1,7 @@
 """Offline invocation evidence. No grant, mutation, native client or provider access."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import json
 import hashlib
 import os
@@ -230,15 +230,8 @@ def _inventory_db(path, details):
         return
     # Only an ordinary ledger may use the portable business reader. Never
     # silently downgrade a protected snapshot to live access.
-    from gateforge.core.snapshot import ledger_path
-    from gateforge.core.store import ControlPlaneStore
-    with closing(ControlPlaneStore(ledger_path(path), read_only=True)._connect()) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1) or db.execute(
-                "SELECT 1 FROM runs WHERE substr(run_id,1,6)='probe_' OR repo_id='synthetic:probe' "
-                "OR status='SEALED' LIMIT 1").fetchone():
-            raise UnstableSnapshot
+    from gateforge.core.snapshot import portable_business_reader
+    with portable_business_reader(path) as db:
         yield db, {}
 
 

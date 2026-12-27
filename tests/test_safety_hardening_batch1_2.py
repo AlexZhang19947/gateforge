@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -335,7 +336,7 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
 
         # First valid switch succeeds and persists in SQLite routing_snapshot.
         updated, new_slot, rec = evaluate_and_record_pool_switch(
-            store=self.store,
+            store=self.store, prepared_adapter=Mock(spec=["invoke"]),
             run_id=run["run_id"],
             owner_epoch=ep,
             slot_name="slot:coder",

@@ -17,11 +17,14 @@ def probe_lock_count(db, rid):
 
 def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
     """The historical doctor only closed a verified single-step result."""
-    if not re.fullmatch(r"probe_[a-f0-9]{64}", rid):
+    if epoch != 1 or not re.fullmatch(r"probe_[a-f0-9]{64}", rid):
         return False
     run = conn.execute("SELECT repo_id,status,owner_epoch,phase,track,active_executor_pid,active_candidate_id,"
-                       "external_pr_number,worktree_path,branch_name FROM runs WHERE run_id=?", (rid,)).fetchone()
-    if not run or tuple(run) != ("synthetic:probe","COMPLETED",epoch,"IMPLEMENT","standard",None,None,None,None,None):
+                       "external_pr_number,worktree_path,branch_name,round,pre_handoff_retries,phase_results_json "
+                       "FROM runs WHERE run_id=?", (rid,)).fetchone()
+    if (not run or tuple(run)[:-1] != ("synthetic:probe","COMPLETED",epoch,"IMPLEMENT","standard",
+                                       None,None,None,None,None,0,0)
+            or json.loads(run[-1], object_pairs_hook=unique_fields) != {}):
         return False
     if (conn.execute("SELECT count(run_id) FROM model_invocations WHERE run_id=?", (rid,)).fetchone()[0] != 1
             or conn.execute("SELECT 1 FROM wal_ops WHERE run_id=?", (rid,)).fetchone()
@@ -32,6 +35,11 @@ def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
     events = [tuple(r) for r in conn.execute("SELECT owner_epoch,event_type FROM events "
                                            "WHERE run_id=? ORDER BY event_id", (rid,))]
     if events != [(epoch, kind) for kind in ("RUN_CREATED","MODEL_DISPATCHED","MODEL_RESULT","MODEL_APPLIED")]:
+        return False
+    created = conn.execute("SELECT payload_json FROM events WHERE run_id=? AND event_type='RUN_CREATED'",
+                           (rid,)).fetchone()
+    if json.loads(created[0], object_pairs_hook=unique_fields) != {
+            "phase":"IMPLEMENT", "track":"standard", "status":"RUNNING"}:
         return False
     proof = ck["verification"]
     policy = slot["subscription_policy"]
@@ -52,15 +60,23 @@ def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
         return bool(grant and grant[0] == binding and len(receipts) == 1
                     and receipts[0][0] == "simulated_probe"
                     and json.loads(receipts[0][1], object_pairs_hook=unique_fields)["attempt_ref"] == digest(aid))
+    from gateforge.adapters.base import EngineInvocationResult
+    from gateforge.adapters.opencode_runtime import validate_steps
     runtime = proof["runtime"]
     steps = proof["native_steps"]
+    if not isinstance(steps, list) or len(steps) != 1:
+        return False
+    for identity in (proof["session_id"], steps[0]["message_id"]):
+        if not isinstance(identity, str) or not identity.strip():
+            return False
+    result = EngineInvocationResult(0, "", "", proof["declared_model"], proof["actual_model"],
+                                    session_id=proof["session_id"], native_steps=tuple(steps))
     return (proof["source"] == "native_assistant_message" and proof["slot"] == role
             and proof["track"] == "standard" and runtime["mode"] == "probe"
             and runtime["service"] == "standalone" and runtime["binding"] == binding
             and all(runtime[k] == policy[k] for k in ("account_ref","workspace_ref"))
-            and isinstance(steps, list) and len(steps) == 1
             and steps[0]["model"] == slot["model_id"] and steps[0]["provider"] == "opencode-go"
-            and steps[0]["variant"] == slot["effort"] and steps[0]["finish"] == "stop"
+            and validate_steps(result, slot["model"], slot["effort"]) == "VERIFIED"
             and not conn.execute("SELECT 1 FROM receipts WHERE run_id=?", (rid,)).fetchone())
 
 

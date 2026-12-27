@@ -54,7 +54,7 @@ class BusinessGuards(unittest.TestCase):
         if epoch == 2:
             store.update_run_cas("business",1,increment_epoch=True)
         fsm = RunStateMachine(store)
-        fsm.claims.claim(repo_id="github:org/sample",domain_id="test",run_id="business")
+        fsm.claims.claim(repo_id="github:org/sample",domain_id="test",run_id="business",owner_epoch=epoch)
         fsm.locks.acquire(lock_key="unit",lock_level=1,run_id="business",owner_epoch=epoch)
         _acquire_driver_lease(store,run_id="business",owner_epoch=epoch,driver_id="business:drv:owner")
         self.assertEqual(self.resources(store),(2,1))
@@ -136,7 +136,8 @@ class BusinessGuards(unittest.TestCase):
             view = reconcile_runs_readonly(state_root=self.root,pid_alive_fn=lambda _:False,
                                          worktree_inspector=lambda _:{},
                                          external_probe_fn=lambda r,_:seen.append(r["run_id"]))
-        self.assertEqual(seen,["business"])
+        self.assertEqual(seen,[])
+        self.assertEqual(view["scope"], "STATIC_ONLY")
         self.assertNotIn("PRIVATE_MARKER",str(view))
         self.assertEqual(reconcile_runs_readonly(state_root=self.root)["scope"],"STATIC_ONLY")
 
@@ -284,3 +285,180 @@ class BusinessGuards(unittest.TestCase):
                 probe_index(self.root)
             with self.assertRaises(TransitionError):
                 check_unscoped_launch(self.root)
+
+    def test_no_recovery_claim_or_callback_in_a_mixed_root(self):
+        from gateforge.ops.orchestrator import resume_run_pipeline
+        store=self.business()
+        wal=ExternalWAL(store)
+        wal.plan_and_record_intent(run_id="business", owner_epoch=1, op_type="pr_create",
+                                   idempotency_key="example",request={})
+        seed_ledger(self.root)
+        callback=Mock(side_effect=AssertionError("external reconciliation"))
+        for fn in (
+            lambda:resume_run_pipeline(state_root=self.root,run_id="business",probe_fn=callback),
+            lambda:wal.reconcile_pending(run_id="business",owner_epoch=1,probe_fn=callback),
+        ):
+            with self.assertRaisesRegex(TransitionError,"GO_ALLOWANCE_UNRESOLVED"):
+                fn()
+            self.assertEqual(wal.get_op_by_key("example")["state"],"INTENT_RECORDED")
+            self.assertEqual(self.resources(store),(0,0))
+        callback.assert_not_called()
+
+    @unittest.skipUnless(os.name=="posix","POSIX directory permissions")
+    def test_first_delivery_and_rfc_create_private_roots(self):
+        from test_batch3_drive_and_crossproof import _setup_workspace, _StubCoderAdapter
+        from gateforge.ops.orchestrator import run_delivery_pipeline
+        from gateforge.ops.discuss import write_rfc_artifact
+        _,cfg,state,_,_=_setup_workspace(self.root.parent)
+        self.assertFalse(state.exists())
+        old=os.umask(0o002)
+        try:
+            result=run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="synthetic",state_root=state,
+                                         config_root=cfg,adapter_override=_StubCoderAdapter(),local_check_commands=[])
+            second=state.with_name("rfc-state")
+            write_rfc_artifact(artifact={"rfc_id":"test"},state_root=second)
+        finally:
+            os.umask(old)
+        self.assertTrue(result["ok"])
+        for root in (state,second):
+            self.assertEqual(root.stat().st_mode & 0o077,0)
+            check_unscoped_launch(root)
+        self.assertEqual(probe_index(state),({},1))
+
+    def test_claim_and_batch_release_require_current_controller(self):
+        fsm = self.own(2)
+        for stale in (lambda: fsm.claims.release_all("business",owner_epoch=1),
+                      lambda: fsm.locks.release_all_for_run("business",owner_epoch=1)):
+            with self.assertRaises(EpochConflictError):
+                stale()
+            self.assertEqual(self.resources(fsm.store),(2,1))
+        fsm.abort("business",2)
+        for epoch in (2,3):
+            with self.assertRaises(EpochConflictError):
+                fsm.claims.claim(repo_id="github:org/sample",domain_id="test",run_id="business",owner_epoch=epoch)
+        self.assertEqual(self.resources(fsm.store),(0,0))
+
+    def test_reservation_cannot_adopt_changed_run_during_worktree_setup(self):
+        from test_batch3_drive_and_crossproof import _setup_workspace
+        from gateforge.ops.orchestrator import run_delivery_pipeline
+        _,cfg,_,_,_=_setup_workspace(self.root.parent)
+        for change in (dict(status="WAITING_HUMAN"),dict(branch_name="elsewhere"),
+                       dict(worktree_path="elsewhere"),dict(routing_snapshot={}),
+                       dict(status="TAKEN_OVER",increment_epoch=True)):
+            rid="race_"+next(iter(change))+str(len(change))
+            def change_pending(**kw):
+                ControlPlaneStore(self.db).update_run_cas(rid,1,**change)
+                return "a"*40
+            invoke=Mock(side_effect=AssertionError)
+            with self.subTest(change=change), patch("gateforge.ops.orchestrator.create_isolated_worktree",
+                    side_effect=change_pending), patch("gateforge.ops.orchestrator.claim_github_issue",invoke), \
+                    self.assertRaises((TransitionError,EpochConflictError)):
+                run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="test",run_id=rid,
+                                      config_root=cfg,state_root=self.root,gh_issue=1,adapter_override=invoke)
+            self.assertFalse(invoke.mock_calls)
+            events = ControlPlaneStore(self.db).list_events(rid)
+            self.assertNotIn("IMPLEMENT_STARTED",[e["event_type"] for e in events])
+
+    def test_empty_filter_without_database_is_rejected(self):
+        with self.assertRaisesRegex(TransitionError,"PROJECT_REQUIRED"):
+            reconcile_runs_readonly(state_root=self.root,project_id="  ")
+        self.assertFalse(self.root.exists())
+
+    def test_issue_preview_stops_between_client_calls(self):
+        self.business()
+        client=Mock()
+        client.get_issue.side_effect=lambda *args:seed_ledger(self.root)
+        with self.assertRaisesRegex(TransitionError,"GO_ALLOWANCE_UNRESOLVED"):
+            check_issue_claim_status(repo_id="github:org/sample",issue_number=1,state_root=self.root,client=client)
+        client.get_authenticated_login.assert_not_called()
+
+    def test_pr_dispatch_stops_if_scope_changes_after_branch_read(self):
+        from gateforge.cli import _build_pr_dispatch_fn
+        self.business()
+        def after(*args):
+            seed_ledger(self.root)
+            return "a"*40
+        client=Mock()
+        client.branch_sha.side_effect=after
+        fn=_build_pr_dispatch_fn(state_root=self.root,run_id="business")
+        with patch("gateforge.cli.resolve_github_token",return_value="synthetic"), \
+             patch("gateforge.cli.GitHubClient",return_value=client), self.assertRaises(TransitionError):
+            fn({"repo_id":"github:org/sample","branch_name":"topic","head_sha":"a"*40})
+        client.find_pr_by_head.assert_not_called()
+        client.create_pull_request.assert_not_called()
+
+    def test_external_wal_checks_actual_database_filename(self):
+        store=self.business()
+        seed_ledger(self.root)
+        self.db.rename(self.root/"custom.db")
+        store=ControlPlaneStore(self.root/"custom.db")
+        callback=Mock()
+        with self.assertRaises(TransitionError):
+            ExternalWAL(store).execute_with_wal(run_id="business",owner_epoch=1,op_type="pr_create",
+                                                idempotency_key="test",request={},dispatch_fn=callback)
+        callback.assert_not_called()
+        self.assertFalse(self.db.exists())
+
+    def test_no_scope_exemption_for_conflicting_alias_or_partial_policy(self):
+        from gateforge.routing.quota import independent_slot
+        slot=dict(provider="codex",engine="cli",model="demo",effort="high")
+        self.assertTrue(independent_slot(slot))
+        for mutation in (dict(adapter="orca_host"),dict(model_id="other"),dict(variant="low"),
+                         dict(billing_policy={}),dict(permission_profile="demo"),dict(provider_id="opencode-go")):
+            self.assertFalse(independent_slot({**slot,**mutation}))
+
+    def test_fallback_requires_an_available_executor_before_commit(self):
+        from gateforge.routing.policy import PoolSwitchDeniedError, evaluate_and_record_pool_switch
+        from gateforge.adapters.orca_host import OrcaHostAdapter
+        fallback=dict(pool="backup",provider="orca",engine="cli",model="demo",effort="high")
+        store=self.business(slot=dict(pool="primary",provider="openai",model="demo",fallback_pools=[fallback]))
+        old=store.get_run("business")["routing_snapshot"]
+        for adapter in (None, OrcaHostAdapter(which_fn=lambda _:None), object()):
+            with patch("gateforge.routing.policy.shutil.which",return_value=None), self.assertRaises(PoolSwitchDeniedError):
+                evaluate_and_record_pool_switch(store=store,run_id="business",owner_epoch=1,slot_name="slot:coder",
+                    phase="IMPLEMENT",candidate_id=None,failure_reason="timeout",original_executor_stopped=True,
+                    partial_changed_files=[],prepared_adapter=adapter)
+            self.assertEqual(store.get_run("business")["routing_snapshot"],old)
+
+    @unittest.skipUnless(os.name=="posix","POSIX directory permissions")
+    def test_shadow_report_new_state_private(self):
+        from gateforge.ops.shadow_eval import write_shadow_report
+        old=os.umask(0o002)
+        try:
+            write_shadow_report({"head_sha":"a"*40},self.root)
+            self.business()
+        finally:
+            os.umask(old)
+        self.assertEqual(self.root.stat().st_mode&0o077,0)
+        check_unscoped_launch(self.root)
+
+    def test_unresolved_probe_arriving_before_dispatch_stops_ordinary_callback(self):
+        store=self.business(slot={"provider":"openai","adapter":"codex_cli","model":"demo"})
+        a=Attempt.prepare(store,store.get_run("business"),"slot:coder",{},lambda _:None)
+        seed_ledger(self.root)
+        callback=Mock()
+        with self.assertRaisesRegex(TransitionError,"GO_ALLOWANCE_UNRESOLVED"):
+            a.dispatch(callback)
+        callback.assert_not_called()
+        self.assertEqual(a.read()[0],"PREPARED")
+
+    def test_driver_lease_between_reservation_and_write_preserves_evidence(self):
+        keys,control=Authorities(),Witness()
+        lab=OfflineLedger(keys,control)
+        self.addCleanup(lab.close)
+        a=seed_ledger(lab.fixture.db_path.parent)
+        lab.migrate()
+        request=proposal(lab.review(a.attempt_id),keys)
+        reserve=control.reserve
+        def race(*args):
+            ticket=reserve(*args)
+            with lab._transaction(write=True) as db:
+                db.execute("INSERT INTO locks VALUES (?,1,?,1,1,2)",("drive:"+a.run_id,a.run_id+":drv:late"))
+            return ticket
+        with patch.object(control,"reserve",side_effect=race), self.assertRaisesRegex(Refused,"INELIGIBLE"):
+            lab.seal(request)
+        self.assertIsNotNone(control.pending)
+        with lab._transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM locks").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0],0)

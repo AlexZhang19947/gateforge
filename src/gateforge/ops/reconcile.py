@@ -168,6 +168,10 @@ def reconcile_runs_readonly(
     external_probe_fn: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Perform pure read-only reconciliation of RUNNING runs in state.db."""
+    from gateforge.core.fsm import TransitionError
+    from gateforge.routing.quota import check_unscoped_preview
+    if project_id is not None and not project_id.strip():
+        raise TransitionError("PROJECT_REQUIRED")
     db_path = Path(state_root) / "state.db"
     if not db_path.exists():
         return {
@@ -198,8 +202,17 @@ def reconcile_runs_readonly(
             continue
         running_count += 1
         run_id = str(run["run_id"])
+        # Recheck at callback boundaries. Never read another inventory or
+        # hand a newly protected scope to a Git/PID/remote callback.
+        try:
+            check_unscoped_preview(db_path.parent)
+        except TransitionError:
+            return {"read_only": True, "side_effects":"none", "db_exists":True, "total_runs":count,
+                    "running_runs":sum(r["status"] == "RUNNING" for r in runs),
+                    "scope":"STATIC_ONLY", "orphan_candidates":[], "runs":runs}
         pid = run.get("active_executor_pid")
         pid_alive = bool(pid_alive_fn(pid))
+        check_unscoped_preview(db_path.parent)
         worktree = worktree_inspector(run.get("worktree_path"))
         pending_wal, manual_wal, receipts, model = facts[run_id]
 
@@ -214,6 +227,8 @@ def reconcile_runs_readonly(
                     last_timed_out = payload.get("timed_out")
                 break
 
+        if external_probe_fn is not None:
+            check_unscoped_preview(db_path.parent)
         external_state = external_probe_fn(run, receipts) if external_probe_fn is not None else None
         classification, recommendation = _classify_running_run(
             run=run,

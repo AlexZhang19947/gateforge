@@ -107,7 +107,11 @@ class QuotaManager:
 
 def independent_slot(slot):
     from gateforge.routing.identity import resolve_adapter
-    if slot.get("subscription_policy") is not None or not slot.get("model"):
+    from gateforge.routing.policy import UNSUPPORTED_POLICIES
+    model = slot.get("model")
+    if (not isinstance(model, str) or not model.strip() or any(k in slot for k in UNSUPPORTED_POLICIES)
+            or slot.get("variant",slot.get("effort")) != slot.get("effort")
+            or slot.get("model_id", model.split("/",1)[-1].split("#")[0]) != model.split("/",1)[-1].split("#")[0]):
         return False
     try:
         return resolve_adapter(slot) in ("codex_cli", "orca_host")
@@ -212,7 +216,17 @@ def check_unscoped_preview(state_root):
     if not path.exists() and not path.is_symlink():
         return
     try:
-        with ledger_snapshot(path) as (db, _):
+        with ledger_snapshot(path, legacy=True) as (db, _):
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                if (db.execute("SELECT 1 FROM runs WHERE repo_id='synthetic:probe' OR run_id GLOB 'probe_*'").fetchone()
+                        or db.execute("SELECT 1 FROM wal_ops WHERE op_type='model_invocation_v1'").fetchone()):
+                    raise TransitionError("GO_SCOPE_UNVERIFIED")
+                try:
+                    db.execute("SELECT attempt_id FROM model_invocations LIMIT 0")
+                except sqlite3.OperationalError as exc:
+                    if str(exc) == "no such table: model_invocations":
+                        return
+                raise TransitionError("GO_SCOPE_UNVERIFIED")
             require_capacity(db, None)
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
         raise TransitionError("GO_SCOPE_UNVERIFIED") from None
@@ -223,19 +237,31 @@ def check_unscoped_launch(state_root):
     check_capacity(state_root, None)
 
 
+def check_store_launch(store):
+    _check_path(store.db_path, None, owner=None, allow_missing=False)
+
+
 def check_capacity(state_root, policy: dict | None, *, owner=None) -> None:
+    _check_path(state_root / "state.db", policy, owner=owner, allow_missing=owner is None)
+
+
+def _check_path(path, policy, *, owner, allow_missing):
+
     import sqlite3
     from gateforge.core.fsm import TransitionError
-    from gateforge.core.snapshot import ledger_path
+    import os
+    from gateforge.core.snapshot import ledger_path, portable_business_reader
 
-    path = state_root / "state.db"
-    if not path.exists() and not path.is_symlink() and owner is None:
+    if not path.exists() and not path.is_symlink() and allow_missing:
         return
     try:
         path = ledger_path(path)
-        with closing(ControlPlaneStore(path, read_only=True)._connect()) as conn:
-            conn.execute("PRAGMA trusted_schema=OFF")
-            conn.execute("BEGIN")
+        posix = os.name == "posix"
+        reader = closing(ControlPlaneStore(path, read_only=True)._connect()) if posix else portable_business_reader(path)
+        with reader as conn:
+            if posix:
+                conn.execute("PRAGMA trusted_schema=OFF")
+                conn.execute("BEGIN")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == 0 and external_legacy_only(conn, policy):
                 return  # Existing v0 migration creates the legacy manual fence.

@@ -27,7 +27,8 @@ def _register(db, grant, controller, now):
                "updated_at) VALUES (?,?,'synthetic:probe','IMPLEMENT','RUNNING','standard',?,?,?)",
                (p.rid, p.project, route, now, now))
     db.execute("INSERT INTO events(run_id,owner_epoch,event_type,payload_json,created_at) "
-               "VALUES (?,1,'RUN_CREATED','{}',?)", (p.rid, now))
+               "VALUES (?,1,'RUN_CREATED',?,?)",
+               (p.rid, json.dumps({"phase":"IMPLEMENT","track":"standard","status":"RUNNING"}), now))
     db.execute("INSERT INTO probe_grants VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                (p.rid, p.anchor, p.ref, digest(grant.permit.claims()), digest(grant.limit.claims()),
                 p.permit_serial, p.limit_serial, p.workspace, p.account, p.native, p.runtime,

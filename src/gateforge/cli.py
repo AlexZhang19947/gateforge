@@ -188,6 +188,7 @@ def _resolve_open_pr_base_branch(
 
 def _build_pr_dispatch_fn(
     *,
+    state_root: Path,
     run_id: str,
     title: str | None = None,
     body: str | None = None,
@@ -196,6 +197,8 @@ def _build_pr_dispatch_fn(
     """Build a stdlib-only GitHub PR dispatcher; credentials are read lazily at dispatch time."""
 
     def dispatch(request: dict[str, Any]) -> dict[str, Any]:
+        from gateforge.routing.quota import check_unscoped_launch
+        check_unscoped_launch(state_root)
         token = resolve_github_token()
         if not token:
             raise RuntimeError("open-pr --execute requires GITHUB_TOKEN, GH_TOKEN, or `gh auth login`")
@@ -210,6 +213,7 @@ def _build_pr_dispatch_fn(
         repo = repo.strip()
         branch = str(request.get("branch_name") or request.get("branch") or "")
         base = str(request.get("base_branch") or "main")
+        check_unscoped_launch(state_root)
         client = GitHubClient(token=token)
         expected = request.get("head_sha")
         if not expected or client.branch_sha(owner, repo, branch) != expected:
@@ -221,6 +225,7 @@ def _build_pr_dispatch_fn(
                 raise RuntimeError("PR head, base or state drift")
             return pr
 
+        check_unscoped_launch(state_root)
         existing = client.find_pr_by_head(owner, repo, branch)
         if existing is not None:
             return validate_pr(existing)
@@ -229,6 +234,7 @@ def _build_pr_dispatch_fn(
         if gh_issue is not None:
             default_body = f"Refs #{gh_issue}\n\n{default_body}"
         pr_body = body or default_body
+        check_unscoped_launch(state_root)
         return validate_pr(client.create_pull_request(
             owner,
             repo,
@@ -741,7 +747,7 @@ def _main(argv: list[str] | None = None) -> int:
                 return 1
         try:
             pr_dispatch = (
-                _build_pr_dispatch_fn(run_id=args.run_id)
+                _build_pr_dispatch_fn(state_root=state_root, run_id=args.run_id)
                 if (not args.dry_run and args.until in {"pr", "merge", "staging", "done"})
                 else None
             )
@@ -948,6 +954,7 @@ def _main(argv: list[str] | None = None) -> int:
                 if isinstance(last_payload, dict) and last_payload.get("issue_number"):
                     linked_issue = int(last_payload["issue_number"])
             dispatch = _build_pr_dispatch_fn(
+                state_root=state_root,
                 run_id=args.run_id,
                 title=args.title,
                 body=args.body,

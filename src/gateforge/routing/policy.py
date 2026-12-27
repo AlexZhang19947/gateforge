@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 import re
+import shutil
 
 from gateforge.routing.identity import resolve_adapter
 from gateforge.core.redactor import redact_obj
@@ -292,6 +293,7 @@ def evaluate_and_record_pool_switch(
     original_executor_stopped: bool,
     partial_changed_files: list[str] | None,
     expected_slot: dict[str, Any] | None = None,
+    prepared_adapter: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Enforce persistent, non-resettable bounded pool switching (max 1 per run/candidate/phase)."""
     norm_reason = str(failure_reason or "").strip().lower()
@@ -305,6 +307,20 @@ def evaluate_and_record_pool_switch(
         raise PoolSwitchDeniedError("Automatic pool switch requires confirmed stop of original executor")
     if partial_changed_files is None:
         raise PoolSwitchDeniedError("Automatic pool switch requires inventoried partial_changed_files")
+
+    if expected_slot is None:
+        expected_slot = select_fallback(store.business_run(run_id)["routing_snapshot"], slot_name)
+    if prepared_adapter is None:
+        kind = resolve_adapter(expected_slot)
+        program = {"codex_cli":"codex","orca_host":"orca"}.get(kind)
+        if not program or not shutil.which(program):
+            raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
+    else:
+        available = getattr(prepared_adapter, "is_available", None)
+        if callable(available) and available() is not True:
+            raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
+        if not any(callable(getattr(prepared_adapter, method, None)) for method in ("invoke", "launch_agent")):
+            raise PoolSwitchDeniedError("FALLBACK_EXECUTOR_UNAVAILABLE")
 
     with store.transaction(run_id=run_id) as conn:
         row = conn.execute(
@@ -342,7 +358,7 @@ def evaluate_and_record_pool_switch(
 
         frozen_slots = snapshot.get("frozen_slots") or {}
         new_slot_cfg = select_fallback(snapshot, slot_name)
-        if expected_slot is not None and expected_slot != new_slot_cfg:
+        if expected_slot != new_slot_cfg:
             raise PoolSwitchDeniedError("Frozen fallback changed before commit")
         slot_cfg = frozen_slots[slot_name]
         from_pool = str(slot_cfg.get("pool") or "")

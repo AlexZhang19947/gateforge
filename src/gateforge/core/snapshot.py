@@ -33,6 +33,44 @@ def ledger_path(path: Path) -> Path:
     return path
 
 
+@contextmanager
+def portable_business_reader(path: Path):
+    """Accept a stable business-only view, without opening a writable WAL index."""
+    def stamps():
+        files = {}
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            target = Path(str(path) + suffix)
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                if not suffix:
+                    raise
+                continue
+            ledger_path(target)
+            if suffix in ("-wal", "-journal") and info.st_size:
+                raise UnstableSnapshot
+            files[suffix] = _stamp(info)
+        return files
+
+    path = ledger_path(path)
+    before = stamps()
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True, timeout=0)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("BEGIN")
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1) or db.execute(
+                "SELECT 1 FROM runs WHERE substr(run_id,1,6)='probe_' OR repo_id='synthetic:probe' "
+                "OR status='SEALED' LIMIT 1").fetchone():
+            raise UnstableSnapshot
+        if stamps() != before:
+            raise UnstableSnapshot
+        yield db
+        if stamps() != before:
+            raise UnstableSnapshot
+
+
 def local_file(path: Path, *, private: bool = False) -> Path:
     """Reject remapping via parent links, including components hidden by '..'."""
     if ".." in path.parts:

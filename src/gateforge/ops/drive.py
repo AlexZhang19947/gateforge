@@ -792,6 +792,13 @@ def drive_run_pipeline(
     owner_epoch = int(initial_run["owner_epoch"])
     profile, profile_error = _load_profile_strict(str(initial_run.get("project_id") or ""), cfg_root)
 
+    if _PHASE_ORDER.get(initial_run["phase"], 0) <= _PHASE_ORDER["VERIFY"] <= target_order:
+        from gateforge.adapters.crossproof import check_verifier
+        tier, risk = _resolve_run_tier_risk(store, run_id, initial_run)
+        selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier, risk=risk,
+                                             cli_verifier=verifier, cli_bin=crossproof_bin)
+        check_verifier(selected["verifier"], selected["bin"], crossproof_runner)
+
     driver_id = f"{run_id}:drv:{uuid.uuid4().hex[:12]}"
     try:
         lease_key = _acquire_driver_lease(
@@ -1023,6 +1030,7 @@ def drive_run_pipeline(
                         eff_ci_code: int | None
                         eff_ci_log: str
                         if ci_runner is not None:
+                            check_unscoped_launch(st_root)
                             eff_ci_code, eff_ci_log = ci_runner(eff_repo)
                         elif ci_exit_code is not None:
                             # Bind static ci_exit_code strictly to one candidate_id (never reuse across candidates).
@@ -1225,6 +1233,7 @@ def drive_run_pipeline(
                         legacy_kwargs: dict[str, Any] = {"repo_id": repo_id, "branch_name": head_branch}
                         if run.get("external_pr_number") is not None:
                             legacy_kwargs["pr_number"] = run.get("external_pr_number")
+                        check_unscoped_launch(st_root)
                         legacy_guard.assert_not_legacy_owned(**legacy_kwargs)
 
                     # Step B: Lock-free CI & approval reconciliation (never hold merge lock while waiting).
@@ -1272,7 +1281,7 @@ def drive_run_pipeline(
                                 existing_merge_op.get("result") or {},
                                 candidate_id=active_cid,
                             )
-                        DomainClaimRegistry(store).release_all(run_id)
+                        DomainClaimRegistry(store).release_all(run_id, owner_epoch=owner_epoch)
                         merge_op = existing_merge_op
                     else:
                         if remote_state_fn is None:
@@ -1286,6 +1295,7 @@ def drive_run_pipeline(
 
                         phase_results = run.get("phase_results") or {}
                         is_high_risk = (run.get("track") == "heavy") or (phase_results.get("HIGH_RISK_GATE") is not None)
+                        check_unscoped_launch(st_root)
                         pre_remote = remote_state_fn()
                         readiness = evaluate_remote_merge_readiness(
                             profile=profile,
@@ -1452,6 +1462,7 @@ def drive_run_pipeline(
                     merge_receipts = store.list_receipts(run_id, "merge_receipt")
                     latest_merge = merge_receipts[-1] if merge_receipts else None
                     try:
+                        check_unscoped_launch(st_root)
                         raw_outcome = staging_verify_fn(run=run, store=store, merge_receipt=latest_merge)
                     except DeploymentMismatchError as exc:
                         results = dict(run.get("phase_results") or {})

@@ -233,6 +233,7 @@ def evaluate_git_diff_shadow(
 
 def write_shadow_report(report: dict[str, Any], state_root: Path) -> Path:
     """Persist a redacted shadow report under ``<state_root>/shadow_reports``."""
+    Path(state_root).mkdir(mode=0o700, parents=True, exist_ok=True)
     reports_dir = Path(state_root) / "shadow_reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     head_sha = str(report.get("head_sha") or "unknown")

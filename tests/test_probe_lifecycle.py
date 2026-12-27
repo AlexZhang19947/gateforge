@@ -514,18 +514,28 @@ class ProbeTests(unittest.TestCase):
 
     def test_ordinary_live_ledger_still_allows_business_reads(self):
         from gateforge.core.model_invocation import Attempt
+        # The ordinary operation was already dispatched when the unresolved
+        # probe appeared. A new unscoped action must no longer start then.
+        lab = OfflineLedger(self.keys, Witness())
+        self.addCleanup(lab.close)
+        store = lab.fixture
+        root = store.db_path.parent
         route = {"frozen_slots":{"slot:coder":{"model":"ordinary","adapter":"codex_cli"}}}
-        run = self.store.create_run(run_id="ordinary",project_id="other",repo_id="demo",phase="IMPLEMENT",
+        run = store.create_run(run_id="ordinary",project_id="other",repo_id="demo",phase="IMPLEMENT",
                                     track="standard",status="RUNNING",routing_snapshot=route)
-        attempt = Attempt.prepare(self.store,run,"slot:coder",{},lambda c: None)
+        attempt = Attempt.prepare(store,run,"slot:coder",{},lambda c: None)
         attempt.advance("PREPARED","DISPATCHED")
-        with closing(sqlite3.connect(self.store.db_path)) as conn:
+        old = seed_ledger(root, cap=2)
+        with closing(sqlite3.connect(store.db_path)) as conn:
             conn.execute("BEGIN")
             conn.execute("SELECT * FROM runs").fetchall()
-            self.assertTrue(usage_report(self.root,"ordinary")["ok"])
-            self.assertTrue(resume_run_pipeline(state_root=self.root,run_id="ordinary")["needs_probe"])
-        grant = self.seal()
-        self.assertEqual(rehearse(self.lab,grant)["state"],"APPLIED")
+            self.assertTrue(usage_report(root,"ordinary")["ok"])
+            self.assertTrue(resume_run_pipeline(state_root=root,run_id="ordinary")["needs_probe"])
+        lab.migrate()
+        anchor = lab.seal(proposal(lab.review(old.attempt_id), self.keys))["operation_ref"]
+        self.now += 10
+        grant = paired(lab, self.keys, anchor)
+        self.assertEqual(rehearse(lab,grant)["state"],"APPLIED")
 
 
 class WorkerTests(unittest.TestCase):

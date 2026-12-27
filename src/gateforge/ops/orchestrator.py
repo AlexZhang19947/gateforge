@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import shutil
 import os
 import tempfile
 import subprocess
@@ -571,6 +570,16 @@ def run_delivery_pipeline(
         worktree_path=str(worktree_path),
         pending_worktree=True,
     )
+    reservation = run
+
+    def check_reservation(conn):
+        current = store.decode_runs(conn.execute("SELECT * FROM runs WHERE run_id=?", (resolved_run_id,)))
+        if (reservation["phase"] != "SCOUT" or reservation["status"] != "BLOCKED"
+                or reservation["owner_epoch"] != 1 or current != [reservation]):
+            raise TransitionError("WORKTREE_RESERVATION_CHANGED")
+
+    with store.transaction(run_id=resolved_run_id) as conn:
+        check_reservation(conn)
     # The primary key reserves the ID across every creator before touching Git.
     # Failed or interrupted setup stays BLOCKED for manual inspection.
     base_sha = create_isolated_worktree(
@@ -586,6 +595,7 @@ def run_delivery_pipeline(
         phase="IMPLEMENT",
         status="RUNNING",
         event_type="IMPLEMENT_STARTED",
+        pre_commit_check=check_reservation,
         event_payload={
             "branch_name": branch_name,
             "worktree_path": str(worktree_path),
@@ -762,14 +772,8 @@ def run_delivery_pipeline(
                 try:
                     proposed = select_fallback(run["routing_snapshot"], "slot:coder")
                     alternative = _unbound_adapter(proposed, fallback_adapter_override)
-                    if fallback_adapter_override is None:
-                        binary = {"codex_cli":"codex", "orca_host":"orca"}[resolve_adapter(proposed)]
-                        if not shutil.which(binary):
-                            raise PoolSwitchDeniedError("FALLBACK_EXECUTABLE_UNAVAILABLE")
-                    if not any(callable(getattr(alternative, method, None)) for method in ("invoke", "launch_agent")):
-                        raise PoolSwitchDeniedError("FALLBACK_EXECUTOR_UNAVAILABLE")
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
-                        expected_slot=proposed,
+                        expected_slot=proposed, prepared_adapter=alternative,
                         store=store,
                         run_id=resolved_run_id,
                         owner_epoch=epoch,
@@ -984,6 +988,9 @@ def resume_run_pipeline(
         entry = probes[run_id]
         return {"model_invocation": entry, "needs_probe": False,
                 "blocked_by_manual_wal": entry["action"] != "CLOSED", "read_only": True}
+    if probe_fn is not None:
+        from gateforge.routing.quota import check_unscoped_launch
+        check_unscoped_launch(st_root)
     store = ControlPlaneStore(st_root / "state.db", read_only=probe_fn is None)
     wal = ExternalWAL(store)
     run = store.business_run(run_id)
