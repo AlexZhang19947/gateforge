@@ -288,6 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Incrementally initialize project config without overwriting models.json")
     p_init.add_argument("--project", required=True)
 
+    invocation = sub.add_parser("invocation", help="Read invocation evidence offline")
+    inspect = invocation.add_subparsers(dest="operation", required=True).add_parser("inspect")
+    inspect.add_argument("attempt", help="Attempt ID or redacted attempt_ref from usage")
+    inspect.add_argument("--native-snapshot", type=Path, help="Quiescent, private OpenCode snapshot")
+
     usage = sub.add_parser("usage", help="Read redacted model accounting for one run")
     usage.add_argument("run_id")
     usage.add_argument("--rates", type=Path)
@@ -477,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    from gateforge.core.fsm import TransitionError
     parser = build_parser()
     args = parser.parse_args(argv)
     config_root = args.config_root or default_config_root()
@@ -521,6 +527,13 @@ def _main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(payload, indent=2))
         return 0
+
+    if args.command == "invocation":
+        from gateforge.ops.inspection import inspect_invocation
+        result = inspect_invocation(args.state_root or default_state_root(), args.attempt,
+                                    native_snapshot=args.native_snapshot)
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
 
     if args.command == "usage":
         from gateforge.ops.usage import usage_report
@@ -598,9 +611,17 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
             return 0
         path = state_root / "state.db"
-        runs = ControlPlaneStore(path, read_only=True).list_runs(args.project) if path.exists() else []
+        from gateforge.ops.inspection import probe_index
+        probes, count = probe_index(state_root, project_id=args.project)
+        runs = list(probes.values())
+        if count > len(probes):
+            runs.extend(r for r in ControlPlaneStore(path, read_only=True).list_runs(args.project)
+                        if r["run_id"] not in probes)
         print(json.dumps({"runs": runs}, indent=2))
         return 0
+
+    if args.command in ("abort", "supersede", "open-pr", "drive", "verify") and args.run_id.startswith("probe_"):
+        raise TransitionError("PROBE_RUN_RESERVED")
 
     if args.command == "abort":
         store = _store(args.state_root)

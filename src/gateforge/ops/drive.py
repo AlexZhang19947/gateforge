@@ -688,6 +688,8 @@ def drive_run_pipeline(
     lock-free CI/approval reconciliation, in-lock live remote verification, and mandatory
     human confirmation halt at `GATE_DONE` (never setting `human_confirmed=True`).
     """
+    if run_id.startswith("probe_") and not dry_run:
+        raise TransitionError("PROBE_RUN_RESERVED")
     norm_until = normalize_drive_until(until)
     target_phase = _UNTIL_TO_PHASE[norm_until]
     target_order = _PHASE_ORDER[target_phase]

@@ -149,15 +149,26 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
     """A missing meter or an unconfirmed charge always stays unknown."""
     try:
         store = ControlPlaneStore(state_root / "state.db", read_only=True)
-        with closing(store._connect()) as conn:
-            conn.execute("BEGIN")
-            run = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if not run:
-                return {"ok": False, "reason": "RUN_NOT_FOUND"}
-            table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'")
-            if not table.fetchone():
-                return {"ok": False, "reason": "NO_INVOCATION_LEDGER"}
-            rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
+        if run_id.startswith("probe_"):
+            from gateforge.core.snapshot import snapshot
+            fields = ("request_id", "attempt_id", "owner_epoch", "role", "round", "state", "checkpoint", "run_id")
+            with snapshot(store.db_path, {"runs": {"run_id", "owner_epoch"},
+                                         "model_invocations": set(fields)}, version=1) as conn:
+                run = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if not run:
+                    return {"ok": False, "reason": "RUN_NOT_FOUND"}
+                rows = conn.execute("SELECT " + ",".join(fields) + " FROM model_invocations WHERE run_id=?",
+                                    (run_id,)).fetchall()
+        else:
+            with closing(store._connect()) as conn:
+                conn.execute("BEGIN")
+                run = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if not run:
+                    return {"ok": False, "reason": "RUN_NOT_FOUND"}
+                table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'")
+                if not table.fetchone():
+                    return {"ok": False, "reason": "NO_INVOCATION_LEDGER"}
+                rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
         prices = _rates(rates)
         refs = {digest(r["attempt_id"]) for r in rows if r["state"] != "PREPARED"}
         bills = _billing(billing, digest(run_id), refs)

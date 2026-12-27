@@ -85,6 +85,8 @@ class MockCoderAdapter:
 
 class TestOrchestratorE2E(unittest.TestCase):
     def setUp(self) -> None:
+        from offline_adapters import allow_recorded_opencode
+        allow_recorded_opencode(self)
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.repo_path = self.tmp / "repo"

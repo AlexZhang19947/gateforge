@@ -368,6 +368,8 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
             )
 
     def test_orchestrator_preserves_timeout_changes_and_never_switches_on_auth_failure(self) -> None:
+        from offline_adapters import allow_recorded_opencode
+        allow_recorded_opencode(self)
         repo = self.tmp / "repo"
         cfg = self.tmp / "cfg"
         state = self.tmp / "state"

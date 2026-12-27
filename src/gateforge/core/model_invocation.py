@@ -8,7 +8,8 @@ import time
 import uuid
 from functools import wraps
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -16,6 +17,13 @@ from gateforge.core.fsm import TransitionError
 from gateforge.core.metering import diagnostic
 from gateforge.core.redactor import redact_obj
 from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
+
+_dispatch = ContextVar("model_dispatch", default=None)
+
+
+def active_dispatch():
+    return _dispatch.get()
+
 
 TERMINAL = ("APPLIED", "FAILED_CONFIRMED", "REJECTED")
 UNRESOLVED = ("DISPATCHED", "UNKNOWN", "CHECKING")
@@ -49,6 +57,8 @@ def serialize_run(fn):
         run_id = kwargs.get("run_id") or kwargs.get("run", {}).get("run_id")
         if run_id is None:
             run_id = kwargs["run_id"] = "run_" + uuid.uuid4().hex[:12]
+        if run_id.startswith("probe_"):
+            raise TransitionError("PROBE_RUN_RESERVED")
         root = Path(kwargs.get("state_root") or default_state_root()) / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:
@@ -179,11 +189,20 @@ class Attempt:
         with self.store.transaction() as conn:
             self.advance_tx(conn, expected, state, **fields)
 
+    @contextmanager
+    def dispatch_scope(self):
+        token = _dispatch.set(self)
+        try:
+            yield
+        finally:
+            _dispatch.reset(token)
+
     def dispatch(self, fn):
         # BEGIN IMMEDIATE and the expected-state comparison select the sole caller.
         self.advance("PREPARED", "DISPATCHED")
         try:
-            return fn()
+            with self.dispatch_scope():
+                return fn()
         except Exception as exc:
             code = diagnostic(exc)
             self.advance("DISPATCHED", "UNKNOWN", diagnostic=code)

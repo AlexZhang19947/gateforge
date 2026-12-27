@@ -268,3 +268,42 @@ unchanged values, never establish allowance consumption or cash paid.
 unittest ID. Run `python -m unittest discover -s tests -v` from the repository root.
 Check skips on the target platform. Live runtime checks, a billable probe, actual
 delivery and business acceptance each need separate evidence and authorization.
+
+## Offline inspection and launch guards
+
+Use `gateforge --state-root STATE invocation inspect ATTEMPT` with either a v1
+attempt ID or the redacted attempt reference returned by `usage`. Only if you
+already have authorized, quiescent evidence, add `--native-snapshot FILE` to
+observe the single-session OpenCode 2.6.7 layout. Do not start the client to
+collect evidence, duplicate a login database, or force a WAL checkpoint.
+This command does not inspect credentials or message text, contact providers,
+migrate state, release capacity or enable replay. It never executes an evidence
+file. The CLI supports no resolution or apply operation.
+
+The JSON `ok` flag describes reading the view. A successful read can still say
+`STILL_UNRESOLVED`. The ledger checks compare local facts, including identity
+digests, epochs, events and the manual fence. They cannot establish origin,
+process termination, remote request status, billing or permission to act. A
+historical `probe.claim`, when present, is an optional source hint, never a
+grant. The native input is explicitly supplied and its association remains
+unverified even when model and variant match. A pending claim, queue, job,
+automation or wake is a risk. Absence of such evidence never releases a hold.
+No release, proof renewal, new probe or background recovery is scheduled.
+
+Inspection requires local POSIX SQLite snapshots owned by the current user,
+trusted parent directories, no path aliases, and private native files (0600).
+Use a quiescent view on a supported host. The reader checks file stamps,
+reserved lock bytes, table and column allowlists, and rejects nonempty WAL or
+rollback journals. It cannot prove there is no concurrent external actor.
+Unstable, unsupported or inaccessible files fail closed. Never substitute an
+older snapshot to authorize work.
+
+Bound Go checks the original state root and frozen subscription scope before
+starting metadata processes. It rechecks during dispatch and blocks native
+recovery hazards. The ordinary unbound OpenCode adapter no longer falls back to
+the inherited service, home or database. It reports `OPENCODE_ISOLATION_REQUIRED`
+when no managed isolation is available. Runner injection is not launch
+authority. Other engines retain their selectors. Use only the original
+authorized state and config roots. This stage does not implement trusted host
+registration, cross-root rollback protection, native recovery control or
+revocation after a process has started. It cannot certify safe release.

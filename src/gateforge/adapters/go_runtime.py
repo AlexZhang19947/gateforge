@@ -15,7 +15,9 @@ from gateforge.adapters.isolation import clean_env, sandbox
 from gateforge.adapters.opencode_cli import GO_TITLE, OpenCodeCliAdapter
 from gateforge.adapters.process_utils import run_in_process_group
 from gateforge.core.metering import HOOK_DENIALS
-from gateforge.core.model_invocation import digest
+from gateforge.core.native_snapshot import require_quiescent_native
+from gateforge.core.model_invocation import active_dispatch, digest
+from gateforge.routing.quota import check_capacity
 from gateforge.routing.config import load_models_config, load_project_profile
 from gateforge.routing.policy import RoutingPolicyError, build_frozen_routing_snapshot
 
@@ -197,8 +199,9 @@ export default {
 class GoRuntime:
     engine_name = "opencode_cli"
 
-    def __init__(self, slot, config_root, project, role, *, probe=False):
+    def __init__(self, slot, config_root, project, role, *, probe=False, state_root=None):
         require(slot.get("subscription_policy"), "GO_BINDING_REQUIRED")
+        self.state_root = Path(state_root) if state_root is not None else None
         self.slot, self.root, self.project, self.role = slot, Path(config_root).resolve(), project, role
         self.mode = "probe" if probe else ("review" if role == "slot:auditor" else "implement")
         self.directory = self.root / "go" / slot["subscription_policy"]["runtime_id"]
@@ -207,6 +210,18 @@ class GoRuntime:
         self.identity = None
         self.report = {}
 
+    def _guard(self):
+        require(self.state_root is not None, "GO_STATE_ROOT_REQUIRED")
+        owner = active_dispatch()
+        if owner:
+            require(owner.store.db_path.resolve() == (self.state_root / "state.db").resolve(),
+                    "GO_DISPATCH_NOT_BOUND")
+            state, data = owner.read()
+            inputs = data["input"]
+            require(state == "DISPATCHED" and self.identity and
+                    self.identity == inputs.get("runtime_binding", inputs.get("binding")), "GO_DISPATCH_NOT_BOUND")
+        check_capacity(self.state_root, self.slot["subscription_policy"], owner=owner)
+
     def _policy(self):
         current = build_frozen_routing_snapshot(
             models_cfg=load_models_config(self.root), profile=load_project_profile(self.project, config_root=self.root),
@@ -214,6 +229,7 @@ class GoRuntime:
         require(current == self.slot, "ROUTING_CHANGED")
 
     def _binding(self):
+        self._guard()
         self._policy()
         require(self.directory.resolve() == self.directory and self.directory.is_dir()
                 and self.directory.stat().st_uid == os.getuid() and not self.directory.stat().st_mode & 0o077,
@@ -297,9 +313,12 @@ class GoRuntime:
             model = f"opencode-go/{self.slot['model_id']}#{self.slot['effort']}"
             require(args[1:-1] == ["run", "--standalone", "--format", "json", "--model", model,
                                    "--title", GO_TITLE, "--"], "FIXED_TITLE_REQUIRED")
+            require(active_dispatch() is not None, "GO_DISPATCH_NOT_BOUND")
             env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http)}
         else:
             require(not env.get("GF_PRIMARY") and not env.get("GF_HTTP"), "METADATA_SCOPE_CONFLICT")
+        self._guard()
+        require_quiescent_native(self.db)
         result = self._run(args, home, env, work, timeout)
         cleanup = result.cleanup_receipt or {}
         require(cleanup.get("reaped") is True and cleanup.get("process_group_terminated") is True,
@@ -353,6 +372,7 @@ class GoRuntime:
         return str(binary)
 
     def preflight(self):
+        self._guard()
         try:
             with tempfile.TemporaryDirectory(prefix="gf-runtime-") as root:
                 home = Path(root).resolve()
@@ -362,6 +382,8 @@ class GoRuntime:
             raise RoutingPolicyError("RUNTIME_EVIDENCE_UNAVAILABLE") from None
 
     def invoke(self, *, prompt, cwd, model, effort, read_only=False, timeout_seconds=600):
+        self._guard()
+        require(active_dispatch() is not None, "GO_DISPATCH_NOT_BOUND")
         require(self.identity and model == self.slot["model"] and effort == self.slot["effort"]
                 and read_only == (self.mode == "review"), "RUNTIME_NOT_BOUND")
         with tempfile.TemporaryDirectory(prefix="gf-call-") as root:
@@ -383,8 +405,8 @@ class GoRuntime:
                 if not raw.timed_out and raw.exit_code == 0:
                     self._verify_native(args, raw.stdout)
                 return replace(raw, stderr="")
-            result = OpenCodeCliAdapter(binary=binary, runner=guarded).invoke(
-                prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
+            result = OpenCodeCliAdapter(binary=binary)._exchange(
+                guarded, prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
             if "diagnostic" in self.report:
                 # Stop immediately. The preflight snapshot is not a post-call reading.
                 self.report.pop("used_pct", None)

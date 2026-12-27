@@ -104,10 +104,21 @@ def delivery_adapter(slot, cfg_root, state_root, project, role, override=None):
     if slot.get("subscription_policy"):
         if override is not None:
             raise RoutingPolicyError("Cannot override a subscription-bound adapter")
-        adapter = GoRuntime(slot, cfg_root, project, role)
+        adapter = GoRuntime(slot, cfg_root, project, role, state_root=state_root)
+        check_capacity(state_root, slot["subscription_policy"])
         adapter.preflight()
         check_capacity(state_root, slot["subscription_policy"])
         return adapter
+    return _unbound_adapter(slot, override)
+
+
+def _unbound_adapter(slot, override):
+    if (slot.get("adapter") == "opencode_cli" or slot.get("engine") == "opencode_cli"
+            or slot.get("provider") in ("opencode", "opencode-go", "deepseek", "opencode_cli")
+            or str(slot.get("model", "")).startswith(("opencode/", "opencode-go/"))):
+        if str(slot.get("model", "")).startswith("opencode-go/"):
+            raise RoutingPolicyError("GO_BINDING_REQUIRED")
+        raise RoutingPolicyError("OPENCODE_ISOLATION_REQUIRED")
     if override is not None:
         return override
     return select_adapter_for_slot(slot)
@@ -608,14 +619,15 @@ def run_delivery_pipeline(
         invocation_error: str | None = None
         attempt.advance("PREPARED", "DISPATCHED")
         try:
-            invocation = _invoke_adapter(
-                adapter,
-                prompt=prompt,
-                cwd=worktree_path,
-                model=declared_model,
-                effort=effort,
-                timeout_seconds=effective_timeout,
-            )
+            with attempt.dispatch_scope():
+                invocation = _invoke_adapter(
+                    adapter,
+                    prompt=prompt,
+                    cwd=worktree_path,
+                    model=declared_model,
+                    effort=effort,
+                    timeout_seconds=effective_timeout,
+                )
         except Exception as exc:  # pragma: no cover - defensive path for adapter failures
             invocation = None
             failure_code = diagnostic(exc)
@@ -733,11 +745,7 @@ def run_delivery_pipeline(
                     slot_cfg = dict(new_slot_cfg)
                     declared_model = str(slot_cfg.get("model", ""))
                     effort = str(slot_cfg.get("effort", "medium"))
-                    adapter = (
-                        fallback_adapter_override
-                        if fallback_adapter_override is not None
-                        else select_adapter_for_slot(slot_cfg)
-                    )
+                    adapter = _unbound_adapter(slot_cfg, fallback_adapter_override)
                     continue
                 except PoolSwitchDeniedError:
                     pass
@@ -929,6 +937,14 @@ def resume_run_pipeline(
 ) -> dict[str, Any]:
     """Reload a run and reconcile all non-terminal WAL ops before continuing."""
     st_root = Path(state_root)
+    if run_id.startswith("probe_"):
+        from gateforge.ops.inspection import probe_index
+        probes, _ = probe_index(st_root, run_id=run_id)
+        if run_id not in probes:
+            raise TransitionError("PROBE_NOT_FOUND")
+        entry = probes[run_id]
+        return {"model_invocation": entry, "needs_probe": False,
+                "blocked_by_manual_wal": entry["action"] == "MANUAL_REQUIRED", "read_only": True}
     store = ControlPlaneStore(st_root / "state.db", read_only=probe_fn is None)
     wal = ExternalWAL(store)
     run = store.get_run(run_id)

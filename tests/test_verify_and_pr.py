@@ -524,6 +524,8 @@ class TestVerifyAndPr(unittest.TestCase):
                 self.assertFalse(ExternalWAL(self._store()).list_ops(tag))
 
     def test_ac40_68_wrong_provider_or_effort_never_upheld(self) -> None:
+        from offline_adapters import allow_recorded_opencode
+        allow_recorded_opencode(self)
         from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
         self.models_cfg["pools"]["auditor_pool"].update(provider="opencode", family="deepseek")
         self.profile["allowed_providers"].append("opencode")

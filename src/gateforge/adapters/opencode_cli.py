@@ -29,6 +29,7 @@ class OpenCodeCliAdapter:
         executable: str | None = None,
         opencode_bin: str | None = None,
     ) -> None:
+        # An arbitrary callable is not evidence of a bound native target.
         self._runner = runner
         self._binary = opencode_bin or executable or binary
 
@@ -46,11 +47,21 @@ class OpenCodeCliAdapter:
         self, *, prompt: str, cwd: str, model: str, effort: str,
         read_only: bool = False, timeout_seconds: float = 600.0,
     ) -> EngineInvocationResult:
-        if self._runner is None and model.startswith("opencode-go/"):
+        self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
+        # Unscoped OpenCode inherits HOME, OPENCODE_DB and potentially a live
+        # service. Do not fall back to a personal store or trust a caller runner.
+        if model.startswith("opencode-go/"):
             raise RuntimeError("GO_BINDING_REQUIRED")
-        cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
+        raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
+
+    def _exchange(self, transport, *, prompt: str, cwd: str, model: str, effort: str,
+                  timeout_seconds: float = 600.0) -> EngineInvocationResult:
+        """Protocol codec for the bound runtime and hermetic recorded fixtures."""
+        if not callable(transport):
+            raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
+        cmd = self.build_command(prompt=prompt, model=model, effort=effort)
         deadline = time.monotonic() + timeout_seconds
-        raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
+        raw = call_runner(transport, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
         counts = observed_events(raw.stdout)
         costs = {}
         session = actual = None
@@ -64,7 +75,7 @@ class OpenCodeCliAdapter:
                 lookup = [self._binary, "api", "--standalone", "--log-level", "none",
                           "session.message.list", "--param", "sessionID=" + session,
                           "--param", "type=assistant", "--param", "order=asc"]
-                page = call_runner(self._runner, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
+                page = call_runner(transport, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
                 if page.exit_code or page.timed_out:
                     raise ValueError("native lookup incomplete")
                 steps = read_steps(page.stdout, session, ids, text, counts, costs)

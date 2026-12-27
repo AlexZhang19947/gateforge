@@ -127,6 +127,10 @@ def _make_adapter(
     repo_path: Path | None,
     state_root: Path,
 ) -> Any:
+    if (participant.get("provider") in ("opencode", "opencode-go", "deepseek", "opencode_cli")
+            or participant.get("adapter") == "opencode_cli"
+            or str(participant.get("model", "")).startswith(("opencode/", "opencode-go/"))):
+        raise RuntimeError("OPENCODE_ISOLATION_REQUIRED")
     if factory is None:
         override = participant.get("adapter_override") or participant.get("adapter")
         if override is not None:

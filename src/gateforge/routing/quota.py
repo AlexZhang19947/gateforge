@@ -105,33 +105,80 @@ class QuotaManager:
         return data
 
 
-def require_capacity(conn, policy: dict) -> None:
-    """Run inside the dispatch transaction. Aliases and projects share one workspace allowance."""
+def require_capacity(conn, policy: dict, *, owner=None) -> None:
+    """Check the frozen route as well as the checkpoint, including legacy rows."""
     import json
+    import re
     from gateforge.core.fsm import TransitionError
+    from gateforge.core.metering import unique_fields
 
     if not policy:
         return
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
-        return
+        raise TransitionError("GO_SCOPE_UNVERIFIED")
     cap = policy["max_in_flight"]
     active = 0
-    for state, checkpoint in conn.execute(
-        "SELECT state, checkpoint FROM model_invocations WHERE state IN ('DISPATCHED','UNKNOWN')"
-    ):
-        scope = json.loads(checkpoint).get("allowance")
-        if not scope or scope["workspace_ref"] != policy["workspace_ref"]:
-            continue
-        if state == "UNKNOWN":
-            raise TransitionError("GO_ALLOWANCE_UNRESOLVED")
-        active += 1
-        cap = min(cap, scope["max_in_flight"])
+    owned = False
+    rows = conn.execute(
+        "SELECT m.state,m.checkpoint,m.role,m.attempt_id,m.owner_epoch,r.owner_epoch,"
+        "r.routing_snapshot_json,r.project_id,r.repo_id,m.run_id,m.request_id "
+        "FROM model_invocations m LEFT JOIN runs r ON m.run_id=r.run_id "
+        "WHERE m.state IN ('DISPATCHED','UNKNOWN')")
+    for state, raw, role, aid, epoch, current, route, project, repo, rid, request in rows:
+        try:
+            slot = json.loads(route, object_pairs_hook=unique_fields)["frozen_slots"][role]
+            checkpoint = json.loads(raw, object_pairs_hook=unique_fields)
+            scope = checkpoint.get("allowance")
+            frozen = slot.get("subscription_policy")
+            if (frozen is None and scope is None and repo != "synthetic:probe"
+                    and slot.get("model") and not slot["model"].startswith("opencode-go/")
+                    and slot.get("provider_id") != "opencode-go"):
+                continue
+            if (not frozen or not scope or not re.fullmatch("[a-z0-9_-]{1,64}", frozen.get("runtime_id", ""))
+                    or not re.fullmatch("[a-f0-9]{64}", frozen.get("workspace_ref", ""))
+                    or type(frozen["max_in_flight"]) is not int or frozen["max_in_flight"] > 32
+                    or type(scope["max_in_flight"]) is not int or scope["max_in_flight"] < 1
+                    or any(scope[k] != frozen[k] for k in ("workspace_ref", "max_in_flight"))):
+                raise TransitionError("GO_SCOPE_UNVERIFIED")
+            if scope["workspace_ref"] != policy["workspace_ref"]:
+                if frozen["runtime_id"] == policy["runtime_id"]:
+                    raise TransitionError("GO_RUNTIME_SCOPE_CONFLICT")
+                continue
+            if state == "UNKNOWN":
+                raise TransitionError("GO_ALLOWANCE_UNRESOLVED")
+            if owner and aid == owner.attempt_id:
+                if (epoch != current or epoch != owner.epoch or rid != owner.run_id
+                        or request != owner.request_id or frozen != policy):
+                    raise TransitionError("GO_DISPATCH_NOT_BOUND")
+                owned = True
+                continue
+            if repo == "synthetic:probe":
+                raise TransitionError("PROBE_ALREADY_REGISTERED")
+            active += 1
+            cap = min(cap, scope["max_in_flight"])
+        except (KeyError, ValueError, AttributeError, TypeError, RecursionError):
+            raise TransitionError("GO_SCOPE_UNVERIFIED") from None
+    if owner and not owned:
+        raise TransitionError("GO_DISPATCH_NOT_BOUND")
     if active >= cap:
         raise TransitionError("GO_CONCURRENCY_LIMIT")
 
 
-def check_capacity(state_root, policy: dict) -> None:
+def check_capacity(state_root, policy: dict, *, owner=None) -> None:
+    import sqlite3
+    from gateforge.core.fsm import TransitionError
+    from gateforge.core.snapshot import local_file
+
     path = state_root / "state.db"
-    if path.is_file():
+    if not path.exists() and not path.is_symlink() and owner is None:
+        return
+    try:
+        path = local_file(path)
         with closing(ControlPlaneStore(path, read_only=True)._connect()) as conn:
-            require_capacity(conn, policy)
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("BEGIN")
+            if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise TransitionError("GO_SCOPE_UNVERIFIED")
+            require_capacity(conn, policy, owner=owner)
+    except (OSError, ValueError, sqlite3.Error):
+        raise TransitionError("GO_SCOPE_UNVERIFIED") from None

@@ -77,9 +77,10 @@ class PolicyTests(unittest.TestCase):
         self.catalog = {"data": [dict(providerID="opencode-go", id="deepseek-v4.1-flash", variants={"high": {}})]}
         self.route = self.freeze()
         self.policy = self.route["frozen_slots"]["slot:coder"]
-        self.runtime = GoRuntime(self.policy, self.cfg, "proj-drive", "slot:coder")
+        self.runtime = GoRuntime(self.policy, self.cfg, "proj-drive", "slot:coder", state_root=self.state)
         self.runtime.directory.mkdir(mode=0o700, parents=True)
-        self.runtime.db.touch(mode=0o600)
+        from test_invocation_inspection import native
+        native(self.runtime.db, empty=True)
         self.proof = dict(self.slot["subscription_policy"], project_id="proj-drive", use_balance=False,
                           allow_paid_fallback=False, auto_purchase=False, binary_sha256=hashlib.sha256(b"offline").hexdigest(),
                           checked_at=int(time.time()) - 5, expires_at=int(time.time()) + 600)
@@ -181,6 +182,94 @@ class PolicyTests(unittest.TestCase):
         for marker in ("private-value", "private-workspace", "private-credential", str(self.repo)):
             self.assertNotIn(marker, json.dumps([report,probe]))
 
+    def test_unknown_blocks_before_any_native_open(self):
+        from gateforge.core.model_invocation import Attempt
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        store = ControlPlaneStore(self.state / "state.db")
+        run = store.create_run(run_id="probe_prior", project_id="same", repo_id="synthetic:probe",
+                               phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=self.route)
+        previous = Attempt.prepare(store, run, "slot:coder", {}, lambda conn: None)
+        previous.advance("PREPARED", "DISPATCHED")
+        previous.advance("DISPATCHED", "UNKNOWN")
+        for probe in (False, True):
+            result = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=self.state,
+                                    slot_name="slot:coder", probe=probe)
+            self.assertEqual(result["reason"], "GO_ALLOWANCE_UNRESOLVED")
+            self.assertEqual(result["inference"], "NOT_STARTED")
+            self.assertEqual(self.calls, [])
+        with patch("gateforge.ops.orchestrator.create_isolated_worktree") as wt, \
+             patch("gateforge.ops.orchestrator.claim_github_issue") as issue:
+            with self.assertRaisesRegex(RuntimeError, "GO_ALLOWANCE_UNRESOLVED"):
+                run_delivery_pipeline(project_id="proj-drive", repo_key="main", goal="offline", gh_issue=1,
+                                      config_root=self.cfg, state_root=self.state)
+            wt.assert_not_called()
+            issue.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_unknown_blocks_direct_and_delivery_entrypoints_before_binding(self):
+        from gateforge.core.model_invocation import Attempt
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.orchestrator import delivery_adapter
+        self.configure()
+        store = ControlPlaneStore(self.state / "state.db")
+        run = store.create_run(run_id="offline-other", project_id="other", repo_id="local:other",
+                               phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=self.route)
+        attempt = Attempt.prepare(store, run, "slot:coder", {}, lambda c: None)
+        attempt.advance("PREPARED", "DISPATCHED")
+        attempt.advance("DISPATCHED", "UNKNOWN")
+        with patch("gateforge.adapters.go_runtime._private", side_effect=AssertionError("opened runtime")):
+            for role in ("slot:coder", "slot:auditor"):
+                with self.assertRaisesRegex(RuntimeError, "GO_ALLOWANCE_UNRESOLVED"):
+                    delivery_adapter(self.policy, self.cfg, self.state, "proj-drive", role)
+            with self.assertRaisesRegex(RuntimeError, "GO_ALLOWANCE_UNRESOLVED"):
+                self.runtime.preflight()
+        self.assertFalse(self.calls)
+
+    def test_recheck_before_next_metadata_process(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.core.model_invocation import Attempt
+        from gateforge.core.store import ControlPlaneStore
+        self.configure()
+        store = ControlPlaneStore(self.state / "state.db")
+        run = store.create_run(run_id="sibling", project_id="other", repo_id="local:other",
+                               phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=self.route)
+        def change(*args):
+            result = self.respond(*args)
+            attempt = Attempt.prepare(store, run, "slot:coder", {}, lambda c: None)
+            attempt.advance("PREPARED", "DISPATCHED")
+            attempt.advance("DISPATCHED", "UNKNOWN")
+            return result
+        GoRuntime._run.side_effect = change
+        with self.assertRaisesRegex(RuntimeError, "GO_ALLOWANCE_UNRESOLVED"):
+            self.runtime.preflight()
+        self.assertEqual([a[1] for a, _, _ in self.calls], ["auth"])
+
+    def test_suspended_native_blocks_even_at_fresh_root(self):
+        import sqlite3
+        from contextlib import closing
+        self.configure()
+        with closing(sqlite3.connect(self.runtime.db)) as db:
+            db.executescript("INSERT INTO session_v2(id,version,time_suspended,doorbell,resume_attempts)"
+                             " VALUES ('old','2.6.7',1,0,0)")
+        with self.assertRaisesRegex(RuntimeError, "NATIVE_RECOVERY_UNRESOLVED"):
+            self.runtime.preflight()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.state.exists())
+
+    def test_no_scope_or_unregistered_dispatch_never_launches(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        self.configure()
+        standalone = GoRuntime(self.policy, self.cfg, "proj-drive", "slot:coder")
+        with self.assertRaisesRegex(RuntimeError, "GO_STATE_ROOT_REQUIRED"):
+            standalone.preflight()
+        self.runtime.preflight()
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "GO_DISPATCH_NOT_BOUND"):
+            self.runtime.invoke(prompt="synthetic", cwd=self.root, model=self.slot["model"], effort="high")
+        self.assertFalse(self.calls)
+
     def test_legacy_probe_registration_survives_runtime_changes(self):
         from gateforge.core.model_invocation import Attempt
         from gateforge.core.store import ControlPlaneStore
@@ -222,10 +311,12 @@ class PolicyTests(unittest.TestCase):
         first = runtime_report(**options)
         self.assertTrue(first["ok"])
         self.runtime.approval.write_text(json.dumps(dict(self.proof, annotation="changed"), indent=2))
+        before = len(self.calls)
         with patch("gateforge.adapters.go_runtime._PLUGIN", "synthetic update"):
             second = runtime_report(**options)
-        self.assertNotEqual(first["runtime"]["binding"], second["runtime"]["binding"])
-        self.assertEqual(first["run_id"], second["run_id"])
+        self.assertEqual(before, len(self.calls))
+        self.assertNotIn("runtime", second)
+        self.assertEqual(second["inference"], "NOT_STARTED")
         self.assertEqual(second["reason"], "PROBE_ALREADY_REGISTERED")
         self.assertEqual(sum(args[1] == "run" for args, _, _ in self.calls), 1)
 
@@ -260,6 +351,25 @@ class PolicyTests(unittest.TestCase):
         self.configure()
         store = ControlPlaneStore(self.state / "state.db")
         gate = Barrier(2)
+        def register(_):
+            gate.wait(timeout=10)
+            return runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=self.state,
+                                  slot_name="slot:coder", probe=True)
+
+        with ThreadPoolExecutor(2) as workers:
+            reports = list(workers.map(register, range(2)))
+        self.assertEqual(sorted(r["inference"] for r in reports), ["NOT_STARTED", "VERIFIED"])
+        self.assertEqual(len(store.list_runs()), 1)
+        self.assertEqual(sum(args[1] == "run" for args, _, _ in self.calls), 1)
+
+    def test_two_registrations_at_insert_boundary(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        store = ControlPlaneStore(self.state / "state.db")
+        gate = Barrier(2)
         original = ControlPlaneStore.create_run
 
         def synchronize(db, **kwargs):
@@ -274,7 +384,7 @@ class PolicyTests(unittest.TestCase):
             reports = list(workers.map(register, range(2)))
         self.assertEqual(sorted(r["inference"] for r in reports), ["NOT_STARTED", "VERIFIED"])
         self.assertEqual(len(store.list_runs()), 1)
-        self.assertEqual(sum(args[1] == "run" for args, _, _ in self.calls), 1)
+        self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), 1)
 
     def test_go_title_reaches_process_before_stdin_and_cannot_be_overridden(self):
         from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
@@ -559,9 +669,16 @@ class PolicyTests(unittest.TestCase):
         self.models["slots"]["slot:auditor"] = dict(self.slot)
         self.save()
         slot = self.freeze()["frozen_slots"]["slot:auditor"]
-        reviewer = GoRuntime(slot, self.cfg, "proj-drive", "slot:auditor")
+        reviewer = GoRuntime(slot, self.cfg, "proj-drive", "slot:auditor", state_root=self.state)
         reviewer.preflight()
-        result = reviewer.invoke(prompt="review", cwd=self.repo, model=slot["model"], effort="high", read_only=True)
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.core.model_invocation import Attempt
+        store = ControlPlaneStore(self.state / "state.db")
+        run = store.create_run(run_id="review", project_id="proj-drive", repo_id="local:review",
+                               phase="VERIFY", status="RUNNING", track="standard", routing_snapshot=self.freeze())
+        attempt = Attempt.prepare(store, run, "slot:auditor", {"runtime_binding": reviewer.identity}, lambda c: None)
+        result = attempt.dispatch(lambda: reviewer.invoke(prompt="review", cwd=self.repo, model=slot["model"],
+                                                         effort="high", read_only=True))
         self.assertEqual(result.stdout, "OK")
         cmd, = [item for item in self.calls if item[0][1] == "run"]
         rules = json.loads(cmd[2]["OPENCODE_CONFIG_CONTENT"])["permissions"]
