@@ -87,6 +87,8 @@ class ExternalWAL:
         idempotency_key: str,
         request: dict[str, Any],
     ) -> dict[str, Any]:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValueError("Nonempty idempotency key required")
         if op_type not in WAL_ALLOWED_OP_TYPES:
             raise ValueError(f"Unsupported WAL op_type: {op_type!r}")
         now = utc_now_iso()
@@ -152,7 +154,7 @@ class ExternalWAL:
         dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]],
         pre_dispatch_tx_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        """Record intent, enforce strict idempotency & state guards, claim dispatch right, and confirm."""
+        """Claim and revalidate before dispatch. Transaction checks must be repeatable and free of external effects."""
         from gateforge.routing.quota import check_store_launch, require_capacity
         check_store_launch(self.store)
         op = self.plan_and_record_intent(

@@ -31,6 +31,9 @@ class AccountingTests(unittest.TestCase):
             ({"session_id":"other"}, False), ({"session_id":None},False),
             ({"session_id":"ours","sessionID":"other"}, False),
             ({"session_id":"ours","requestId":"stale"},False),
+            ({"session_id":"ours","request":{"id":"sent","state":"failed"}},False),
+            ({"session_id":"ours","state":"running","status":"done"},False),
+            ({"session_id":"ours","request":{"id":"sent","state":"done"}},True),
             ({"session_id":"ours","usage":{"input":99,"request_id":"other"}},False),
             ({"session_id":"ours","model":None},True),
             ({"session_id":"ours","model":"different"},True),
@@ -212,6 +215,8 @@ class AccountingTests(unittest.TestCase):
 
     def test_ambiguous_orca_acknowledgements_stop_at_first_conflict(self):
         for index,bad in (
+            (0,'{"session_id":"A","state":"failed"}'),
+            (1,'{"request_id":"sent","state":"failed","status":"done"}'),
             (0,'{"session_id":"A","sessionID":"B"}'),
             (0,'{"session_id":"A","session_id":"A"}'),
             (0,'{"result":{"sessionId":"A","outcome":{"sessionId":"B"}}}'),

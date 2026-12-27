@@ -106,7 +106,7 @@ class OrcaHostAdapter:
             env=None,
         )
         try:
-            records = _records(read)
+            records = _records(read, terminal=True)
             if len(records) != 1:
                 raise ValueError
             result = records[0].get("result", records[0])
@@ -151,7 +151,12 @@ def _metadata(record):
             yield from _metadata(nested)
 
 
-def _records(response):
+_DONE = {"done","completed","success","succeeded","ok","idle","finished"}
+_ACTIVE = {"running","accepted","created","active","started","queued","in_progress","pending",
+           "sent","submitted","journaled"}
+
+
+def _records(response, *, terminal=False):
     from gateforge.core.metering import unique_fields
     if response.exit_code != 0 or response.timed_out:
         raise ValueError
@@ -162,8 +167,10 @@ def _records(response):
     for row in rows:
         for part in _metadata(row):
             if (part.get("ok",True) is not True or part.get("success",True) is not True
-                    or part.get("error") is not None or str(part.get("status","")).lower() in
-                    ("failed","error","cancelled","canceled","timeout","timed_out","aborted")):
+                    or part.get("error") is not None):
+                raise ValueError
+            statuses = {str(part[k]).lower() for k in ("state","status") if k in part}
+            if not statuses <= _DONE and (terminal or not statuses <= _ACTIVE):
                 raise ValueError
     return rows
 
@@ -184,7 +191,7 @@ def _identity(rows, keys, *, expected=None):
 
 def _acknowledge(response, *, session=None, request=None):
     try:
-        rows = _records(response)
+        rows = _records(response, terminal=request is not None)
         sid = _identity(rows, SESSION_KEYS, expected=session)
         if session is None:
             return sid
@@ -192,7 +199,7 @@ def _acknowledge(response, *, session=None, request=None):
         if request is not None:
             states = [str(part[k]).lower() for row in rows for part in _metadata(row)
                       for k in ("state","status") if k in part]
-            if not states or any(s not in ("done","completed","success","succeeded") for s in states):
+            if not states or any(s not in _DONE for s in states):
                 raise ValueError
         return rid
     except (ValueError, TypeError, RecursionError):

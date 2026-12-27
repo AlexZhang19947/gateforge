@@ -341,6 +341,8 @@ class ProbeTests(unittest.TestCase):
                 before = list(lab._witness.actions)
                 status = probe_index(lab.fixture.db_path.parent)[0][grant.plan.rid]
                 self.assertEqual(status["audit_state"],"PENDING_CONFIRM")
+                if stop in ("HTTP_READY","HTTP"):
+                    self.assertEqual(status["transport_outcome"],"UNKNOWN")
                 self.assertTrue(status["capacity_held"])
                 self.assertEqual(status["action"],"MANUAL_REQUIRED")
                 with lab._transaction() as db:

@@ -74,15 +74,29 @@ def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
             or route.get("switch_history") != [] or type(ck.get("started_ns")) is not int or ck["started_ns"] <= 0
             or type(ck.get("wall_ms")) is not int or ck["wall_ms"] < 0):
         return False
+    dispatched = ck["started_ns"]//10**9
+    expires = runtime.get("expires_at")
+    if type(expires) is not int or not dispatched < expires <= dispatched + 86400:
+        return False
     suffix = binding
     if "checked_at" in runtime:
         start = runtime["checked_at"]
-        if type(start) is not int or not 0 < start <= ck["started_ns"]//10**9:
+        if type(start) is not int or not 0 < start <= dispatched < expires <= start + 86400:
             return False
         suffix = digest(["go-probe-v1",project,policy["account_ref"],policy["workspace_ref"],start])
     if rid != "probe_" + suffix:
         return False
-    for events in (proof.get("observed_events", {}), proof.get("meter",{}).get("events",{})):
+    meter = proof.get("meter", {})
+    if not isinstance(meter,dict) or meter.get("status") in ("CONFLICT","AMBIGUOUS"):
+        return False
+    groups = meter.get("groups",{})
+    if not isinstance(groups,dict) or set(groups)-{"primary"}:
+        return False
+    for counter in (meter, *groups.values()):
+        if (not isinstance(counter,dict) or ("steps" in counter and
+                (type(counter["steps"]) is not int or counter["steps"] != 1))):
+            return False
+    for events in (proof.get("observed_events", {}), meter.get("events",{})):
         if not isinstance(events,dict) or any(type(v) is not int or v != (1 if k=="step_start" else 0)
                                              for k,v in events.items()):
             return False

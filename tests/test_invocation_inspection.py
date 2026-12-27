@@ -47,7 +47,8 @@ def seed_ledger(root, state="UNKNOWN", *, cap=1, verified=False):
                 "slot":"slot:coder", "track":"standard", "declared_model":slot["model"], "requested_variant":"high",
                 "native_steps":[{"model":slot["model_id"], "provider":"opencode-go", "variant":"high",
                                  "finish":"stop", "message_id":"msg_synthetic"}],
-                "runtime":{**policy, "binding":"d"*64, "mode":"probe", "service":"standalone"}}
+                "runtime":{**policy, "binding":"d"*64, "mode":"probe", "service":"standalone",
+                           "expires_at":attempt.read()[1]["started_ns"]//10**9+1800}}
         attempt.advance("DISPATCHED", "UNKNOWN" if state == "UNKNOWN" else "RESULT", **proof)
     if state == "CHECKING":
         attempt.advance("RESULT", "COMMITTING")
@@ -512,7 +513,7 @@ class InspectTests(unittest.TestCase):
         from gateforge.ops.orchestrator import resume_run_pipeline
         from gateforge.ops.usage import usage_report
         from gateforge.routing.quota import check_capacity, check_unscoped_launch
-        for mutation in ("retry", "auxiliary", "checked", "missing-time", "missing-policy", "valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
+        for mutation in ("meter", "expired", "meter-title", "retry", "auxiliary", "checked", "missing-time", "missing-policy", "valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
                          "wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
             with self.subTest(mutation=mutation):
                 root = self.root / mutation
@@ -523,10 +524,16 @@ class InspectTests(unittest.TestCase):
                     pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
                     require_no_blocking_wal=True)
                 with attempt.store.transaction() as db:
-                    if mutation in ("retry","auxiliary","checked","missing-time","missing-policy"):
+                    if mutation in ("meter","expired","meter-title","retry","auxiliary","checked","missing-time","missing-policy"):
                         ck = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
                         proof = ck["verification"]
-                        if mutation == "checked":
+                        if mutation == "meter":
+                            proof["meter"] = {"steps":2, "groups":{"primary":{"steps":1},"title":{"steps":1}}}
+                        elif mutation == "meter-title":
+                            proof["meter"] = {"steps":1,"groups":{"title":{"steps":1}}}
+                        elif mutation == "expired":
+                            proof["runtime"]["expires_at"] = ck["started_ns"]//10**9-1
+                        elif mutation == "checked":
                             proof["runtime"]["checked_at"] = 1
                         elif mutation == "missing-time":
                             del ck["started_ns"]

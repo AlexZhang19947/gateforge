@@ -144,11 +144,11 @@ def evaluate_git_diff_shadow(
     """Evaluate a git diff in strict read-only shadow mode (never mutates repo, never blocks)."""
     repo_path = Path(repo_path)
     from gateforge.routing.config import default_state_root
-    from gateforge.routing.quota import check_unscoped_launch
+    from gateforge.routing.quota import check_unscoped_preview
     state = state_root or default_state_root()
 
     def git(args, **options):
-        check_unscoped_launch(state)
+        check_unscoped_preview(state)
         return _run_git(repo_path, args, **options)
 
     base_sha = git(["rev-parse", "--verify", "--end-of-options", base_ref+"^{commit}"]).stdout.decode("utf-8").strip()

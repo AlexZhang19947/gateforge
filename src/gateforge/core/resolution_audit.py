@@ -153,7 +153,8 @@ def static_index(db):
             "action": "CLOSED" if closed else "MANUAL_REQUIRED",
             "hold_reason": None if closed else ("PENDING_CONFIRM" if kind == "PENDING_CONFIRM" else stage),
         }
-        if stage in ("HTTP", "UNKNOWN"):
+        if stage in ("HTTP_READY", "HTTP", "UNKNOWN"):
+            # A child can exit after handoff but before the HTTP step commits.
             result[rid]["transport_outcome"] = "UNKNOWN"
             result[rid]["hold_reason"] = "TRANSPORT_OUTCOME_UNKNOWN"
         elif stage == "NOT_HANDED_OFF":
