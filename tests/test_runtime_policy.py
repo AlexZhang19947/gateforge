@@ -91,6 +91,7 @@ class PolicyTests(unittest.TestCase):
         which = patch("gateforge.adapters.go_runtime.shutil.which", return_value=str(self.binary))
         which.start()
         self.addCleanup(which.stop)
+        self.original_run = GoRuntime._run
         mock = patch.object(GoRuntime, "_run", autospec=True, side_effect=self.respond)
         mock.start()
         self.addCleanup(mock.stop)
@@ -106,6 +107,8 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("--auto", args)
         self.assertNotIn("GF_PRIVATE_MARKER", env)
         if args[1] == "run":
+            self.assertEqual(args[:-2].count("--title"), 1)
+            self.assertEqual(args[-4:-1], ["--title", "GateForge", "--"])
             _mark_request(env)
             step, page = history()
             for item in step:
@@ -177,6 +180,59 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(call[2]["GF_MODE"], "probe")
         for marker in ("private-value", "private-workspace", "private-credential", str(self.repo)):
             self.assertNotIn(marker, json.dumps([report,probe]))
+
+    def test_go_title_reaches_process_before_stdin_and_cannot_be_overridden(self):
+        from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+        self.configure()
+        prompt = "private --title other"
+        args = OpenCodeCliAdapter().build_command(prompt=prompt, model=self.slot["model"], effort="high")
+        home = self.root / "home"
+        home.mkdir()
+        with patch("gateforge.adapters.go_runtime.sandbox", side_effect=lambda argv, **kw: argv), \
+             patch("gateforge.adapters.go_runtime.run_in_process_group", return_value=_finished(0, "", "")) as launch:
+            from gateforge.adapters.go_runtime import GoRuntime
+            # Exercise the real transport underneath the offline _run fixture.
+            self.original_run(self.runtime, args, home, {}, home, 1)
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[-2:], ["--title", "GateForge"])
+            self.assertNotIn(prompt, argv)
+            self.assertEqual(launch.call_args.kwargs["input_text"], prompt)
+            self.assertEqual(GoRuntime._run.call_count, 0)
+            for bad in (args[:-4] + args[-2:], args[:2] + ["--title", "other"] + args[2:],
+                        args[:2] + ["--title=other"] + args[2:], args[:2] + ["--"] + args[2:],
+                        args[:-3] + ["", *args[-2:]]):
+                with self.assertRaisesRegex(RoutingPolicyError, "FIXED_TITLE_REQUIRED"):
+                    self.runtime._checked(bad, home, {}, home, 1)
+            self.assertEqual(GoRuntime._run.call_count, 0)
+
+    def test_hook_denial_beats_markers_and_never_unlocks_replay(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.ops.doctor import runtime_report
+        from gateforge.ops.usage import usage_report
+        self.configure()
+        for reason, expected in (("TITLE_REQUEST_DENIED", "TITLE_REQUEST_DENIED"),
+                                 ("private body", "HOOK_DENIED"), ("a" * 4096, "HOOK_DENIED")):
+            def respond(runtime, args, home, env, cwd, timeout):
+                result = self.respond(runtime, args, home, env, cwd, timeout)
+                if args[1] == "run":
+                    path = Path(env["GF_PRIMARY"] + ".denied")
+                    path.touch(mode=0o600, exist_ok=False)
+                    path.write_text(reason)
+                return result
+
+            GoRuntime._run.side_effect = respond
+            root = self.root / ("synthetic-" + str(len(reason)))
+            options = dict(project_id="proj-drive", config_root=self.cfg, state_root=root,
+                           slot_name="slot:coder", probe=True)
+            before = sum(a[1] == "run" for a, _, _ in self.calls)
+            report = runtime_report(**options)
+            self.assertFalse(report["ok"])
+            item, = usage_report(root, report["run_id"])["attempts"]
+            self.assertEqual(item["diagnostic"], expected)
+            self.assertEqual((item["state"], item["action"]), ("UNKNOWN", "MANUAL_REQUIRED"))
+            self.assertNotIn("private body", json.dumps([report, item]))
+            self.assertFalse(runtime_report(**options)["ok"])
+            self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), before + 1)
 
     def test_probe_needs_http_proof_and_reaped_process_group(self):
         from dataclasses import replace
@@ -491,32 +547,61 @@ const ctx = {
 }
 await plugin.setup(ctx)
 const e = {sessionID:'session',kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+// OpenCode 2.6.7 prepares the title provider before it consumes the fixed result.
+const ordering = process.env.TEST_ORDER
+const title = async () => {
+  const draft = {sessionID:e.sessionID}
+  await hooks.title(draft)
+  if (draft.result !== "GateForge") process.exit(77)
+  await hooks['model.request']({...e, kind:"title"})
+}
+if (process.env.DENIED_HOOK) await hooks[process.env.DENIED_HOOK]({private:"synthetic"})
+if (ordering === "first") await title()
 if (!process.env.NO_CONTEXT) await hooks.context({...e,system:['item'],tools:{read:{}},options:{}})
 if (process.env.EARLY_HTTP) await hooks['http.request'](e)
-await hooks['model.request'](e)
+if (ordering === "after_context") await title()
+if (ordering === "parallel") await Promise.all([hooks['model.request'](e),title()])
+else await hooks['model.request'](e)
+if (ordering === "after_primary") await title()
 if (process.env.REPEAT) await hooks['model.request'](e)
 if (process.env.REVOKE) process.env.GF_PROOF_HASH = 'changed'
 await hooks['http.request'](e)
+if (ordering === "after_http") await title()
 if (process.env.SECOND_HTTP) await hooks['http.request'](e)
 """
         (home / "package.json").write_text('{"type":"module"}')
         env.update(GF_PRIMARY=str(home / "primary"), GF_HTTP=str(home / "http"),
                    AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage),
                    MODEL_FIXTURE=json.dumps(self.catalog))
-        for overrides, expected in [({}, 0), ({"REPEAT": "yes"}, 76), ({"SECOND_HTTP":"yes"}, 76),
+        orders = ("first", "after_context", "parallel", "after_primary", "after_http")
+        denied_hooks = {"retry": "RETRY_DENIED", "compaction": "AUXILIARY_REQUEST_DENIED",
+                        "generate": "AUXILIARY_REQUEST_DENIED"}
+        cases = [({"TEST_ORDER": order}, 76) for order in orders]
+        cases.extend(({"DENIED_HOOK": hook}, 76) for hook in denied_hooks)
+        for overrides, expected in cases + [({}, 0), ({"REPEAT": "yes"}, 76), ({"SECOND_HTTP":"yes"}, 76),
                                     ({"EARLY_HTTP":"yes"}, 76), ({"NO_CONTEXT":"yes"}, 76),
                                     ({"GF_PRIMARY":""}, 76), ({"GF_CATALOG":str(home/"catalog")},76),
                                     ({"REVOKE":"yes"},76), ({"GF_EXPIRY":"1"},76),
                                     ({"GF_ACCOUNT":"wrong"},76), ({"GF_MIN_REMAINING":"90"},76),
                                     ({"GF_PROOF_HASH":"wrong"},76), ({"USAGE_FIXTURE":"{}"},76)]:
-            with self.subTest(overrides=list(overrides)):
+            with self.subTest(overrides=list(overrides), order=overrides.get("TEST_ORDER"),
+                              hook=overrides.get("DENIED_HOOK")):
+                denied = home / "primary.denied"
+                denied.unlink(missing_ok=True)
                 (home / "primary").unlink(missing_ok=True)
                 (home / "http").unlink(missing_ok=True)
                 (home / "primary.context").unlink(missing_ok=True)
                 p = subprocess.run([node,"--input-type=module","-e",code], cwd=home, env={**env,**overrides},
                                    capture_output=True,timeout=10)
                 self.assertEqual(p.returncode, expected, p.stderr[:160])
+                if "DENIED_HOOK" in overrides:
+                    self.assertEqual(denied.read_text(), denied_hooks[overrides["DENIED_HOOK"]])
+                if "TEST_ORDER" in overrides:
+                    self.assertTrue(denied.is_file())
+                    self.assertEqual(denied.read_text(), "TITLE_REQUEST_DENIED")
+                    self.assertEqual((home / "http").exists(), overrides["TEST_ORDER"] == "after_http")
                 if expected == 0:
+                    self.assertFalse(denied.exists())
                     self.assertTrue((home / "http").is_file())
                 if overrides.get("REVOKE") or overrides.get("GF_CATALOG"):
                     self.assertFalse((home / "http").exists())

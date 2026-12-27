@@ -173,6 +173,13 @@ Put this policy on the Go pool or on the coder or auditor slot in the external m
 }
 ```
 
+Go sessions receive a fixed `--title GateForge` before prompt admission. This avoids
+automatic title preparation in OpenCode 2.6.7. A title hook result alone takes
+effect after the model request hook. Unexpected title requests still stop the
+dispatch with `TITLE_REQUEST_DENIED` when the private marker is available. This
+diagnostic cannot establish whether an earlier primary request reached the
+provider. Keep unknown attempts blocked for reconciliation.
+
 OpenCode 2.6.7 uses the `device` login method for the OAuth connection. Run
 `opencode auth login opencode --standalone --method device` only after preparing
 the isolated environment below. Standalone mode starts the same approved executable

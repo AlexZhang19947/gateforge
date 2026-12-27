@@ -173,6 +173,11 @@ OpenCode 的每个可见步骤必须与同一会话中的原生响应消息顺�
 }
 ```
 
+Go 会话在提交提示前固定使用 `--title GateForge`，避免触发自动标题生成。OpenCode 2.6.7
+在模型请求钩子之后才使用标题钩子的返回值。若仍收到标题请求，运行时会阻断派发，成功保存
+私有标记时显示 `TITLE_REQUEST_DENIED`。这个错误码无法判断较早的主请求是否已到达供应商，
+未知尝试仍须保留并人工核对。
+
 OpenCode 2.6.7 使用 `device` 登录方式建立 OAuth 连接。先按下文准备隔离环境，再在其中执行
 `opencode auth login opencode --standalone --method device`。Go 沙箱允许已核准的同一个
 可执行文件启动本机回环服务并读取系统时区数据，其他程序仍无法执行。冷启动时要核对命令行

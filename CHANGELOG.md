@@ -4,6 +4,7 @@ All notable changes to GateForge are documented in this file.
 
 ## Unreleased
 
+- Pre-name Go sessions to avoid automatic title requests. Record bounded hook denial codes without changing retry permissions.
 - Aligned standalone Go preflight with the OpenCode 2.6.7 sandbox, plugin catalog and usage API.
 - Added per-attempt usage evidence and the read-only `gateforge usage` report with separate provider, reference price, subscription and cash fields.
 - Indexed offline model acceptance criteria and regression tests in [the evidence registry](docs/acceptance.json).

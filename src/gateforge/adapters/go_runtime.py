@@ -12,8 +12,9 @@ import time
 from pathlib import Path
 
 from gateforge.adapters.isolation import clean_env, sandbox
-from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+from gateforge.adapters.opencode_cli import GO_TITLE, OpenCodeCliAdapter
 from gateforge.adapters.process_utils import run_in_process_group
+from gateforge.core.metering import HOOK_DENIALS
 from gateforge.core.model_invocation import digest
 from gateforge.routing.config import load_models_config, load_project_profile
 from gateforge.routing.policy import RoutingPolicyError, build_frozen_routing_snapshot
@@ -92,14 +93,22 @@ const sha = text => createHash('sha256').update(text).digest('hex')
 export default {
   id: 'gateforge-constraints',
   async setup(ctx) {
-    const deny = () => process.exit(76)
     const dispatch = !!process.env.GF_PRIMARY && !process.env.GF_CATALOG
+    const deny = (code = 'HOOK_DENIED') => {
+      // Only this dispatch can write its private, first-failure marker.
+      if (dispatch) {
+        try {
+          writeFileSync(process.env.GF_PRIMARY + '.denied', code, {mode: 0o600, flag: 'wx'})
+        } catch {}
+      }
+      process.exit(76)
+    }
     const probe = process.env.GF_MODE === 'probe'
     let count = 0, requests = 0, transfers = 0, approved = false, session
-    await ctx.session.hook('retry', deny)
+    await ctx.session.hook('retry', () => deny('RETRY_DENIED'))
     await ctx.session.hook('title', e => { e.result = 'GateForge' })
-    await ctx.session.hook('compaction', deny)
-    await ctx.session.hook('generate', deny)
+    await ctx.session.hook('compaction', () => deny('AUXILIARY_REQUEST_DENIED'))
+    await ctx.session.hook('generate', () => deny('AUXILIARY_REQUEST_DENIED'))
     const check = async () => {
         const env = process.env
         const integrations = (await ctx.integration.list()).data
@@ -113,27 +122,30 @@ export default {
           })).data
         if (connections.length !== 1 || connections[0].type !== 'credential' ||
             connections[0].method !== 'oauth' ||
-            sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT ||
-            sha(current.workspace.id) !== env.GF_WORKSPACE || ('active' in current.go && current.go.active !== true)) deny()
+            sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT) deny('ACCOUNT_MISMATCH')
+        if (sha(current.workspace.id) !== env.GF_WORKSPACE) deny('WORKSPACE_MISMATCH')
+        if (!current.go || ('active' in current.go && current.go.active !== true)) deny('GO_UNAVAILABLE')
         for (const settings of [current,current.go]) {
           for (const key of ['useBalance','allowPaidFallback','autoPurchase'])
-            if (key in settings && settings[key] !== false) deny()
+            if (key in settings && settings[key] !== false) deny('PAID_FALLBACK_ENABLED')
         }
         for (const key of ['rolling','weekly','monthly']) {
           const w = current.go[key]
           if (w.limited !== false || !Number.isFinite(w.percent) || w.percent < 0 ||
-              100 - w.percent < Number(env.GF_MIN_REMAINING)) deny()
+              100 - w.percent < Number(env.GF_MIN_REMAINING)) deny('QUOTA_BLOCKED_' + key.toUpperCase())
         }
         if (!(Date.now() < Number(env.GF_EXPIRY) * 1000) ||
-            sha(readFileSync(env.GF_PROOF)) !== env.GF_PROOF_HASH) deny()
+            sha(readFileSync(env.GF_PROOF)) !== env.GF_PROOF_HASH) deny('BILLING_UNVERIFIED')
     }
     const primary = e => e.kind === 'primary' && e.model.providerID === 'opencode-go' &&
         e.model.id === process.env.GF_MODEL && e.model.variant === process.env.GF_VARIANT
     await ctx.session.hook('model.request', async e => {
       try {
         const env = process.env
+        if (e.kind === 'title') deny('TITLE_REQUEST_DENIED')
+        if (e.kind !== 'primary') deny('AUXILIARY_REQUEST_DENIED')
         if (!dispatch || !primary(e) || !session || session !== e.sessionID ||
-            (probe && ++requests !== 1)) deny()
+            (probe && ++requests !== 1)) deny('PRIMARY_REQUEST_DENIED')
         await check()
         writeFileSync(env.GF_PRIMARY, 'primary', {mode: 0o600, flag: env.GF_MODE === 'probe' ? 'wx' : 'w'})
         approved = true
@@ -141,25 +153,25 @@ export default {
     })
     await ctx.session.hook('http.request', async e => {
       try {
-        if (!dispatch || !approved || !primary(e) || session !== e.sessionID) deny()
+        if (!dispatch || !approved || !primary(e) || session !== e.sessionID) deny('HTTP_REQUEST_DENIED')
         if (probe) {
-          if (++transfers !== 1) deny()
+          if (++transfers !== 1) deny('HTTP_REQUEST_DENIED')
           await check()
           writeFileSync(process.env.GF_HTTP, 'http', {mode: 0o600, flag: 'wx'})
         }
       } catch { deny() }
     })
     await ctx.session.hook('context', e => {
-      if (!dispatch || !e.sessionID || (session && session !== e.sessionID)) deny()
+      if (!dispatch || !e.sessionID || (session && session !== e.sessionID)) deny('CONTEXT_DENIED')
       if (probe) {
-        if (++count > 1) deny()
+        if (++count > 1) deny('CONTEXT_DENIED')
         e.system.length = 0
         e.options.maxTokens = 128
       }
       const tools = probe ? [] : ['read','glob','grep']
       if (process.env.GF_MODE === 'implement') tools.push('write','edit','apply_patch')
       for (const k of Object.keys(e.tools)) if (!tools.includes(k)) delete e.tools[k]
-      if (probe && (Object.keys(e.tools).length || e.system.length || e.options.maxTokens !== 128)) deny()
+      if (probe && (Object.keys(e.tools).length || e.system.length || e.options.maxTokens !== 128)) deny('CONTEXT_DENIED')
       if (probe) {
         try {
           writeFileSync(process.env.GF_PRIMARY + '.context', 'context', {mode: 0o600, flag: 'wx'})
@@ -225,7 +237,7 @@ class GoRuntime:
         binary_id = h.hexdigest()
         require(binary_id == proof.get("binary_sha256"), "UNAPPROVED_EXECUTABLE")
         identity = digest([self.slot, self.project, self.mode, str(self.directory), db_ref,
-                           str(binary), binary_id, proof, _PLUGIN, "standalone"])
+                           str(binary), binary_id, proof, _PLUGIN, "standalone", GO_TITLE])
         require(self.identity in (None, identity), "RUNTIME_DRIFT")
         return binary, proof, identity, hashlib.sha256(raw).hexdigest()
 
@@ -281,6 +293,10 @@ class GoRuntime:
         nonce = secrets.token_hex(16)
         primary, http = home / ("primary-" + nonce), home / ("http-" + nonce)
         if args[1] == "run":
+            # An earlier option terminator or a second title can defeat pre-naming.
+            model = f"opencode-go/{self.slot['model_id']}#{self.slot['effort']}"
+            require(args[1:-1] == ["run", "--standalone", "--format", "json", "--model", model,
+                                   "--title", GO_TITLE, "--"], "FIXED_TITLE_REQUIRED")
             env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http)}
         else:
             require(not env.get("GF_PRIMARY") and not env.get("GF_HTTP"), "METADATA_SCOPE_CONFLICT")
@@ -289,6 +305,12 @@ class GoRuntime:
         require(cleanup.get("reaped") is True and cleanup.get("process_group_terminated") is True,
                 "PROCESS_GROUP_UNRESOLVED")
         if args[1] == "run":
+            denied = primary.with_suffix(".denied")
+            if denied.exists() or denied.is_symlink():
+                _private(denied)
+                with denied.open("rb") as stream:
+                    code = stream.read(64).decode("ascii", errors="replace")
+                raise RoutingPolicyError(code if code in HOOK_DENIALS else "HOOK_DENIED")
             markers = [(primary, "PRIMARY_HOOK_UNVERIFIED")]
             if self.mode == "probe":
                 markers.insert(0, (primary.with_suffix(".context"), "CONTEXT_UNVERIFIED"))

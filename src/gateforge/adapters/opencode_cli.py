@@ -11,6 +11,11 @@ from gateforge.adapters.process_utils import call_runner
 from gateforge.adapters.opencode_runtime import observed_events, parse_stream, read_steps, selector
 
 
+# Set before first prompt admission. A default or empty title starts a second
+# model preparation in OpenCode 2.6.7 even with a fixed title hook result.
+GO_TITLE = "GateForge"
+
+
 class OpenCodeCliAdapter:
     """ExecutorAdapter implementation for OpenCode's non-interactive JSON event stream."""
 
@@ -31,8 +36,11 @@ class OpenCodeCliAdapter:
         if read_only:
             raise RuntimeError("UNSUPPORTED: OpenCode read-only isolation is not established")
         name, variant = selector(model, effort)
-        return [self._binary, "run", "--standalone", "--format", "json",
-                "--model", f"{name}#{variant}", "--", prompt]
+        args = [self._binary, "run", "--standalone", "--format", "json",
+                "--model", f"{name}#{variant}"]
+        if name.startswith("opencode-go/"):
+            args.extend(["--title", GO_TITLE])
+        return [*args, "--", prompt]
 
     def invoke(
         self, *, prompt: str, cwd: str, model: str, effort: str,
