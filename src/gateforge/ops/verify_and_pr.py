@@ -479,7 +479,8 @@ def run_independent_verify(
             raise VerifyGitError("Different review worktree")
         if (_git_bytes(repo_root, ["rev-parse", "HEAD"]).decode().strip() != head_sha
                 or _git_bytes(repo_root, ["rev-parse", "HEAD^{tree}"]).decode().strip() != candidate["merge_tree_sha"]
-                or _git_bytes(repo_root, ["status", "--porcelain", "--", ".", ":(exclude).trace/"])):
+                or _git_bytes(repo_root, ["status", "--porcelain", "-uno"])
+                or _git_bytes(repo_root, ["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).trace/"])):
             raise VerifyGitError("Review input drift")
 
     check_input()
@@ -754,7 +755,7 @@ def open_pr_with_wal(
     key = f"pr_create:{repo_id}:{branch_name}"
 
     def before_write(conn: Any) -> None:
-        guard_tx(conn, run, "MERGE", own_pr=key)
+        guard_tx(conn, run, "MERGE", own_operation=key)
         verified = require_release(conn, run, head=request.get("head_sha"))
         if pre_dispatch_tx_check:
             pre_dispatch_tx_check(conn)

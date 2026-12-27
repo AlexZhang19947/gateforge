@@ -367,7 +367,7 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
                 partial_changed_files=["app.py"],
             )
 
-    def test_orchestrator_switches_once_on_timeout_and_never_on_auth_failure(self) -> None:
+    def test_orchestrator_preserves_timeout_changes_and_never_switches_on_auth_failure(self) -> None:
         repo = self.tmp / "repo"
         cfg = self.tmp / "cfg"
         state = self.tmp / "state"
@@ -430,7 +430,23 @@ class TestBatch1TimeoutReconcileAndPoolSwitch(unittest.TestCase):
             fallback_adapter_override=fb,
             local_check_commands=[],
         )
-        self.assertTrue(summary["ok"])
+        self.assertFalse(summary["ok"])
+        self.assertEqual(fb.calls, 0)
+        self.assertEqual(summary["status"], "BLOCKED")
+        self.assertEqual((Path(summary["worktree_path"]) / "app.py").read_text(), "x = 2\n")
+
+        class _Unavailable(_TimeoutAdapter):
+            def invoke(self, **kwargs):
+                return EngineInvocationResult(exit_code=1, stdout="", stderr="rate limit", declared_model=kwargs["model"],
+                                              actual_model=kwargs["model"], exit_reason="executor_unavailable",
+                                              cleanup_receipt={"reaped": True, "process_group_terminated": True})
+
+
+        summary = run_delivery_pipeline(
+            project_id="demo", repo_key="backend", goal="clean rate-limit fallback", config_root=cfg,
+            state_root=state, run_id="clean_fallback", adapter_override=_Unavailable(), fallback_adapter_override=fb,
+            local_check_commands=[])
+        self.assertTrue(summary["ok"], summary)
         self.assertEqual(fb.calls, 1)
         self.assertEqual(summary["pool_switch"]["to_pool"], "p_fallback")
 
@@ -741,15 +757,31 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                                         head_sha=head_sha, merge_tree_sha="c"*40, diff_text="diff",
                                         changed_files=["a"], expected_paths=["a"], high_risk_paths=[], local_checks=[])
         cand_id = h["candidate"]["candidate_id"]
-        evidence = {"invocation_id": "fixture", "verified": True}
+        run = self.store.get_run(rid)
+        evidence = {"invocation_id": "fixture", "verified": True, "completed": True, "slot": "slot:coder",
+                    "round": 1, "owner_epoch": ep, "input_head": "a"*40, "request_digest": "input",
+                    "declared_model": "gpt-6.2-sol", "actual_model": "gpt-6.2-sol", "requested_variant": "high",
+                    "source": "codex_turn", "native_steps": [], "routing_digest": digest(run["routing_snapshot"])}
+        for changes in ({"round": 2}, {"slot": "slot:auditor"}, {"input_head": "f"*40},
+                        {"completed": False}, {"owner_epoch": 2}, {"actual_model": "other"},
+                        {"routing_digest": "stale"}, {"source": "synthetic_test"}):
+            with self.subTest(changes=changes):
+                invalid = dict(evidence, **changes)
+                self.store.add_receipt(rid, ep, "model_verification", invalid)
+                with self.assertRaises(TransitionError):
+                    bind_execution(self.store, run, h, invalid, "a"*40, "fixture")
+        self.assertEqual(self.store.list_receipts(rid, "execution_binding"), [])
         self.store.add_receipt(rid, ep, "model_verification", evidence)
         bind_execution(self.store, run, h, evidence, "a"*40, "fixture")
+        with self.assertRaises(TransitionError):
+            bind_execution(self.store, run, h, evidence, "a"*40, "fixture")
         self.fsm.submit_handoff(rid, ep, h)
         verdict = build_verdict(verdict_id="review", run_id=rid, round_num=1, bound_candidate_id=cand_id,
                                 ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
                                 findings=[], oscillation_detected=False)
         authority = {"source": "NATIVE_MODEL_REVIEW", "candidate_id": cand_id, "verdict_id": "review",
-                     "routing_digest": digest(run["routing_snapshot"]), "verification": evidence}
+                     "routing_digest": digest(run["routing_snapshot"]), "verification": dict(evidence, slot="slot:auditor",
+                         declared_model="gpt-6.3-astra", actual_model="gpt-6.3-astra")}
         receipt = self.store.add_receipt(rid, ep, "review_authority", authority, candidate_id=cand_id)
         verdict["review_evidence"] = {"id": receipt, "digest": digest(authority), "source": authority["source"]}
         self.fsm.submit_verdict(rid, ep, verdict)

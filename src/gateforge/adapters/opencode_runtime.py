@@ -87,7 +87,7 @@ def parse_stream(stdout: str) -> tuple[str, list[str], str, dict[str, int]]:
     return session, steps, "".join(text), usage
 
 
-def read_steps(payload: str, session: str, steps: list[str]) -> tuple[dict[str, str], ...]:
+def read_steps(payload: str, session: str, steps: list[str], final_text: str, counts: dict[str, int]) -> tuple[dict[str, str], ...]:
     page = json.loads(payload)
     if not isinstance(page["cursor"], dict) or any(page["cursor"].get(k) for k in ("next", "previous")):
         raise ValueError("incomplete native message history")
@@ -95,6 +95,21 @@ def read_steps(payload: str, session: str, steps: list[str]) -> tuple[dict[str, 
     for row in page["data"]:
         if row.get("sessionID", session) != session or row["type"] != "assistant":
             raise ValueError("unrelated native message")
+        for signal in ("retry", "error"):
+            if row.get(signal) is not None:
+                counts[signal] = counts.get(signal, 0) + 1
+                raise ValueError("native step was retried or failed")
+        content = row["content"]
+        if not isinstance(content, list):
+            raise ValueError("missing assistant content")
+        for part in content:
+            if part["type"] == "tool" and part["name"] in ("task", "agent"):
+                counts["subagent"] = counts.get("subagent", 0) + 1
+                raise ValueError("subagent execution not supported")
+        if row["id"] == steps[-1]:
+            text = "".join(part["text"] for part in content if part["type"] == "text")
+            if text != final_text:
+                raise ValueError("native output differs from stream")
         m = row["model"]
         records.append(dict(message_id=row["id"], provider=m["providerID"], model=m["id"],
                             variant=m["variant"], finish=row["finish"]))

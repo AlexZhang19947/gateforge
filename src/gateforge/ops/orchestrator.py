@@ -31,6 +31,7 @@ from gateforge.routing.identity import resolve_adapter, verify_invocation
 from gateforge.routing.policy import (
     RoutingPolicyError,
     FORBIDDEN_SWITCH_REASONS,
+    UNSUPPORTED_POLICIES,
     PoolSwitchDeniedError,
     RoutingPolicyError,
     build_frozen_routing_snapshot,
@@ -88,7 +89,7 @@ def create_isolated_worktree(
 def select_adapter_for_slot(slot_cfg: dict[str, Any]) -> Any:
     """Select an execution adapter from a frozen slot config (engine / pool / provider)."""
     adapter = resolve_adapter(slot_cfg)
-    if any(slot_cfg.get(k) for k in ("subscription_policy", "billing_policy", "permission_profile", "execution_policy")):
+    if any(k in slot_cfg for k in UNSUPPORTED_POLICIES):
         raise RoutingPolicyError("UNSUPPORTED: runtime policy enforcement is not available")
     return {"codex_cli": CodexCliAdapter, "opencode_cli": OpenCodeCliAdapter, "orca_host": OrcaHostAdapter}[adapter]()
 
@@ -502,8 +503,8 @@ def run_delivery_pipeline(
     effective_timeout = resolve_executor_timeout_seconds(track, timeout_seconds)
     pool_switch_record: dict[str, Any] | None = None
 
-    _check_tree(worktree_path, branch_name, base_sha)
     while True:
+        _check_tree(worktree_path, branch_name, base_sha)
         invocation_id = uuid.uuid4().hex
         execution.guard(store, run, "IMPLEMENT")
         invocation_error: str | None = None
@@ -542,8 +543,11 @@ def run_delivery_pipeline(
                 "track": run["track"],
             }
 
-        verification_payload.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
-                                    input_head=base_sha, round=int(run["round"]) + 1)
+        verification_payload.update(
+            invocation_id=invocation_id, request_digest=execution.digest(prompt),
+            owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
+            input_head=base_sha, round=int(run["round"]) + 1,
+        )
         store.add_receipt(resolved_run_id, epoch, "model_verification", verification_payload)
 
         if invocation is None:
@@ -611,7 +615,7 @@ def run_delivery_pipeline(
                 model_verified=model_verified,
             )
             stopped = _is_executor_confirmed_stopped(invocation)
-            if slot_cfg.get("fallback_pools"):
+            if slot_cfg.get("fallback_pools") and partial_files == [] and not inv_timed_out:
                 try:
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
                         store=store,

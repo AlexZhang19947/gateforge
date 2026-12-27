@@ -613,7 +613,8 @@ def run_discuss(
                 except ValueError:
                     valid = False
             else:
-                valid = ("/" not in declared_model and declared_model != "unknown"
+                source = raw.get("evidence_source") if isinstance(raw, dict) else getattr(raw, "evidence_source", None)
+                valid = (source != "synthetic_test" and "/" not in declared_model and declared_model != "unknown"
                          and invocation["actual_model"] == declared_model)
         parsed = _parse_json_object(stdout) if valid else None
         report_entry: dict[str, Any] = {

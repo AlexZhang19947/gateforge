@@ -26,8 +26,12 @@ def resolve_adapter(slot: dict[str, Any]) -> str:
     model = slot.get("model", "")
     if model and name == "opencode_cli":
         canonical, _ = selector(model, slot.get("effort", "medium"))
-        if provider == "opencode-go" and not canonical.startswith("opencode-go/"):
-            raise ValueError("OpenCode Go channel mismatch")
+        channel = canonical.split("/", 1)[0]
+        channels = {"opencode", "opencode-go"} if provider == "opencode" else {provider}
+        if channel not in channels or slot.get("provider_id", channel) != channel:
+            raise ValueError("OpenCode channel mismatch")
+    elif slot.get("provider_id", provider) != provider:
+        raise ValueError("Conflicting provider identity")
     elif model.startswith(("opencode-go/", "opencode/")):
         raise ValueError("OpenCode model requires OpenCode adapter")
     return name
@@ -43,9 +47,10 @@ def verify_invocation(slot: dict[str, Any], result: EngineInvocationResult, *, r
         status = "VERIFIED" if result.actual_model == model else ("MISMATCH" if result.actual_model else "UNVERIFIED")
     if result.declared_model != model:
         status = "MISMATCH"
-    if result.evidence_source == "synthetic_test":
+    if result.evidence_source not in {"adapter_metadata", "native_assistant_message", "codex_turn", "orca_read"}:
         status = "UNVERIFIED"
     return {
+        "completed": result.exit_code == 0 and not result.timed_out,
         "slot": role, "declared_model": model, "requested_variant": effort,
         "actual_model": result.actual_model, "session_id": result.session_id,
         "observed_events": result.observed_events,

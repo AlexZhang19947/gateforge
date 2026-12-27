@@ -40,6 +40,7 @@ class OpenCodeCliAdapter:
         cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
         deadline = time.monotonic() + timeout_seconds
         raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
+        counts = observed_events(raw.stdout)
         session = actual = usage = None
         text, steps = "", ()
         if not raw.timed_out and raw.exit_code == 0:
@@ -54,7 +55,7 @@ class OpenCodeCliAdapter:
                 page = call_runner(self._runner, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
                 if page.exit_code or page.timed_out:
                     raise ValueError("native lookup incomplete")
-                steps = read_steps(page.stdout, session, ids)
+                steps = read_steps(page.stdout, session, ids, text, counts)
                 actual = steps[-1]["provider"] + "/" + steps[-1]["model"]
             except (ValueError, TypeError, KeyError, AttributeError, OSError):
                 # Never upgrade stdout, tool input or selected defaults to identity proof.
@@ -63,6 +64,6 @@ class OpenCodeCliAdapter:
             exit_code=raw.exit_code, stdout=text, stderr=raw.stderr,
             declared_model=model, actual_model=actual, session_id=session, usage=usage,
             timed_out=raw.timed_out, exit_reason=raw.exit_reason, cleanup_receipt=raw.cleanup_receipt,
-            observed_events=observed_events(raw.stdout),
+            observed_events=counts,
             native_steps=steps, evidence_source="native_assistant_message" if steps else "unknown",
         )

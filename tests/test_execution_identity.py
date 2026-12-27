@@ -26,6 +26,7 @@ def history():
                              ("step_finish", {"reason": reason, "tokens": {"input": index + 2}})):
             stream.append({"sessionID": "ses_original", "type": kind, "part": {**part, **fields}})
         rows.append({"id": mid, "type": "assistant", "sessionID": "ses_original", "finish": reason,
+                     "content": [{"type": "text", "text": f"reply-{index}"}],
                      "model": {"providerID": "opencode-go", "id": NAME, "variant": "high"}})
     return stream, {"data": rows, "cursor": {}}
 
@@ -114,6 +115,16 @@ class Identity(unittest.TestCase):
                 self.assertFalse(check(result)["verified"])
                 self.assertEqual(result.stdout, "")
 
+    def test_native_only_errors_and_replaced_output(self):
+        for change in ({"retry": {"attempt": 2}}, {"error": {}}, {"content": []},
+                       {"content": [{"type": "tool", "name": "task"}]}):
+            with self.subTest(change=change):
+                stream, page = history()
+                page["data"][-1].update(change)
+                result, _ = replay(stream, page)
+                self.assertFalse(check(result)["verified"])
+                self.assertEqual(result.stdout, "")
+
     def test_ac41_untrusted_participant_excluded(self):
         stream, page = history()
         page["data"][0]["model"]["variant"] = "low"
@@ -124,6 +135,16 @@ class Identity(unittest.TestCase):
                                    adapter_factory=lambda participant: Mock(invoke=Mock(return_value=result)))
         self.assertFalse(artifact["participant_reports"][0]["ok"])
         self.assertEqual(artifact["families"], [])
+
+    def test_ac89_slot_conflicts_and_unavailable_policy_rejected_before_dispatch(self):
+        from gateforge.routing.policy import build_frozen_routing_snapshot, RoutingPolicyError
+        pool = dict(provider="opencode", engine="cli", allowed_data_tiers=["private"])
+        for override in ({"provider_id": "other"}, {"adapter": "codex_cli"}, {"billing_policy": {"limit": 0}},
+                         {"variant": "low"}, {"model": "other/other"}, {"model_id": "unrelated"}):
+            with self.subTest(override=override), self.assertRaises(RoutingPolicyError):
+                build_frozen_routing_snapshot(
+                    models_cfg={"pools": {"p": pool}, "slots": {"slot:coder": {**SLOT, "pool": "p", **override}}},
+                    profile={"project_id": "demo", "allowed_providers": ["opencode"]}, track="standard")
 
     def test_ac88_89_pool_names_cannot_change_adapter(self):
         for label in ("host", "secondary", "opencode", "primary"):

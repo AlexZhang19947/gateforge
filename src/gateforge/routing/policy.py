@@ -21,6 +21,8 @@ class PoolSwitchDeniedError(RoutingPolicyError):
 
 
 MAX_AUTO_SWITCHES_PER_SCOPE = 1
+UNSUPPORTED_POLICIES = ("subscription_policy", "billing_policy", "permission_profile",
+                        "execution_policy", "identity_policy")
 
 FORBIDDEN_SWITCH_REASONS = frozenset(
     {
@@ -56,6 +58,7 @@ def _resolve_pool_slot(
     *,
     slot_name: str,
     pool_name: str,
+    spec: dict[str, Any],
     model: str,
     effort: str,
     pools: dict[str, Any],
@@ -84,16 +87,28 @@ def _resolve_pool_slot(
         "model": model,
         "effort": effort,
     }
-    if "adapter" in pool:
-        slot["adapter"] = pool["adapter"]
+    for field in ("adapter", "provider_id", "model_id", "variant", "provider", "engine"):
+        if field in spec and field in pool and spec[field] != pool[field]:
+            raise RoutingPolicyError(f"Conflicting pool and slot {field}")
+        if field in spec or field in pool:
+            slot[field] = spec.get(field, pool.get(field))
+    if slot["provider"] != provider:
+        raise RoutingPolicyError("Cannot replace pool provider")
+    if slot.get("variant", effort) != effort:
+        raise RoutingPolicyError("Conflicting variant")
+    if slot.get("model_id", model.split("/", 1)[-1].split("#")[0]) != model.split("/", 1)[-1].split("#")[0]:
+        raise RoutingPolicyError("Conflicting model_id")
     if provider in {"openai", "opencode", "opencode-go", "deepseek", "host_runtime"} or "adapter" in slot:
         try:
             slot["adapter"] = resolve_adapter(slot)
         except ValueError as exc:
             raise RoutingPolicyError(str(exc)) from exc
-    for field in ("subscription_policy", "billing_policy", "permission_profile", "execution_policy"):
-        if field in pool:
-            slot[field] = copy.deepcopy(pool[field])
+    if slot.get("adapter") == "opencode_cli":
+        slot["provider_id"], slot["model_id"] = model.split("#", 1)[0].split("/", 1)
+        slot["variant"] = effort
+    for field in UNSUPPORTED_POLICIES:
+        if field in pool or field in spec:
+            raise RoutingPolicyError(f"UNSUPPORTED: cannot enforce {field}")
     return slot
 
 
@@ -104,6 +119,8 @@ def build_frozen_routing_snapshot(
     track: str,
 ) -> dict[str, Any]:
     """Freeze the effective routing snapshot at run creation so hot-reloading models.json never mutates in-flight runs."""
+    if any(k in profile or k in models_cfg for k in UNSUPPORTED_POLICIES):
+        raise RoutingPolicyError("UNSUPPORTED: runtime policies require capability verification")
     allowed_providers = set(profile.get("allowed_providers", []))
     data_tier = profile.get("data_tier", "private")
     pools = models_cfg.get("pools", {})
@@ -119,6 +136,7 @@ def build_frozen_routing_snapshot(
         primary = _resolve_pool_slot(
             slot_name=slot_name,
             pool_name=spec["pool"],
+            spec=spec,
             model=spec["model"],
             effort=spec.get("effort", "medium"),
             pools=pools,
@@ -155,6 +173,7 @@ def build_frozen_routing_snapshot(
                 _resolve_pool_slot(
                     slot_name=f"{slot_name}:fallback",
                     pool_name=fb_pool,
+                    spec=fb if isinstance(fb, dict) else {},
                     model=fb_model,
                     effort=fb_effort,
                     pools=pools,

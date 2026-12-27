@@ -538,6 +538,31 @@ class TestVerifyAndPr(unittest.TestCase):
             run_independent_verify(run_id="wrong", state_root=self.state_root, repo_path=self.repo,
                                    ci_exit_code=0, reviewer_adapter_override=adapter)
         self.assertFalse(self._store().get_contracts("wrong", "verification_verdict.v1"))
+        from unittest.mock import Mock
+        for channel, variant in (("opencode", "high"), ("opencode-go", "low")):
+            reviewer = Mock()
+            name = "deepseek-v4.1-flash"
+            reviewer.invoke.return_value = EngineInvocationResult(
+                exit_code=0, stdout='{"findings":[]}', stderr="", declared_model="opencode-go/" + name,
+                actual_model=channel + "/" + name, session_id="ses_fixture", evidence_source="native_assistant_message",
+                native_steps=({"message_id": "msg_1", "provider": channel, "model": name,
+                               "variant": variant, "finish": "stop"},))
+            with self.assertRaises(RoutingPolicyError):
+                run_independent_verify(run_id="wrong", state_root=self.state_root, repo_path=self.repo,
+                                       ci_exit_code=0, reviewer_adapter_override=reviewer)
+            reviewer.invoke.assert_called_once()
+            self.assertFalse(self._store().get_contracts("wrong", "verification_verdict.v1"))
+
+    def test_ac90_override_must_be_bound_to_this_candidate(self):
+        self._start_run("override")
+        self._submit_handoff("override")
+        for auth in (None, {"actor": "a", "reason": "manual", "authorization_ref": "r", "candidate_id": "stale"}):
+            with self.assertRaises(PermissionError):
+                run_independent_verify(run_id="override", state_root=self.state_root, repo_path=self.repo,
+                                       ci_exit_code=0, findings_override=[], allow_findings_override=True,
+                                       override_authority=auth)
+        self.assertFalse(self._store().get_contracts("override", "verification_verdict.v1"))
+
 
 
 if __name__ == "__main__":

@@ -603,6 +603,7 @@ def _execute_implement_step(
             return _fail_pre_handoff(str(exc))
     evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
     evidence.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
+                    owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
                     input_head=input_head, round=int(run["round"]) + 1)
     store.add_receipt(run_id, owner_epoch, "model_verification", evidence)
     if invocation.exit_code != 0 or getattr(invocation, "timed_out", False):

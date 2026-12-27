@@ -100,18 +100,25 @@ class TestCodexCliAdapter(unittest.TestCase):
         self.assertIsNone(result.actual_model)
         self.assertIsNone(result.session_id)
         self.assertIsNone(result.usage)
-        self.assertEqual(result.stdout, "plain text response without metadata")
+        self.assertEqual(result.stdout, "")
 
-    def test_plain_text_explicit_metadata_is_parsed(self) -> None:
+    def test_plain_text_not_accepted_as_runtime_proof(self) -> None:
         stdout = "model: gpt-5-codex\nsession_id: thr_plain\nusage: {\"input_tokens\": 3}\n"
         runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
         adapter = CodexCliAdapter(runner=runner)
 
         result = adapter.invoke(prompt="hello", cwd="/tmp/project", model="gpt-5-codex", effort="medium")
 
-        self.assertEqual(result.actual_model, "gpt-5-codex")
-        self.assertEqual(result.session_id, "thr_plain")
-        self.assertEqual(result.usage, {"input_tokens": 3})
+        self.assertIsNone(result.actual_model)
+        self.assertIsNone(result.session_id)
+        self.assertIsNone(result.usage)
+
+    def test_findings_cannot_supply_codex_identity(self):
+        for output in ('{"model":"gpt-test","findings":[]}', '{"type":"turn.completed","model":"gpt-test"}'):
+            runner = RecordingRunner([ProcessResult(0, output, "")])
+            result = CodexCliAdapter(runner=runner).invoke(prompt="review", cwd=".", model="gpt-test", effort="high")
+            self.assertIsNone(result.actual_model)
+            self.assertEqual(result.evidence_source, "unknown")
 
 
 class TestOpenCodeCliAdapter(unittest.TestCase):
@@ -262,7 +269,7 @@ class TestAdapterVerificationLinkage(unittest.TestCase):
             )
 
     def test_verification_passes_when_adapter_reports_actual_model(self) -> None:
-        stdout = json.dumps(
+        stdout = json.dumps({"type": "thread.started", "thread_id": "thread"}) + "\n" + json.dumps(
             {
                 "type": "turn.completed",
                 "model": "gpt-5-codex",
