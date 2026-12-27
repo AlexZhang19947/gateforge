@@ -39,9 +39,12 @@ class ProbeTests(unittest.TestCase):
         self.rid = self.old.run_id
         self.store = ControlPlaneStore(self.root / "state.db")
         self.now = int(time.time())
-        clock = patch("time.time", side_effect=lambda: self.now)
-        clock.start()
-        self.addCleanup(clock.stop)
+        # Historical fixture timestamps and witness checks must share the
+        # same clock, including samples created after a second boundary.
+        for name, scale in (("time.time", 1), ("time.time_ns", 1_000_000_000)):
+            clock = patch(name, side_effect=lambda scale=scale: self.now * scale)
+            clock.start()
+            self.addCleanup(clock.stop)
 
     def seal(self):
         self.lab.migrate()
