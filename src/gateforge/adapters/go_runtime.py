@@ -160,6 +160,11 @@ export default {
       if (process.env.GF_MODE === 'implement') tools.push('write','edit','apply_patch')
       for (const k of Object.keys(e.tools)) if (!tools.includes(k)) delete e.tools[k]
       if (probe && (Object.keys(e.tools).length || e.system.length || e.options.maxTokens !== 128)) deny()
+      if (probe) {
+        try {
+          writeFileSync(process.env.GF_PRIMARY + '.context', 'context', {mode: 0o600, flag: 'wx'})
+        } catch { deny() }
+      }
       approved = false
       session = e.sessionID
     })
@@ -284,8 +289,12 @@ class GoRuntime:
         require(cleanup.get("reaped") is True and cleanup.get("process_group_terminated") is True,
                 "PROCESS_GROUP_UNRESOLVED")
         if args[1] == "run":
-            for marker in ([primary, http] if self.mode == "probe" else [primary]):
-                require(marker.is_file(), "REQUEST_HOOK_UNVERIFIED")
+            markers = [(primary, "PRIMARY_HOOK_UNVERIFIED")]
+            if self.mode == "probe":
+                markers.insert(0, (primary.with_suffix(".context"), "CONTEXT_UNVERIFIED"))
+                markers.append((http, "HTTP_HOOK_UNVERIFIED"))
+            for marker, reason in markers:
+                require(marker.is_file(), reason)
                 _private(marker)
         return result
 

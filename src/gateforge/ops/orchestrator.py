@@ -18,7 +18,7 @@ from gateforge.routing.quota import check_capacity
 from gateforge.adapters.orca_host import OrcaHostAdapter
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core import model_invocation as models
-from gateforge.core.metering import tokens
+from gateforge.core.metering import diagnostic, tokens
 from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, TransitionError, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
@@ -604,6 +604,7 @@ def run_delivery_pipeline(
         attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter)
         invocation_id = attempt.attempt_id
         execution.guard(store, run, "IMPLEMENT")
+        failure_code = None
         invocation_error: str | None = None
         attempt.advance("PREPARED", "DISPATCHED")
         try:
@@ -617,7 +618,8 @@ def run_delivery_pipeline(
             )
         except Exception as exc:  # pragma: no cover - defensive path for adapter failures
             invocation = None
-            invocation_error = "executor_error: " + type(exc).__name__
+            failure_code = diagnostic(exc)
+            invocation_error = "executor_error: " + failure_code
 
         execution.guard(store, run, "IMPLEMENT")
         model_verified = False
@@ -636,6 +638,7 @@ def run_delivery_pipeline(
                 "actual_model": None,
                 "verified": False,
                 "reason": verification_reason,
+                "diagnostic": failure_code,
                 "track": run["track"],
             }
 

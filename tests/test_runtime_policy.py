@@ -21,6 +21,7 @@ def _finished(*args):
 
 
 def _mark_request(env):
+    Path(env["GF_PRIMARY"]).with_suffix(".context").touch(mode=0o600, exist_ok=False)
     for key in ("GF_PRIMARY", "GF_HTTP"):
         Path(env[key]).touch(mode=0o600, exist_ok=False)
 
@@ -183,12 +184,21 @@ class PolicyTests(unittest.TestCase):
         from gateforge.ops.doctor import runtime_report
         from gateforge.ops.usage import usage_report
         self.configure()
-        for missing in ("reaped", "process_group_terminated", "http"):
+        for missing, code in (("reaped", "PROCESS_GROUP_UNRESOLVED"),
+                              ("process_group_terminated", "PROCESS_GROUP_UNRESOLVED"),
+                              ("context", "CONTEXT_UNVERIFIED"), ("primary", "PRIMARY_HOOK_UNVERIFIED"),
+                              ("http", "HTTP_HOOK_UNVERIFIED"), ("private", "UNKNOWN")):
             def respond(runtime, args, home, env, cwd, timeout):
                 result = self.respond(runtime, args, home, env, cwd, timeout)
                 if args[1] != "run":
                     self.assertNotIn("GF_PRIMARY", env)
                     self.assertNotIn("GF_HTTP", env)
+                elif missing == "private":
+                    raise RuntimeError("private error body")
+                elif missing == "context":
+                    Path(env["GF_PRIMARY"]).with_suffix(".context").unlink()
+                elif missing == "primary":
+                    Path(env["GF_PRIMARY"]).unlink()
                 elif missing == "http":
                     Path(env["GF_HTTP"]).unlink()
                 else:
@@ -204,6 +214,8 @@ class PolicyTests(unittest.TestCase):
             item, = usage_report(root, report["run_id"])["attempts"]
             self.assertEqual(item["action"], "MANUAL_REQUIRED")
             self.assertEqual(item["state"], "UNKNOWN")
+            self.assertEqual(item["diagnostic"], code)
+            self.assertNotIn("private error body", json.dumps([report, item]))
 
     def test_ac32_73_74_76_85_runtime_changes_before_dispatch(self):
         self.configure()
@@ -500,6 +512,7 @@ if (process.env.SECOND_HTTP) await hooks['http.request'](e)
             with self.subTest(overrides=list(overrides)):
                 (home / "primary").unlink(missing_ok=True)
                 (home / "http").unlink(missing_ok=True)
+                (home / "primary.context").unlink(missing_ok=True)
                 p = subprocess.run([node,"--input-type=module","-e",code], cwd=home, env={**env,**overrides},
                                    capture_output=True,timeout=10)
                 self.assertEqual(p.returncode, expected, p.stderr[:160])

@@ -12,6 +12,23 @@ GROUPS = ("primary", "title", "generate", "compaction", "subagent")
 WINDOWS = ("rolling", "weekly", "monthly")
 
 
+DIAGNOSTICS = (
+    "PROCESS_GROUP_UNRESOLVED", "CONTEXT_UNVERIFIED", "PRIMARY_HOOK_UNVERIFIED",
+    "HTTP_HOOK_UNVERIFIED", "CATALOG_HOOK_UNAVAILABLE", "METADATA_UNAVAILABLE",
+    "NATIVE_ACCOUNT_MISMATCH", "UNAUTHORIZED_NATIVE_TOOL", "UNAUTHORIZED_STREAM_TOOL",
+    "UNKNOWN_NATIVE_CONTENT", "RUNTIME_DRIFT", "ACCOUNT_MISMATCH", "WORKSPACE_MISMATCH",
+    "BILLING_UNVERIFIED", "PAID_FALLBACK_ENABLED", "GO_UNAVAILABLE", "GO_MODEL_UNAVAILABLE",
+    "VARIANT_UNAVAILABLE", "QUOTA_BLOCKED_ROLLING", "QUOTA_BLOCKED_WEEKLY", "QUOTA_BLOCKED_MONTHLY",
+)
+
+
+def diagnostic(value):
+    """Never persist a free-form error, provider body or exception class name."""
+    if isinstance(value, Exception):
+        value = value.args[0] if len(value.args) == 1 else None
+    return value if type(value) is str and value in DIAGNOSTICS else "UNKNOWN"
+
+
 def unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):

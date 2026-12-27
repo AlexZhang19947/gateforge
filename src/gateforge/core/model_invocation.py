@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from gateforge.core.fsm import TransitionError
+from gateforge.core.metering import diagnostic
 from gateforge.core.redactor import redact_obj
 from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
 
@@ -184,8 +185,9 @@ class Attempt:
         try:
             return fn()
         except Exception as exc:
-            self.advance("DISPATCHED", "UNKNOWN")
-            raise TransitionError("Model dispatch outcome unknown: " + type(exc).__name__) from None
+            code = diagnostic(exc)
+            self.advance("DISPATCHED", "UNKNOWN", diagnostic=code)
+            raise TransitionError("Model dispatch outcome unknown: " + code) from None
 
     def receipt(self, evidence: dict, *, candidate_id=None):
         """Idempotently project a durable result into the existing receipts interface."""

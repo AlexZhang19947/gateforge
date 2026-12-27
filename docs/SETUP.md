@@ -210,6 +210,9 @@ steps, resets, missing counts and mixed modes leave affected values unknown. Exe
 identity continues to require the original, ordered, complete assistant messages.
 Other adapters can supply final usage snapshots. Only observed categories are reported.
 `wall_ms` runs from dispatch through the first result checkpoint, including local work.
+For an unknown dispatch, the fixed diagnostic code indicates which evidence
+was missing (context, primary request, HTTP hook or process exit). A missing marker
+does not prove that no request reached the provider. Older attempts can lack this detail.
 The report omits session IDs, workspace and login references, paths, prompts and replies.
 Model and invocation references are hashes. Token categories can overlap across providers.
 `observed` sums each field only when present for every dispatched attempt, with null for
