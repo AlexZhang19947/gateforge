@@ -4,6 +4,7 @@ All notable changes to GateForge are documented in this file.
 
 ## Unreleased
 
+- Preview evidence for an unresolved Go probe with `invocation resolve`. The CLI keeps all holds in place. Migration, approval consumption and seal recovery are exercised only on disposable test ledgers.
 - Inspect model attempts from offline snapshots and reject unresolved Go scope before metadata startup. Unmanaged OpenCode now refuses inherited native execution.
 - Pre-name Go sessions to avoid automatic title requests. Record bounded hook denial codes without changing retry permissions.
 - Aligned standalone Go preflight with the OpenCode 2.6.7 sandbox, plugin catalog and usage API.

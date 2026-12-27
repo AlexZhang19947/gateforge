@@ -289,9 +289,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--project", required=True)
 
     invocation = sub.add_parser("invocation", help="Read invocation evidence offline")
-    inspect = invocation.add_subparsers(dest="operation", required=True).add_parser("inspect")
+    operations = invocation.add_subparsers(dest="operation", required=True)
+    inspect = operations.add_parser("inspect")
     inspect.add_argument("attempt", help="Attempt ID or redacted attempt_ref from usage")
     inspect.add_argument("--native-snapshot", type=Path, help="Quiescent, private OpenCode snapshot")
+
+    resolve = operations.add_parser("resolve", help="Preview an UNKNOWN probe without changing state")
+    resolve.add_argument("attempt", help="Attempt ID or redacted attempt_ref")
+    resolve.add_argument("--native-snapshot", type=Path)
+    resolve.add_argument("--evidence", type=Path, help="Optional private, untrusted evidence manifest")
+    resolve.add_argument("--decision", help="Requested historical decision for comparison only")
+    resolve.add_argument("--apply", action="store_true", help="Unavailable in this build")
+    resolve.add_argument("--approval", type=Path, help=argparse.SUPPRESS)
+    resolve.add_argument("--risk-approval", type=Path, help=argparse.SUPPRESS)
 
     usage = sub.add_parser("usage", help="Read redacted model accounting for one run")
     usage.add_argument("run_id")
@@ -533,9 +543,16 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "invocation":
-        from gateforge.ops.inspection import inspect_invocation
-        result = inspect_invocation(args.state_root or default_state_root(), args.attempt,
-                                    native_snapshot=args.native_snapshot)
+        if args.operation == "resolve":
+            from gateforge.ops.resolution import preview
+            result = preview(args.state_root or default_state_root(), args.attempt,
+                             native_snapshot=args.native_snapshot, evidence_file=args.evidence,
+                             decision=args.decision, apply=args.apply,
+                             approval_supplied=args.approval is not None or args.risk_approval is not None)
+        else:
+            from gateforge.ops.inspection import inspect_invocation
+            result = inspect_invocation(args.state_root or default_state_root(), args.attempt,
+                                        native_snapshot=args.native_snapshot)
         print(json.dumps(result, indent=2))
         return 0 if result["ok"] else 1
 

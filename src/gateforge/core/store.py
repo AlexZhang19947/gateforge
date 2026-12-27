@@ -174,6 +174,9 @@ class ControlPlaneStore:
             return conn
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        if conn.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            conn.close()
+            raise RuntimeError("Unsupported GateForge state version, use the matching release")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
@@ -225,6 +228,9 @@ class ControlPlaneStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            # A pre-existing v1 handle must not become a writer after an upgrade.
+            if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise RuntimeError("Unsupported GateForge state version, use the matching release")
             yield conn
             conn.execute("COMMIT;")
         except Exception:

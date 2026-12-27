@@ -278,7 +278,7 @@ observe the single-session OpenCode 2.6.7 layout. Do not start the client to
 collect evidence, duplicate a login database, or force a WAL checkpoint.
 This command does not inspect credentials or message text, contact providers,
 migrate state, release capacity or enable replay. It never executes an evidence
-file. The CLI supports no resolution or apply operation.
+file. The CLI has no live resolution or migration path.
 
 The JSON `ok` flag describes reading the view. A successful read can still say
 `STILL_UNRESOLVED`. The ledger checks compare local facts, including identity
@@ -322,3 +322,33 @@ current SQLite ledger and can update SQLite shared-memory bookkeeping. A
 contradictory history or missing allowance blocks even a different scope when
 the application cannot prove separation. Resolve neither case by resetting
 state or retrying a previous attempt.
+
+### Preview a historical decision
+
+Run `gateforge --state-root STATE invocation resolve ATTEMPT` on an authorized
+static v1 snapshot. It accepts the same attempt references and optional
+`--native-snapshot FILE` as inspection. Only a single, consistent, unresolved
+synthetic Go High probe can be previewed. Use `--decision` to compare a proposed
+`CONFIRMED_NOT_SENT`, `CONFIRMED_TERMINAL` or `TERMINAL_UNATTRIBUTED` against
+the optional evidence. A successful preview returns `target_ref`, a review
+digest and outstanding gaps. Even a full match stays `STILL_UNRESOLVED`.
+The command rejects apply and approval arguments before opening any inputs.
+
+`--evidence FILE` accepts one private regular file (0600, at most 16 KiB).
+Supply UTF-8 JSON with schema `probe-evidence.v1`. Use the exact `target_ref`
+from the same preview scope as `target`. Origin, session, native scope, provider,
+transport, isolation and process evidence are separate 64-digit lowercase hex
+references. Use UTC Unix milliseconds for the coverage window, Unix seconds
+for observation and expiry, and a positive custody generation. The exact field
+names and enums are in [the manifest validator](../src/gateforge/core/resolution.py).
+See [the synthetic fixture](../tests/resolution_fixtures.py) for the shape.
+Do not supply credentials, free text or evidence bodies. Files cannot grant
+trust or establish a payment amount.
+
+Only the disposable test ledger exercises explicit v1 to v2 migration,
+independent attestations (up to five minutes), historical approvals (up to
+fifteen minutes) and a separate risk acceptance for unattributed requests.
+It creates its own temporary database. Sealing preserves the original UNKNOWN
+attempt and manual fence. A lost confirmation can only be reconciled against
+the same operation. Revocation and conflicts keep the hold. No production
+signer, rollback witness, isolation service or capacity release is installed.

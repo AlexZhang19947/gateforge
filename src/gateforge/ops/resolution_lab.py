@@ -1,0 +1,377 @@
+"""Offline v2 transaction rehearsal. No CLI entry, supplied database path or release.
+
+The only writable target is a fresh private disposable ledger. Test doubles for
+the independent verifier and witness live outside the installed package.
+"""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import tempfile
+import time
+from typing import Protocol
+
+from gateforge.core.model_invocation import digest
+from gateforge.core.resolution import (
+    Approval, DECISIONS, RISK, Verifier, classify, evidence,
+    reference, require, validate_approval,
+)
+from gateforge.core.resolution_schema import VERSION, _install
+from gateforge.core.store import ControlPlaneStore
+from gateforge.ops.resolution import Target, target
+
+
+class Witness(Protocol):
+    """External monotonic state. Reserve freezes the root until commit or review.
+
+    A reservation must exclude concurrent owners and bind the current isolation
+    generation. Commit is idempotent only for the exact same operation and head.
+    """
+    def reserve(self, root: str, previous: str, operation: str, generation: int) -> str: ...
+    def commit(self, root: str, ticket: str, operation: str, head: str) -> str: ...
+    def current(self, root: str, head: str) -> bool: ...
+    def freeze(self, root: str, operation: str, stop_ref: str) -> str: ...
+
+
+@dataclass(frozen=True)
+class Submission:
+    subject: Target
+    decision: str
+    manifest: bytes
+    attestation: Approval
+    approval: Approval
+    risk: Approval | None = None
+
+    def review_ref(self):
+        return digest(["review.v1", self.subject.target_ref, self.decision, digest(self.facts())])
+
+    def facts(self):
+        return evidence(self.manifest, target=self.subject.target_ref,
+                        start_ms=self.subject.start_ms, end_ms=self.subject.end_ms)
+
+    def authorizations(self):
+        refs = [("ATTEST_EVIDENCE", self.attestation, digest(self.facts())),
+                ("SEAL_HISTORY", self.approval, self.review_ref())]
+        if self.decision == RISK:
+            refs.append(("ACCEPT_UNATTRIBUTED_RISK", self.risk, self.review_ref()))
+        else:
+            require(self.risk is None, "UNEXPECTED_RISK_APPROVAL")
+        return refs
+
+    def operation(self):
+        approvals = []
+        for purpose, item, _ in self.authorizations():
+            require(type(item) is Approval and type(item.signature) is bytes, "APPROVAL_REQUIRED")
+            approvals.append([purpose, item.claims(), hashlib.sha256(item.signature).hexdigest()])
+        return digest(["seal.v1", asdict(self.subject), self.review_ref(), approvals])
+
+
+def _event(previous, seq, operation, kind, proof, now):
+    fields = (seq, previous, operation, kind, proof, now)
+    return (*fields, digest(["audit.v1", *fields]))
+
+
+def _append(db, row):
+    db.execute("INSERT INTO resolution_events(seq,previous_ref,operation_ref,kind,proof_ref,recorded_at,"
+               "event_ref) VALUES (?,?,?,?,?,?,?)", row)
+
+
+def _seal_ref(db, operation):
+    """Cover the disposition, all consumed approvals and the preserved facts."""
+    resolution = db.execute("SELECT * FROM invocation_resolutions WHERE operation_ref=?", (operation,)).fetchone()
+    require(resolution, "AUDIT_CONFLICT")
+    grants = db.execute("SELECT * FROM resolution_consumptions WHERE operation_ref=? ORDER BY purpose",
+                        (operation,)).fetchall()
+    required = {"SEAL_HISTORY", "ATTEST_EVIDENCE"}
+    if resolution["decision"] == RISK:
+        required.add("ACCEPT_UNATTRIBUTED_RISK")
+    require({g["purpose"] for g in grants} == required, "AUDIT_CONFLICT")
+    rid = resolution["run_id"]
+    facts = {}
+    for table in ("runs", "model_invocations", "events", "wal_ops"):
+        facts[table] = [dict(r) for r in db.execute(
+            f"SELECT * FROM {table} WHERE run_id=? ORDER BY rowid", (rid,))]
+    return digest(["sealed.v1", dict(resolution), [dict(g) for g in grants], facts])
+
+
+def _chain(db, root):
+    events = list(db.execute("SELECT seq,previous_ref,operation_ref,kind,proof_ref,recorded_at,event_ref "
+                             "FROM resolution_events ORDER BY seq"))
+    require(events and events[0]["kind"] == "MIGRATED", "MISSING_MIGRATION")
+    build, backup = db.execute("SELECT build_ref,backup_ref FROM resolution_root").fetchone()
+    previous = root
+    states = {}
+    for n, row in enumerate(events, 1):
+        require(tuple(row) == _event(previous, n, *tuple(row)[2:6]), "AUDIT_CONFLICT")
+        op, kind = row["operation_ref"], row["kind"]
+        proof = reference(row["proof_ref"])
+        if kind == "MIGRATED":
+            require(n == 1 and op == digest(["migrate.v2", root, build]) and proof == backup, "AUDIT_CONFLICT")
+        elif kind == "SEALED":
+            require(op not in states and events[n-2]["kind"] == "CONFIRMED"
+                    and proof == _seal_ref(db, op), "AUDIT_CONFLICT")
+        elif kind == "PENDING_CONFIRM":
+            require(states.get(op) in ("SEALED", "MIGRATED")
+                    and events[n-2]["operation_ref"] == op, "AUDIT_CONFLICT")
+        elif kind == "CONFIRMED":
+            prior = events[n-2]
+            require(states.get(op) == "PENDING_CONFIRM" and prior["operation_ref"] == op
+                    and proof == digest(["ack", op, prior["proof_ref"]]), "AUDIT_CONFLICT")
+        else:
+            require(kind in ("REVOKED", "CONFLICT") and states.get(op) in ("PENDING_CONFIRM", "CONFIRMED")
+                    and op != events[0]["operation_ref"] and n == len(events), "AUDIT_CONFLICT")
+        states[op] = kind
+        previous = row["event_ref"]
+    require(not set(states.values()).intersection({"MIGRATED", "SEALED"})
+            and len(states)-1 == db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0],
+            "AUDIT_CONFLICT")
+    return events
+
+
+class OfflineLedger:
+    """Rehearse a state change against a generated synthetic v1 fixture."""
+
+    def __init__(self, verifier: Verifier, witness: Witness):
+        self._tmp = tempfile.TemporaryDirectory(prefix="gf-resolution-lab-")
+        self._root = Path(self._tmp.name).resolve()
+        self._path = self._root / "state.db"
+        self._origin = self._path
+        self._root_id = secrets.token_hex(32)
+        from gateforge.core import resolution, resolution_schema
+        from gateforge.ops import resolution as review
+        self._build = digest([hashlib.sha256(Path(name).read_bytes()).hexdigest()
+                              for name in (__file__, resolution.__file__, resolution_schema.__file__, review.__file__)])
+        self._verifier, self._witness = verifier, witness
+        self.fixture = ControlPlaneStore(self._path)
+        self._file = self._path.stat()
+        self._parent = self._root.stat()
+        self.backup = None
+
+    def close(self):
+        self._tmp.cleanup()
+
+    def _owned(self):
+        require(self._path == self._origin and not self._path.is_symlink() and self._root.resolve(strict=True) == self._root
+                and self._root.samefile(self._path.parent)
+                and os.path.samestat(self._parent, self._root.stat())
+                and os.path.samestat(self._file, self._path.stat()) and self._path.stat().st_nlink == 1,
+                "LAB_IDENTITY_CHANGED")
+        for suffix in ("-wal", "-shm", "-journal"):
+            other = Path(str(self._path) + suffix)
+            require(not other.is_symlink() and (not other.exists() or other.stat().st_nlink == 1),
+                    "LAB_IDENTITY_CHANGED")
+
+    @contextmanager
+    def _transaction(self, *, write=False, version=VERSION):
+        self._owned()
+        uri = self._path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+        with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA recursive_triggers=ON")
+            def guard(action, table, column, schema, source):
+                if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+                    return sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_UPDATE and table == "runs" and source != "seal_target":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            db.set_authorizer(guard)
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                require(db.execute("PRAGMA user_version").fetchone()[0] == version, "VERSION_MISMATCH")
+                if version == VERSION:
+                    row = db.execute("SELECT root_ref,build_ref FROM resolution_root").fetchone()
+                    require(row and tuple(row) == (self._root_id, self._build), "LAB_IDENTITY_CHANGED")
+                yield db
+                self._owned()
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    def _backup(self):
+        # A second reader sees committed WAL frames while the writer is frozen.
+        fd, name = tempfile.mkstemp(dir=self._root, prefix="v1-backup-")
+        os.close(fd)
+        path = Path(name)
+        with closing(sqlite3.connect(self._path.as_uri()+"?mode=ro", uri=True)) as source, \
+             closing(sqlite3.connect(path)) as dest:
+            dest.execute("PRAGMA locking_mode=EXCLUSIVE")
+            source.backup(dest)
+            require(dest.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete", "INVALID_BACKUP")
+            require(dest.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                    and not dest.execute("PRAGMA foreign_key_check").fetchone()
+                    and dest.execute("PRAGMA user_version").fetchone()[0] == 1, "INVALID_BACKUP")
+        self.backup = path
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def migrate(self):
+        """Explicit v1 -> v2 only. No recovery or silent retry on interrupted migration."""
+        with self._transaction(version=1):
+            pass
+        op = digest(["migrate.v2", self._root_id, self._build])
+        ticket = reference(self._witness.reserve(self._root_id, self._root_id, op, 0))
+        with self._transaction(write=True, version=1) as db:
+            backup = self._backup()
+            _install(db, self, backup)
+            now = int(time.time())
+            first = _event(self._root_id, 1, op, "MIGRATED", backup, now)
+            _append(db, first)
+            _append(db, _event(first[-1], 2, op, "PENDING_CONFIRM", ticket, now))
+        return self.confirm(op)
+
+    def review(self, key):
+        with self._transaction() as db:
+            events = _chain(db, self._root_id)
+            subject, _ = target(db, key, self._root_id, self._build)
+        self._check_head(events)
+        return subject
+
+    def _check_head(self, events):
+        head = events[-1]
+        require(head["kind"] == "CONFIRMED"
+                and self._witness.current(self._root_id, head["event_ref"]) is True, "WITNESS_UNAVAILABLE")
+        require(head["recorded_at"] <= int(time.time()), "CLOCK_ROLLBACK")
+
+    def confirm(self, operation):
+        """Recover confirmation from an exact durable pending event only. Never dispatch."""
+        reference(operation)
+        with self._transaction() as db:
+            history = _chain(db, self._root_id)
+            pending = history[-1]
+            require(not any(e["operation_ref"] == operation and e["kind"] in ("REVOKED", "CONFLICT")
+                            for e in history), "ALREADY_BLOCKED")
+            if pending["operation_ref"] != operation or pending["kind"] != "PENDING_CONFIRM":
+                prior = [e for e in history if e["operation_ref"] == operation and e["kind"] == "CONFIRMED"]
+                require(len(prior) == 1, "NO_PENDING_CONFIRMATION")
+                return prior[0]["event_ref"]
+            # Same deterministic commit reference after response loss.
+            ticket = pending["proof_ref"]
+            event = _event(pending["event_ref"], pending["seq"]+1, operation, "CONFIRMED",
+                           digest(["ack", operation, ticket]), pending["recorded_at"])
+        require(self._witness.commit(self._root_id, ticket, operation, event[-1]) == event[-1],
+                "WITNESS_UNAVAILABLE")
+        with self._transaction(write=True) as db:
+            current = _chain(db, self._root_id)[-1]
+            if current["event_ref"] != event[-1]:
+                require(current["event_ref"] == pending["event_ref"], "AUDIT_CONFLICT")
+                _append(db, event)
+        return event[-1]
+
+    def _validate(self, request, now):
+        facts = request.facts()
+        require(request.decision in DECISIONS and request.decision == classify(facts), "EVIDENCE_INSUFFICIENT")
+        require(facts["observed_at"] <= now < facts["expires_at"], "STALE_EVIDENCE")
+        grants = request.authorizations()
+        seen = set()
+        for purpose, item, subject in grants:
+            validate_approval(item, purpose, subject, self._verifier, now)
+            require(item.serial not in seen and item.issued_at >= facts["observed_at"], "APPROVAL_MISMATCH")
+            seen.add(item.serial)
+        require(request.attestation.issuer != request.approval.issuer and
+                (not request.risk or request.risk.issuer != request.attestation.issuer),
+                "INDEPENDENT_ISSUER_REQUIRED")
+        return facts, min([facts["expires_at"]] + [item.expires_at for _, item, _ in grants])
+
+    def seal(self, request: Submission):
+        """Append a historical disposition. There is no grant or capacity state change."""
+        require(type(request) is Submission and type(request.subject) is Target)
+        op = request.operation()
+        subject = request.subject
+        old = self.receipt(subject.attempt)
+        if old:
+            require(old["operation_ref"] == op, "DECISION_CONFLICT")
+            return old
+        require(self.review(subject.attempt) == subject, "STALE_TARGET")
+        now, tick = int(time.time()), time.monotonic()
+        facts, deadline = self._validate(request, now)
+        with self._transaction() as db:
+            previous = _chain(db, self._root_id)[-1]
+            for _, item, _ in request.authorizations():
+                require(not db.execute("SELECT 1 FROM resolution_consumptions WHERE serial=?",
+                                       (item.serial,)).fetchone(), "APPROVAL_ALREADY_USED")
+        require(previous["kind"] == "CONFIRMED" and previous["recorded_at"] <= now, "AUDIT_CONFLICT")
+        ticket = reference(self._witness.reserve(self._root_id, previous["event_ref"], op, facts["generation"]))
+        with self._transaction(write=True) as db:
+            head = _chain(db, self._root_id)[-1]
+            require(head["event_ref"] == previous["event_ref"], "AUDIT_CONFLICT")
+            actual, _ = target(db, subject.attempt, self._root_id, self._build)
+            require(actual == subject, "STALE_TARGET")
+            stamp = int(time.time())
+            elapsed = time.monotonic() - tick
+            require(now <= stamp < deadline and 0 <= elapsed < deadline-now, "APPROVAL_EXPIRED")
+            self._seal_tx(db, request, facts, op, ticket, head, stamp)
+            require(stamp <= time.time() < deadline and elapsed <= time.monotonic()-tick < deadline-now,
+                    "APPROVAL_EXPIRED")
+        self.confirm(op)
+        return self.receipt(subject.attempt)
+
+    def _seal_tx(self, db, request, facts, op, ticket, head, stamp):
+        s = request.subject
+        db.execute("INSERT INTO invocation_resolutions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (s.attempt, s.request, s.run, op, s.target_ref, s.epoch, s.epoch+1, request.decision,
+                    facts["custody"], digest(facts), request.review_ref(), facts["generation"], stamp))
+        for purpose, item, _ in request.authorizations():
+            db.execute("INSERT INTO resolution_consumptions VALUES (?,?,?,?,?)",
+                       (item.serial, purpose, op, digest(item.claims()), item.issuer))
+        event = _event(head["event_ref"], head["seq"]+1, op, "SEALED", _seal_ref(db, op), stamp)
+        _append(db, event)
+        _append(db, _event(event[-1], event[0]+1, op, "PENDING_CONFIRM", ticket, stamp))
+
+    def receipt(self, attempt):
+        with self._transaction() as db:
+            history = _chain(db, self._root_id)
+            row = db.execute("SELECT * FROM invocation_resolutions WHERE attempt_id=?", (attempt,)).fetchone()
+            if not row:
+                return None
+            events = [e for e in history if e["operation_ref"] == row["operation_ref"]]
+            require(events and events[0]["kind"] == "SEALED",
+                    "AUDIT_CONFLICT")
+            last = events[-1]
+            run = db.execute("SELECT status,owner_epoch FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
+            require(run and tuple(run) == ("SEALED",row["sealed_epoch"]), "AUDIT_CONFLICT")
+            result = {"operation_ref": row["operation_ref"], "decision": row["decision"],
+                      "audit_state": last["kind"], "audit_ref": last["event_ref"], "run_state": "SEALED",
+                      "execution_state": "UNKNOWN", "capacity_released": False, "may_redispatch": False,
+                      "incremental_cash_usd": None}
+        try:
+            result["witness_current"] = self._witness.current(self._root_id, history[-1]["event_ref"]) is True
+        except Exception:
+            result["witness_current"] = False
+        return result
+
+    def stop(self, attempt, kind, evidence_ref):
+        """A synthetic control-side freeze precedes the permanent local stop."""
+        require(kind in ("REVOKED", "CONFLICT"), "INVALID_STOP")
+        reference(evidence_ref)
+        receipt = self.receipt(attempt)
+        require(receipt is not None, "NO_DECISION")
+        op = receipt["operation_ref"]
+        with self._transaction() as db:
+            history = _chain(db, self._root_id)
+            prior = [e for e in history if e["operation_ref"] == op and e["kind"] == kind]
+            if prior:
+                require(prior[0]["proof_ref"] == evidence_ref, "AUDIT_CONFLICT")
+                return prior[0]["event_ref"]
+            head = history[-1]
+            require(receipt["audit_state"] in ("PENDING_CONFIRM", "CONFIRMED"), "ALREADY_BLOCKED")
+            require(receipt["audit_ref"] == next(e["event_ref"] for e in reversed(history)
+                                                 if e["operation_ref"] == op), "AUDIT_CONFLICT")
+            event = _event(head["event_ref"], head["seq"]+1, op, kind, evidence_ref, int(time.time()))
+        # Revoke at the witness first, even if confirmation is still pending.
+        # A failed local write leaves a permanent external freeze.
+        stop_ref = digest(["stop.v1", self._root_id, op, kind, evidence_ref])
+        require(self._witness.freeze(self._root_id, op, stop_ref) == stop_ref, "WITNESS_UNAVAILABLE")
+        with self._transaction(write=True) as db:
+            current = _chain(db, self._root_id)[-1]
+            if current["event_ref"] != event[-1]:
+                require(current["event_ref"] == head["event_ref"], "AUDIT_CONFLICT")
+                _append(db, event)
+        return event[-1]

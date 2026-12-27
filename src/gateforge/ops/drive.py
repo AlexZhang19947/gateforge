@@ -134,6 +134,7 @@ _PHASE_ORDER: dict[str, int] = {
 
 DRIVE_STOP_STATUSES: frozenset[str] = frozenset(
     {
+        "SEALED",
         "WAITING_HUMAN",
         "BLOCKED",
         "UNKNOWN",

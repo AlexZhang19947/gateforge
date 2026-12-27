@@ -231,7 +231,7 @@ OpenCode 默认按步骤累加。标注 `usage_kind: "cumulative"` 的累计序�
 使用 `gateforge --state-root STATE invocation inspect ATTEMPT`，传入 v1 尝试编号或
 `usage` 输出的 attempt_ref 摘要。若已有获准使用、确认静止的单会话 OpenCode 2.6.7
 证据，可加 `--native-snapshot FILE`。不要为取证启动客户端、复制登录库或强制合并 WAL。
-命令不访问凭据和消息正文，不联网、不迁移、不释放占用、不重放。没有裁决写入入口。
+命令不访问凭据和消息正文，不联网、不迁移、不释放占用、不重放。命令行不提供真实裁决写入或升级入口。
 
 输出中的 ok 只代表读取完成。台账检查核对本地请求指纹、控制权版本、事件和人工阻断记录。
 旧 probe.claim 仅作来源提示。原生会话即使模型和档位相符，关联仍显示未验证。
@@ -257,3 +257,26 @@ Crossproof 外部进程使用临时独立主目录和数据库路径，不继承
 零写入保证适用于离线核查。实时启动检查读取当前台账，SQLite 可能更新共享内存文件。
 历史记录矛盾或缺少额度占用证据时，无法证明独立的其他范围也会被阻断。
 不要通过重置状态或重发旧请求消除阻断。
+
+### 预览历史裁决
+
+在获准使用的静态 v1 快照上运行 `gateforge --state-root STATE invocation resolve ATTEMPT`。
+尝试编号和可选的 `--native-snapshot FILE` 与离线核查相同。预览仅支持记录一致、
+仍为 UNKNOWN 且只有一次调用的 Go High 合成探测。可用 `--decision` 比对
+`CONFIRMED_NOT_SENT`（确认未发送）、`CONFIRMED_TERMINAL`（确认已终结）或
+`TERMINAL_UNATTRIBUTED`（已终结但请求归属仍不明）。预览成功后返回目标摘要
+`target_ref`、审阅摘要和证据缺口。即使完全匹配也保持 `STILL_UNRESOLVED`。
+传入生效或批准参数时，命令在打开输入前拒绝。
+
+可选的 `--evidence FILE` 只接受权限 0600、不超过 16 KiB 的私有普通文件。
+使用 UTF-8 JSON，schema 为 `probe-evidence.v1`，target 取同一范围预览返回的
+`target_ref`。来源、会话、原生环境、供应商、传输、隔离和进程证据分别使用
+64 位小写十六进制摘要。覆盖窗口用 Unix 毫秒，观测和过期时间用 Unix 秒，
+隔离代次为正整数。字段和枚举见[校验器](../src/gateforge/core/resolution.py)，
+格式示例见[合成测试](../tests/resolution_fixtures.py)。不要传入凭据、自由文本或证据正文。
+文件本身不能证明来源可信或确认实付金额。
+
+显式 v1 到 v2 迁移、独立取证签发（最长 5 分钟）、历史批准（最长 15 分钟）、
+归属不明时的单独风险确认，只在测试自行创建的临时库中演练。封存后保留原始 UNKNOWN
+和人工阻断记录。确认响应丢失时只能按同一操作补记，撤销或冲突后持续阻断。
+此版本未安装生产签发、防回退见证或隔离服务，不释放容量。

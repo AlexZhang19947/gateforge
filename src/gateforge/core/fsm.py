@@ -57,9 +57,12 @@ VALID_STATUSES = frozenset(
         "COMPLETED",
     }
 )
-TERMINAL_STATUSES = frozenset({"CANCELLED", "SUPERSEDED", "COMPLETED"})
+# SEALED is reserved for the resolution transaction. It is deliberately
+# absent from VALID_STATUSES so a generic transition cannot create it.
+TERMINAL_STATUSES = frozenset({"CANCELLED", "SUPERSEDED", "COMPLETED", "SEALED"})
 HALTING_STATUSES = frozenset(
     {
+        "SEALED",
         "WAITING_HUMAN",
         "BLOCKED",
         "UNKNOWN",
