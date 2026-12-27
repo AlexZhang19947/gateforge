@@ -634,3 +634,34 @@ else:
             self.assertEqual(self.lab.seal(req), original)
         with self.lab._transaction() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_events").fetchone()[0], 6)
+
+    def test_migration_stops_with_old_handle_or_controller(self):
+        from contextlib import closing
+        with closing(self.lab.fixture._connect()) as old:
+            with self.assertRaisesRegex(Refused, "OLD_WRITER_NOT_EXCLUDED"):
+                self.lab.migrate()
+            self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.witness.old_controller = True
+        with self.assertRaisesRegex(Refused, "OLD_WRITER_NOT_EXCLUDED"):
+            self.lab.migrate()
+        self.assertIsNone(self.lab.backup)
+        self.assertIsNone(self.witness.pending)
+
+    def test_legacy_replace_cannot_displace_sealed_rows_via_other_run_or_rowid(self):
+        from contextlib import closing
+        req = self.prepare()
+        expected = self.lab.seal(req)
+        with closing(sqlite3.connect(self.lab.fixture.db_path, isolation_level=None)) as db:
+            db.execute("PRAGMA recursive_triggers=OFF")
+            db.execute("PRAGMA foreign_keys=OFF")
+            # INSERT OR REPLACE can silently delete a different row, even
+            # without a DELETE trigger. Exercise the implicit rowid as well.
+            for table, key in (("events", "run_id"), ("wal_ops", "run_id"),
+                               ("model_invocations", "run_id"), ("runs", "run_id"),
+                               ("resolution_consumptions", "serial")):
+                cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+                projection = ["'other'" if c == key else c for c in cols]
+                with self.subTest(table=table), self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE"):
+                    db.execute(f"INSERT OR REPLACE INTO {table}(rowid,{','.join(cols)}) "
+                               f"SELECT rowid,{','.join(projection)} FROM {table} LIMIT 1")
+            self.assertEqual(self.lab.receipt(self.key), expected)

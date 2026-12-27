@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import tempfile
+from threading import Lock
 import time
 from typing import Protocol
 
@@ -22,6 +23,7 @@ from gateforge.core.resolution import (
     reference, require, validate_approval,
 )
 from gateforge.core.resolution_schema import VERSION, _install
+from gateforge.core.snapshot import UnstableSnapshot, _exclude_local_handles
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.resolution import Target, target
 
@@ -30,7 +32,9 @@ class Witness(Protocol):
     """External monotonic state. Reserve freezes the root until commit or review.
 
     A reservation must exclude concurrent owners and bind the current isolation
-    generation. Commit is idempotent only for the exact same operation and head.
+    generation. For migration (generation zero) it must first attest that old
+    controllers, including other processes, are excluded through confirmation.
+    Commit is idempotent only for the exact same operation and head.
     """
     def reserve(self, root: str, previous: str, operation: str, generation: int) -> str: ...
     def commit(self, root: str, ticket: str, operation: str, head: str) -> str: ...
@@ -151,6 +155,7 @@ class OfflineLedger:
         self._file = self._path.stat()
         self._parent = self._root.stat()
         self.backup = None
+        self._migration = Lock()
 
     def close(self):
         self._tmp.cleanup()
@@ -212,12 +217,30 @@ class OfflineLedger:
         self.backup = path
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
+    def _exclude_handles(self):
+        # A write transaction alone would allow stale idle v1 readers.
+        # This local check supplements the external controller exclusion.
+        self._owned()
+        try:
+            _exclude_local_handles({"": (self._file.st_dev, self._file.st_ino)})
+        except (OSError, UnstableSnapshot):
+            require(False, "OLD_WRITER_NOT_EXCLUDED")
+
     def migrate(self):
         """Explicit v1 -> v2 only. No recovery or silent retry on interrupted migration."""
+        require(self._migration.acquire(blocking=False), "MIGRATION_BUSY")
+        try:
+            return self._migrate()
+        finally:
+            self._migration.release()
+
+    def _migrate(self):
+        self._exclude_handles()
         with self._transaction(version=1):
             pass
         op = digest(["migrate.v2", self._root_id, self._build])
         ticket = reference(self._witness.reserve(self._root_id, self._root_id, op, 0))
+        self._exclude_handles()
         with self._transaction(write=True, version=1) as db:
             backup = self._backup()
             _install(db, self, backup)

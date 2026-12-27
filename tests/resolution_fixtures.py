@@ -37,6 +37,7 @@ class Witness:
         self.lock = Lock()
         self.head = self.pending = self.last = None
         self.online = True
+        self.old_controller = False
         self.generation = 1
         self.reserved_generation = None
         self.stops = {}
@@ -50,6 +51,7 @@ class Witness:
         with self.lock:
             require(self.online and not self.stops and (self.head == (root, previous) or
                     (self.head is None and root == previous)), "WITNESS_UNAVAILABLE")
+            require(not self.old_controller, "OLD_WRITER_NOT_EXCLUDED")
             expected = 0 if self.head is None else self.generation
             require(self.pending is None and generation == expected, "GENERATION_MISMATCH")
             self.reserved_generation = self.generation

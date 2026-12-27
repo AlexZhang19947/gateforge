@@ -56,7 +56,7 @@ def _install(db, lab, backup_ref):
         ("resolution_consumptions", ("serial", "claims_ref")),
         ("resolution_events", ("seq", "event_ref")),
     ):
-        guards = [f"{k}=NEW.{k}" for k in keys]
+        guards = ["rowid=NEW.rowid", *(f"{k}=NEW.{k}" for k in keys)]
         if table == "resolution_consumptions":
             guards.append("(operation_ref=NEW.operation_ref AND purpose=NEW.purpose)")
         if table == "resolution_events":
@@ -72,9 +72,21 @@ def _install(db, lab, backup_ref):
         for action in ("INSERT", "UPDATE", "DELETE"):
             aliases = {"INSERT": ("NEW",), "UPDATE": ("OLD", "NEW"), "DELETE": ("OLD",)}[action]
             clause = " OR ".join(f"{a}.{key} IN (SELECT run_id FROM invocation_resolutions)" for a in aliases)
+            if action in ("INSERT", "UPDATE"):
+                # A stale connection may have recursive_triggers off. REPLACE
+                # can then evict a sealed row without firing its DELETE guard.
+                collisions = ["rowid=NEW.rowid"]
+                if table == "model_invocations":
+                    collisions.extend(("attempt_id=NEW.attempt_id", "request_id=NEW.request_id"))
+                elif table == "wal_ops":
+                    collisions.append("idempotency_key=NEW.idempotency_key")
+                clause += (f" OR EXISTS(SELECT 1 FROM {table} WHERE {key} IN "
+                           "(SELECT run_id FROM invocation_resolutions) AND ("
+                           + " OR ".join(collisions) + "))")
             if table == "runs" and action == "UPDATE":
                 # Only the trigger below may perform this one transition.
-                clause = f"({clause}) AND (OLD.status != 'RUNNING' OR NEW.status != 'SEALED')"
+                clause = (f"({clause}) AND (OLD.status != 'RUNNING' OR NEW.status != 'SEALED' "
+                          "OR OLD.rowid != NEW.rowid OR OLD.run_id IS NOT NEW.run_id)")
             _forbid(db, table, action, "WHEN " + clause)
     db.execute("""CREATE TRIGGER seal_target AFTER INSERT ON invocation_resolutions
                   BEGIN
