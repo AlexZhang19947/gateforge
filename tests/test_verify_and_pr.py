@@ -340,13 +340,15 @@ class TestVerifyAndPr(unittest.TestCase):
     def test_findings_override_without_adapter_uses_supplied_findings(self) -> None:
         run_id = "run_override"
         self._start_run(run_id)
-        self._submit_handoff(run_id)
+        handoff = self._submit_handoff(run_id)
 
         result = run_independent_verify(
             run_id=run_id,
             state_root=self.state_root,
             repo_path=self.repo,
             ci_exit_code=0,
+            override_authority={"actor": "peer", "reason": "reviewed", "authorization_ref": "offline",
+                                "candidate_id": handoff["candidate"]["candidate_id"]},
             findings_override=[
                 {
                     "finding_id": "F-1",
@@ -357,12 +359,16 @@ class TestVerifyAndPr(unittest.TestCase):
             ],
             allow_findings_override=True,
         )
+        self.assertEqual(result["verdict"]["review_evidence"]["source"], "AUTHORIZED_OVERRIDE")
         self.assertEqual(result["tribunal_decision"], "UPHELD")
         self.assertEqual(result["phase"], "MERGE")
 
     def test_open_pr_with_wal_is_idempotent_and_records_pr_number(self) -> None:
         run_id = "run_pr_idempotent"
         run = self._start_run(run_id)
+        self._submit_handoff(run_id)
+        run_independent_verify(run_id=run_id, state_root=self.state_root, repo_path=self.repo,
+                               ci_exit_code=0, reviewer_adapter_override=MockReviewerAdapter(findings=[]))
         calls: list[dict[str, Any]] = []
 
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
@@ -405,6 +411,9 @@ class TestVerifyAndPr(unittest.TestCase):
     def test_open_pr_enforces_production_gate(self) -> None:
         run_id = "run_pr_prod_gate"
         self._start_run(run_id)
+        self._submit_handoff(run_id)
+        run_independent_verify(run_id=run_id, state_root=self.state_root, repo_path=self.repo,
+                               ci_exit_code=0, reviewer_adapter_override=MockReviewerAdapter(findings=[]))
         trunk_profile = copy.deepcopy(self.profile)
         trunk_profile["release_topology"] = {
             "mode": "trunk_based",
@@ -481,6 +490,79 @@ class TestVerifyAndPr(unittest.TestCase):
         store = self._store()
         self.assertEqual(ExternalWAL(store).list_ops(branch_run_id), [])
         self.assertEqual(ExternalWAL(store).list_ops(legacy_run_id), [])
+
+    def test_ac59_61_stop_and_candidate_guards_precede_side_effects(self) -> None:
+        for tag in ("WAITING_HUMAN", "BLOCKED", "UNKNOWN", "TAKEN_OVER", "CANCELLED",
+                    "SUPERSEDED", "FAILED", "WAITING_LOCK", "PENDING_DONE", "COMPLETED",
+                    "drift", "wrong_phase", "high_risk", "manual"):
+            with self.subTest(tag=tag):
+                self._start_run(tag)
+                self._submit_handoff(tag)
+                store = self._store()
+                changes = {"drift": {"active_candidate_id": "old"},
+                           "high_risk": {"phase_results": {"HIGH_RISK_GATE": "WAITING_HUMAN"}},
+                           "wrong_phase": {"phase": "IMPLEMENT"},
+                           "manual": {"status": "MANUAL_REQUIRED"}}
+                store.update_run_cas(tag, 1, **changes.get(tag, {"status": tag}))
+                reviewer = MockReviewerAdapter(findings=[])
+                with self.assertRaises(RuntimeError):
+                    run_independent_verify(run_id=tag, state_root=self.state_root, repo_path=self.repo,
+                                           ci_exit_code=0, reviewer_adapter_override=reviewer)
+                self.assertEqual(reviewer.calls, [])
+                self.assertEqual(store.list_receipts(tag, "model_verification"), [])
+
+    def test_ac61_direct_pr_without_allowed_verdict_never_dispatches(self) -> None:
+        for tag in ("BLOCKED", "UNKNOWN", "WAITING_HUMAN", "RUNNING", "READY"):
+            with self.subTest(tag=tag):
+                self._start_run(tag)
+                self._store().update_run_cas(tag, 1, status=tag, phase="MERGE" if tag == "READY" else "IMPLEMENT")
+                calls = []
+                with self.assertRaises(RuntimeError):
+                    open_pr_with_wal(run_id=tag, state_root=self.state_root, profile=self.profile,
+                                     pr_dispatch_fn=lambda req: calls.append(req) or {"number": 7})
+                self.assertFalse(calls)
+                self.assertFalse(ExternalWAL(self._store()).list_ops(tag))
+
+    def test_ac40_68_wrong_provider_or_effort_never_upheld(self) -> None:
+        from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+        self.models_cfg["pools"]["auditor_pool"].update(provider="opencode", family="deepseek")
+        self.profile["allowed_providers"].append("opencode")
+        self.models_cfg["slots"]["slot:auditor"]["model"] = "opencode-go/deepseek-v4.1-flash"
+        self._start_run("wrong")
+        self._submit_handoff("wrong")
+        payload = [{"type": "assistant", "model": {"providerID": "opencode", "variant": "low",
+                                                    "id": "deepseek-v4.1-flash"}},
+                   {"type": "text", "part": {"text": '{"findings":[]}'}}]
+        adapter = OpenCodeCliAdapter(runner=lambda cmd, **kw: (0, "\n".join(map(json.dumps, payload)), ""))
+        with self.assertRaises(RuntimeError):
+            run_independent_verify(run_id="wrong", state_root=self.state_root, repo_path=self.repo,
+                                   ci_exit_code=0, reviewer_adapter_override=adapter)
+        self.assertFalse(self._store().get_contracts("wrong", "verification_verdict.v1"))
+        from unittest.mock import Mock
+        for channel, variant in (("opencode", "high"), ("opencode-go", "low")):
+            reviewer = Mock()
+            name = "deepseek-v4.1-flash"
+            reviewer.invoke.return_value = EngineInvocationResult(
+                exit_code=0, stdout='{"findings":[]}', stderr="", declared_model="opencode-go/" + name,
+                actual_model=channel + "/" + name, session_id="ses_fixture", evidence_source="native_assistant_message",
+                native_steps=({"message_id": "msg_1", "provider": channel, "model": name,
+                               "variant": variant, "finish": "stop"},))
+            with self.assertRaises(RoutingPolicyError):
+                run_independent_verify(run_id="wrong", state_root=self.state_root, repo_path=self.repo,
+                                       ci_exit_code=0, reviewer_adapter_override=reviewer)
+            reviewer.invoke.assert_called_once()
+            self.assertFalse(self._store().get_contracts("wrong", "verification_verdict.v1"))
+
+    def test_ac90_override_must_be_bound_to_this_candidate(self):
+        self._start_run("override")
+        self._submit_handoff("override")
+        for auth in (None, {"actor": "a", "reason": "manual", "authorization_ref": "r", "candidate_id": "stale"}):
+            with self.assertRaises(PermissionError):
+                run_independent_verify(run_id="override", state_root=self.state_root, repo_path=self.repo,
+                                       ci_exit_code=0, findings_override=[], allow_findings_override=True,
+                                       override_authority=auth)
+        self.assertFalse(self._store().get_contracts("override", "verification_verdict.v1"))
+
 
 
 if __name__ == "__main__":

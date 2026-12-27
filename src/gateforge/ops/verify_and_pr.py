@@ -35,7 +35,10 @@ from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.routing.config import ConfigError, load_project_profile, resolve_crossproof_policy
-from gateforge.routing.policy import RoutingPolicyError, verify_actual_model
+from gateforge.contracts.schemas import canonical_diff_hash
+from gateforge.ops.execution import guard_tx, check_binding, require_release, digest
+from gateforge.routing.identity import verify_invocation
+from gateforge.routing.policy import RoutingPolicyError
 from gateforge.verification.grounding import evaluate_finding_grounding
 from gateforge.verification.triage import classify_ci_failure
 from gateforge.verification.tribunal import build_verdict, detect_code_oscillation
@@ -407,6 +410,7 @@ def run_independent_verify(
     reviewer_adapter_override: Any = None,
     findings_override: list[dict[str, Any]] | None = None,
     allow_findings_override: bool = False,
+    override_authority: dict[str, str] | None = None,
     expected_owner_epoch: int | None = None,
     expected_candidate_id: str | None = None,
     extra_pre_commit_check: Callable[[Any], None] | None = None,
@@ -462,7 +466,27 @@ def run_independent_verify(
         raise ValueError(
             f"Run {run_id} candidate mismatch: expected {expected_candidate_id!r}, got {bound_candidate_id!r}"
         )
+    def review_guard(conn: Any) -> None:
+        guard_tx(conn, run, "VERIFY")
+        check_binding(conn, run, handoff)
+        if extra_pre_commit_check:
+            extra_pre_commit_check(conn)
+
+    def check_input() -> None:
+        with store.transaction() as conn:
+            review_guard(conn)
+        if run.get("worktree_path") and Path(run["worktree_path"]).resolve() != repo_root.resolve():
+            raise VerifyGitError("Different review worktree")
+        if (_git_bytes(repo_root, ["rev-parse", "HEAD"]).decode().strip() != head_sha
+                or _git_bytes(repo_root, ["rev-parse", "HEAD^{tree}"]).decode().strip() != candidate["merge_tree_sha"]
+                or _git_bytes(repo_root, ["status", "--porcelain", "-uno"])
+                or _git_bytes(repo_root, ["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).trace/"])):
+            raise VerifyGitError("Review input drift")
+
+    check_input()
     diff_text = _collect_base_to_head_diff(repo_root, base_sha, head_sha)
+    if canonical_diff_hash(diff_text) != candidate["canonical_diff_sha256"]:
+        raise VerifyGitError("Review diff drift")
 
     acceptance_criteria = list(task_contract.get("acceptance_criteria") or [])
     prompt = _build_reviewer_prompt(diff_text=diff_text, acceptance_criteria=acceptance_criteria)
@@ -474,6 +498,10 @@ def run_independent_verify(
     # supplied control-plane findings directly; otherwise invoke and verify the
     # frozen auditor slot before trusting any reviewer output.
     if findings_override is not None and reviewer_adapter_override is None:
+        if (not override_authority or override_authority.get("candidate_id") != bound_candidate_id
+                or not all(isinstance(override_authority.get(k), str) and override_authority[k].strip()
+                           for k in ("actor", "reason", "authorization_ref"))):
+            raise PermissionError("Explicit candidate-bound override authority required")
         raw_findings = [dict(f) for f in findings_override]
     else:
         frozen_slots = (run.get("routing_snapshot") or {}).get("frozen_slots") or {}
@@ -496,40 +524,11 @@ def run_independent_verify(
             effort=effort,
         )
 
-        try:
-            verification = verify_actual_model(
-                declared_model=declared_model,
-                actual_model=invocation.actual_model,
-                track=str(run["track"]),
-            )
-        except RoutingPolicyError as exc:
-            store.add_receipt(
-                run_id,
-                epoch,
-                "model_verification",
-                {
-                    "slot": "slot:auditor",
-                    "declared_model": declared_model,
-                    "actual_model": invocation.actual_model,
-                    "verified": False,
-                    "reason": str(exc),
-                    "track": run["track"],
-                },
-            )
-            raise
-
-        verification_payload = {
-            "slot": "slot:auditor",
-            "declared_model": verification.declared_model,
-            "actual_model": verification.actual_model,
-            "verified": bool(verification.verified),
-            "reason": verification.reason,
-            "track": run["track"],
-        }
-        store.add_receipt(run_id, epoch, "model_verification", verification_payload)
-        if not verification.verified:
-            raise RoutingPolicyError(f"MODEL_VERIFICATION_FAILED_CLOSED: {verification.reason}")
-
+        check_input()
+        verification_payload = verify_invocation(slot_cfg, invocation, role="slot:auditor", track=run["track"])
+        store.add_receipt(run_id, epoch, "model_verification", verification_payload, candidate_id=bound_candidate_id)
+        if not verification_payload["verified"]:
+            raise RoutingPolicyError(verification_payload["reason"])
         if getattr(invocation, "timed_out", False):
             raise RuntimeError(
                 f"Independent reviewer timed out (exit_code={invocation.exit_code}); failing closed"
@@ -581,6 +580,7 @@ def run_independent_verify(
     eff_crossproof_bin = str(cp_policy["bin"])
     eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
 
+    check_input()
     crossproof_evidence = _run_post_verify_crossproof(
         verifier=verifier_mode,
         repo_root=repo_root,
@@ -611,12 +611,24 @@ def run_independent_verify(
         crossproof_evidence=crossproof_evidence,
     )
 
+    check_input()
+    source = "AUTHORIZED_OVERRIDE" if findings_override is not None else "NATIVE_MODEL_REVIEW"
+    proof = {
+        "source": source, "verdict_id": verdict["verdict_id"], "candidate_id": bound_candidate_id,
+        "routing_digest": digest(run["routing_snapshot"]),
+        "verification": verification_payload,
+        "authorization": ({key: override_authority[key] for key in ("actor", "reason", "authorization_ref")}
+                          if findings_override is not None else None),
+    }
+    proof = redact_obj(proof)
+    receipt_id = store.add_receipt(run_id, epoch, "review_authority", proof, candidate_id=bound_candidate_id)
+    verdict["review_evidence"] = {"id": receipt_id, "digest": digest(proof), "source": source}
     fsm = RunStateMachine(store)
     updated_run = fsm.submit_verdict(
         run_id,
         epoch,
         verdict,
-        extra_pre_commit_check=extra_pre_commit_check,
+        extra_pre_commit_check=review_guard,
     )
     return redact_obj(
         {
@@ -740,12 +752,22 @@ def open_pr_with_wal(
         "task_kind": run.get("task_kind"),
         "candidate_id": run.get("active_candidate_id"),
     }
-    handoffs = store.get_contracts(run_id, "execution_handoff.v1")
-    if handoffs:
-        candidate = handoffs[-1].get("candidate") or {}
-        for key in ("base_sha", "head_sha", "merge_tree_sha"):
-            if candidate.get(key):
-                request[key] = candidate[key]
+    key = f"pr_create:{repo_id}:{branch_name}"
+
+    def before_write(conn: Any) -> None:
+        guard_tx(conn, run, "MERGE", own_operation=key)
+        verified = require_release(conn, run, head=request.get("head_sha"))
+        if pre_dispatch_tx_check:
+            pre_dispatch_tx_check(conn)
+        for field in ("base_sha", "head_sha", "merge_tree_sha"):
+            request[field] = verified[field]
+
+    with store.transaction() as conn:
+        before_write(conn)
+    if run.get("worktree_path"):
+        wt = Path(run["worktree_path"])
+        if _git_bytes(wt, ["rev-parse", "HEAD"]).decode().strip() != request["head_sha"]:
+            raise VerifyGitError("PR head drift")
 
     op = wal.execute_with_wal(
         run_id=run_id,
@@ -754,7 +776,7 @@ def open_pr_with_wal(
         idempotency_key=f"pr_create:{repo_id}:{branch_name}",
         request=request,
         dispatch_fn=pr_dispatch_fn,
-        pre_dispatch_tx_check=pre_dispatch_tx_check,
+        pre_dispatch_tx_check=before_write,
     )
 
     pr_number = _extract_pr_number(op.get("result"))
@@ -763,7 +785,7 @@ def open_pr_with_wal(
         updated_run = store.update_run_cas(
             run_id,
             epoch,
-            pre_commit_check=pre_dispatch_tx_check,
+            pre_commit_check=before_write,
             external_pr_number=pr_number,
             event_type="PR_CREATED",
             event_payload={

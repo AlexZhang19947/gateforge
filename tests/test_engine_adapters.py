@@ -54,6 +54,7 @@ class TestCodexCliAdapter(unittest.TestCase):
     def test_command_assembly_and_jsonl_metadata_parsing(self) -> None:
         event_lines = [
             {"type": "thread.started", "thread_id": "thr_123"},
+            {"type": "turn.started"},
             {"type": "turn.completed", "model": "gpt-5-codex", "usage": {"input_tokens": 12, "output_tokens": 8}},
         ]
         stdout = "\n".join(json.dumps(event) for event in event_lines)
@@ -100,62 +101,64 @@ class TestCodexCliAdapter(unittest.TestCase):
         self.assertIsNone(result.actual_model)
         self.assertIsNone(result.session_id)
         self.assertIsNone(result.usage)
-        self.assertEqual(result.stdout, "plain text response without metadata")
+        self.assertEqual(result.stdout, "")
 
-    def test_plain_text_explicit_metadata_is_parsed(self) -> None:
+    def test_plain_text_not_accepted_as_runtime_proof(self) -> None:
         stdout = "model: gpt-5-codex\nsession_id: thr_plain\nusage: {\"input_tokens\": 3}\n"
         runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
         adapter = CodexCliAdapter(runner=runner)
 
         result = adapter.invoke(prompt="hello", cwd="/tmp/project", model="gpt-5-codex", effort="medium")
 
-        self.assertEqual(result.actual_model, "gpt-5-codex")
-        self.assertEqual(result.session_id, "thr_plain")
-        self.assertEqual(result.usage, {"input_tokens": 3})
+        self.assertIsNone(result.actual_model)
+        self.assertIsNone(result.session_id)
+        self.assertIsNone(result.usage)
+
+    def test_findings_cannot_supply_codex_identity(self):
+        for output in ('{"model":"gpt-test","findings":[]}', '{"type":"turn.completed","model":"gpt-test"}'):
+            runner = RecordingRunner([ProcessResult(0, output, "")])
+            result = CodexCliAdapter(runner=runner).invoke(prompt="review", cwd=".", model="gpt-test", effort="high")
+            self.assertIsNone(result.actual_model)
+            self.assertEqual(result.evidence_source, "unknown")
+
+
+    def test_codex_thread_order_truncation_and_sources(self):
+        from dataclasses import replace
+        from gateforge.routing.identity import verify_invocation
+
+        slot = {"provider": "openai", "model": "gpt-test", "effort": "high"}
+        first = json.dumps({"type": "thread.started", "thread_id": "A"})
+        start = json.dumps({"type": "turn.started"})
+        item = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": '{"findings":[]}'}})
+        end = json.dumps({"type": "turn.completed", "model": "gpt-test", "thread_id": "A"})
+
+        def run(lines):
+            adapter = CodexCliAdapter(runner=RecordingRunner([ProcessResult(0, "\n".join(lines), "")]))
+            return adapter.invoke(prompt="check", cwd=".", model="gpt-test", effort="high")
+
+        def valid(result):
+            return verify_invocation(slot, result, role="slot:auditor", track="heavy")["verified"]
+
+        good = run([first, start, item, end])
+        self.assertTrue(valid(good))
+        self.assertEqual(good.stdout, '{"findings":[]}')
+        for source in ("orca_read", "native_assistant_message", "synthetic_test"):
+            self.assertFalse(valid(replace(good, evidence_source=source)))
+        for lines in ([item, first, start, end], [first, start, item, end, '{"type":"turn.failed"'],
+                      [first, start, item, end.replace('"A"', '"B"')], [first, start, start, item, end],
+                      [first, start, item, '{"type":"turn.completed"}'], [first, start, "bad", item, end]):
+            result = run(lines)
+            self.assertFalse(valid(result))
+            self.assertIsNone(result.actual_model)
 
 
 class TestOpenCodeCliAdapter(unittest.TestCase):
-    def test_forced_command_flags_and_jsonl_event_parsing(self) -> None:
-        event_lines = [
-            {"type": "step_start", "sessionID": "ses_abc", "modelID": "vendor/model-a"},
-            {"type": "text", "sessionID": "ses_abc", "part": {"type": "text", "text": "Hello "}},
-            {"type": "text", "sessionID": "ses_abc", "part": {"type": "text", "text": "world"}},
-            {
-                "type": "step_finish",
-                "sessionID": "ses_abc",
-                "part": {"type": "step-finish", "tokens": {"input": 10, "output": 4}},
-            },
-        ]
-        stdout = "\n".join(json.dumps(event) for event in event_lines)
-        runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
+    def test_read_only_unsupported_before_launch(self) -> None:
+        runner = RecordingRunner([])
         adapter = OpenCodeCliAdapter(runner=runner)
-
-        result = adapter.invoke(
-            prompt="summarize this",
-            cwd="/tmp/project",
-            model="vendor/model-a",
-            effort="high",
-            read_only=True,
-        )
-
-        self.assertEqual(adapter.engine_name, "opencode_cli")
-        expected_cmd = [
-            "opencode",
-            "run",
-            "--auto",
-            "--format",
-            "json",
-            "-m",
-            "vendor/model-a",
-            "summarize this",
-        ]
-        self.assertEqual(runner.calls[0]["cmd"], expected_cmd)
-        self.assertEqual(result.exit_code, 0)
-        self.assertEqual(result.stdout, "Hello world")
-        self.assertEqual(result.declared_model, "vendor/model-a")
-        self.assertEqual(result.actual_model, "vendor/model-a")
-        self.assertEqual(result.session_id, "ses_abc")
-        self.assertEqual(result.usage, {"input": 10, "output": 4})
+        with self.assertRaisesRegex(RuntimeError, "UNSUPPORTED"):
+            adapter.invoke(prompt="check", cwd=".", model="vendor/model-a", effort="high", read_only=True)
+        self.assertFalse(runner.calls)
 
     def test_custom_binary_path_and_missing_model_yield_none(self) -> None:
         stdout = json.dumps({"type": "text", "part": {"type": "text", "text": "only text"}})
@@ -169,15 +172,17 @@ class TestOpenCodeCliAdapter(unittest.TestCase):
             [
                 "/opt/tools/opencode",
                 "run",
-                "--auto",
+                "--standalone",
                 "--format",
                 "json",
-                "-m",
-                "vendor/model-b",
+                "--model",
+                "vendor/model-b#low",
+                "--",
                 "hi",
             ],
         )
-        self.assertEqual(result.stdout, "only text")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.evidence_source, "unknown")
         self.assertIsNone(result.actual_model)
         self.assertIsNone(result.session_id)
 
@@ -295,7 +300,7 @@ class TestAdapterVerificationLinkage(unittest.TestCase):
             )
 
     def test_verification_passes_when_adapter_reports_actual_model(self) -> None:
-        stdout = json.dumps(
+        stdout = json.dumps({"type": "thread.started", "thread_id": "thread"}) + '\n{"type":"turn.started"}\n' + json.dumps(
             {
                 "type": "turn.completed",
                 "model": "gpt-5-codex",
@@ -303,7 +308,7 @@ class TestAdapterVerificationLinkage(unittest.TestCase):
             }
         )
         runner = RecordingRunner([ProcessResult(0, stdout, "", False)])
-        adapter = OpenCodeCliAdapter(runner=runner)
+        adapter = CodexCliAdapter(runner=runner)
 
         result = adapter.invoke(prompt="check", cwd="/tmp/project", model="gpt-5-codex", effort="high")
         verification = verify_actual_model(

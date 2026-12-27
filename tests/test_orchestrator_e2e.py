@@ -76,6 +76,9 @@ class MockCoderAdapter:
             declared_model=model,
             actual_model=model,
             session_id="mock-session-1",
+            evidence_source="native_assistant_message",
+            native_steps=({"message_id": "msg_1", "provider": "opencode-go",
+                           "model": "deepseek-v4.1-flash", "variant": "high", "finish": "stop"},),
             usage={"input_tokens": 10, "output_tokens": 5},
         )
 
@@ -374,6 +377,90 @@ class TestOrchestratorE2E(unittest.TestCase):
         payload = json.loads(stderr.getvalue())
         self.assertIn("--dry-run", payload["error"])
         self.assertIn("--execute", payload["error"])
+
+    def test_ac36_38_42_untrusted_output_stays_uncommitted(self):
+        from dataclasses import replace
+
+        class WrongModel(MockCoderAdapter):
+            def invoke(self, **kwargs):
+                response = super().invoke(**kwargs)
+                return replace(response, native_steps=())
+
+        for tier in ("S", "M", "L"):
+            rid = "wrong_" + tier
+            with self.subTest(tier=tier):
+                result = run_delivery_pipeline(
+                    project_id="demo-app", repo_key="backend", config_root=self.cfg_root, state_root=self.state_root,
+                    run_id=rid, goal="verify identity", tier=tier, adapter_override=WrongModel())
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["model_verified"])
+                self.assertEqual(result["status"], "BLOCKED")
+                wt = Path(result["worktree_path"])
+                self.assertEqual(_git(wt, "rev-parse", "HEAD"), self.base_sha)
+                self.assertTrue(_git(wt, "status", "--porcelain"))
+                store = ControlPlaneStore(self.state_root / "state.db")
+                self.assertFalse(store.get_contracts(rid, "execution_handoff.v1"))
+
+    def test_ac62_63_64_execution_drift(self):
+        from unittest.mock import patch
+        from gateforge.ops import orchestrator
+        from gateforge.core.fsm import TransitionError
+
+        for stage in ("freeze", "checks", "pause"):
+            with self.subTest(stage=stage):
+                original = orchestrator._commit_worktree_changes
+                wt = self.state_root / "worktrees" / stage
+
+                def interrupt(*args, **kwargs):
+                    if stage == "freeze":
+                        (wt / "foreign.txt").write_text("unowned")
+                    if stage == "pause":
+                        store = ControlPlaneStore(self.state_root / "state.db")
+                        store.update_run_cas(stage, 1, status="WAITING_HUMAN")
+                    original(*args, **kwargs)
+
+                with patch.object(orchestrator, "_commit_worktree_changes", interrupt):
+                    with self.assertRaises((orchestrator.OrchestratorGitError, TransitionError)):
+                        run_delivery_pipeline(
+                            project_id="demo-app", repo_key="backend", state_root=self.state_root, config_root=self.cfg_root,
+                            goal="drift check", run_id=stage, adapter_override=MockCoderAdapter(),
+                            local_check_commands=["echo changed >> app/service.py"])
+                store = ControlPlaneStore(self.state_root / "state.db")
+                self.assertFalse(store.get_contracts(stage, "execution_handoff.v1"))
+                self.assertTrue(_git(wt, "status", "--porcelain"))
+                if stage != "checks":
+                    self.assertEqual(_git(wt, "rev-parse", "HEAD"), self.base_sha)
+
+    def test_ac43_65_66_67_binding_is_invocation_and_candidate_specific(self):
+        import copy
+        from gateforge.core.fsm import TransitionError
+        from gateforge.ops.execution import check_binding
+        from gateforge.contracts.schemas import compute_candidate_id
+
+        rid = "bound"
+        run_delivery_pipeline(project_id="demo-app", repo_key="backend", config_root=self.cfg_root, state_root=self.state_root,
+                              run_id=rid, goal="bind", adapter_override=MockCoderAdapter())
+        store = ControlPlaneStore(self.state_root / "state.db")
+        run = store.get_run(rid)
+        handoff, = store.get_contracts(rid, "execution_handoff.v1")
+        binding, = store.list_receipts(rid, "execution_binding")
+        verified, = store.list_receipts(rid, "model_verification")
+        self.assertEqual(binding["payload"]["invocation_id"], verified["payload"]["invocation_id"])
+        self.assertEqual(binding["candidate_id"], run["active_candidate_id"])
+        with store.transaction() as conn:
+            check_binding(conn, run, handoff)
+            for field in ("base_sha", "head_sha"):
+                other = copy.deepcopy(handoff)
+                c = other["candidate"]
+                del c["candidate_id"]
+                c[field] = "9"*40
+                c["candidate_id"] = compute_candidate_id(**c)
+                with self.assertRaises(TransitionError):
+                    check_binding(conn, dict(run, active_candidate_id=c["candidate_id"]), other)
+            with self.assertRaises(TransitionError):
+                check_binding(conn, dict(run, round=2), dict(handoff, round=2))
+            with self.assertRaises(TransitionError):
+                check_binding(conn, run, dict(handoff, execution_binding="0"*64))
 
 
 if __name__ == "__main__":

@@ -66,7 +66,10 @@ from gateforge.ops.merge_gate import (
     evaluate_remote_merge_readiness,
     execute_serial_merge,
 )
+from gateforge.ops import execution
 from gateforge.ops.orchestrator import (
+    _check_tree,
+    _freeze_output,
     _collect_git_facts,
     _commit_worktree_changes,
     _git_text,
@@ -89,7 +92,7 @@ from gateforge.routing.config import (
     load_project_profile,
     resolve_crossproof_policy,
 )
-from gateforge.routing.policy import RoutingPolicyError, verify_actual_model
+from gateforge.routing.identity import verify_invocation
 from gateforge.verification.pre_handoff import (
     LocalCheckResult,
     build_control_plane_handoff,
@@ -572,7 +575,15 @@ def _execute_implement_step(
         "Modify files only inside the current working directory. Do NOT push, open PRs, or call external APIs."
     )
 
+    input_head = _git_text(worktree_path, ["rev-parse", "HEAD"]).strip()
+    if run.get("active_candidate_id"):
+        prior = store.get_contracts(run_id, "execution_handoff.v1")
+        if not prior or prior[-1]["candidate"]["head_sha"] != input_head or prior[-1]["candidate"]["candidate_id"] != run["active_candidate_id"]:
+            return _fail_pre_handoff("stale input candidate")
+    invocation_id = uuid.uuid4().hex
+    execution.guard(store, run, "IMPLEMENT", guard)
     try:
+        _check_tree(worktree_path, branch_name, input_head)
         invocation = _invoke_adapter(
             adapter,
             prompt=prompt,
@@ -584,35 +595,17 @@ def _execute_implement_step(
     except Exception as exc:
         return _fail_pre_handoff(f"executor_error: {exc}", exit_reason="executor_error")
 
-    model_verification_blocked = False
-    verification_reason = ""
-    try:
-        verification = verify_actual_model(
-            declared_model=declared_model,
-            actual_model=invocation.actual_model,
-            track=str(run["track"]),
-        )
-        model_verified = bool(verification.verified)
-        verification_reason = verification.reason
-    except RoutingPolicyError as exc:
-        model_verified = False
-        model_verification_blocked = True
-        verification_reason = redact_text(str(exc))
-
-    store.add_receipt(
-        run_id,
-        owner_epoch,
-        "model_verification",
-        {
-            "slot": "slot:coder",
-            "declared_model": declared_model,
-            "actual_model": invocation.actual_model,
-            "verified": model_verified,
-            "reason": redact_text(verification_reason),
-            "track": run["track"],
-        },
-    )
-
+    execution.guard(store, run, "IMPLEMENT", guard)
+    if not invocation.exit_code and not invocation.timed_out:
+        try:
+            frozen = _freeze_output(worktree_path, input_head)
+        except Exception as exc:
+            return _fail_pre_handoff(str(exc))
+    evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
+    evidence.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
+                    owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
+                    input_head=input_head, round=int(run["round"]) + 1)
+    store.add_receipt(run_id, owner_epoch, "model_verification", evidence)
     if invocation.exit_code != 0 or getattr(invocation, "timed_out", False):
         partial_files = _list_worktree_partial_changes(worktree_path)
         redacted_err = redact_text(invocation.stderr.strip())[:200]
@@ -625,11 +618,12 @@ def _execute_implement_step(
         res["partial_changed_files"] = partial_files
         return res
 
-    if model_verification_blocked:
-        return _fail_pre_handoff(f"model verification failed: {verification_reason}", exit_reason="model_mismatch")
+    if not evidence["verified"]:
+        return _fail_pre_handoff(f"model verification failed: {evidence['reason']}", exit_reason="model_mismatch")
 
     try:
-        _commit_worktree_changes(worktree_path, run_id)
+        _commit_worktree_changes(worktree_path, run_id, frozen=frozen, input_head=input_head, branch=branch_name,
+                                 check=lambda: execution.guard(store, run, "IMPLEMENT", guard))
         facts = _collect_git_facts(worktree_path, base_sha)
         cas = RedactedCAS(Path(state_root) / "cas")
         with tempfile.TemporaryDirectory(prefix="gf-check-home-") as iso_home:
@@ -673,12 +667,22 @@ def _execute_implement_step(
         return _fail_pre_handoff(reason, exit_reason=reason)
 
     try:
+        _check_tree(worktree_path, branch_name, facts["head_sha"])
+    except Exception as exc:
+        return _fail_pre_handoff(str(exc))
+    execution.bind_execution(store, run, handoff, evidence, input_head, invocation_id)
+
+    def handoff_guard(conn):
+        guard(conn)
+        execution.guard_tx(conn, run, "IMPLEMENT")
+
+    try:
         updated = fsm.submit_handoff(
             run_id,
             owner_epoch,
             handoff,
             high_risk_paths=high_risk_paths,
-            extra_pre_commit_check=_make_lease_only_guard(lease_key=lease_key, driver_id=driver_id),
+            extra_pre_commit_check=handoff_guard,
         )
     except ContractValidationError as exc:
         return _fail_pre_handoff(f"handoff_contract_invalid: {exc}", exit_reason="contract_validation_failed")

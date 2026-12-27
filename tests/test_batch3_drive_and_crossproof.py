@@ -58,11 +58,11 @@ def _setup_workspace(tmp_path: Path, *, high_risk_paths: list[str] | None = None
         "schema_version": "models.v1",
         "pools": {
             "primary_coder": {"provider": "openai", "engine": "codex_cli", "models": ["gpt-coder"], "allowed_data_tiers": ["public", "private"]},
-            "primary_auditor": {"provider": "anthropic", "engine": "codex_cli", "models": ["claude-auditor"], "allowed_data_tiers": ["public", "private"]},
+            "primary_auditor": {"provider": "openai", "engine": "codex_cli", "models": ["gpt-auditor"], "allowed_data_tiers": ["public", "private"]},
         },
         "slots": {
             "slot:coder": {"pool": "primary_coder", "model": "gpt-coder", "effort": "high"},
-            "slot:auditor": {"pool": "primary_auditor", "model": "claude-auditor", "effort": "high"},
+            "slot:auditor": {"pool": "primary_auditor", "model": "gpt-auditor", "effort": "high"},
         },
     }
     profile = {
@@ -158,6 +158,23 @@ class _StubReviewerAdapter:
 
 
 class TestBatch3Drive(unittest.TestCase):
+    def test_ac39_drive_rejects_unverified_implementation(self):
+        from dataclasses import replace
+
+        class Wrong(_StubCoderAdapter):
+            def invoke(self, **kwargs):
+                return replace(super().invoke(**kwargs), actual_model="other")
+
+        with tempfile.TemporaryDirectory() as folder:
+            _, cfg, state, models, profile = _setup_workspace(Path(folder))
+            _seed_scout_run(state_root=state, models_cfg=models, profile=profile, run_id="wrong")
+            result = drive_run_pipeline(run_id="wrong", until="implement", state_root=state,
+                                        config_root=cfg, coder_adapter_override=Wrong())
+            self.assertFalse(result["ok"])
+            store = ControlPlaneStore(state / "state.db")
+            self.assertFalse(store.get_contracts("wrong", "execution_handoff.v1"))
+            self.assertFalse(store.list_receipts("wrong", "model_verification")[0]["payload"]["verified"])
+
     def test_drive_until_verify_advances_continuously_and_stops_before_merge_side_effects(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))

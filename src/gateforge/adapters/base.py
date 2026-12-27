@@ -18,6 +18,9 @@ class EngineInvocationResult:
     timed_out: bool = False
     exit_reason: str = "completed"
     cleanup_receipt: dict[str, Any] | None = None
+    native_steps: tuple[dict[str, str], ...] = ()
+    evidence_source: str = "adapter_metadata"
+    observed_events: dict[str, int] | None = None
 
 
 class ExecutorAdapter(Protocol):

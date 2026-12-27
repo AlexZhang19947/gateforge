@@ -66,11 +66,11 @@ def _setup_workspace(
         "schema_version": "models.v1",
         "pools": {
             "primary_coder": {"provider": "openai", "engine": "codex_cli", "models": ["gpt-coder"], "allowed_data_tiers": ["public", "private"]},
-            "primary_auditor": {"provider": "anthropic", "engine": "codex_cli", "models": ["claude-auditor"], "allowed_data_tiers": ["public", "private"]},
+            "primary_auditor": {"provider": "openai", "engine": "codex_cli", "models": ["gpt-auditor"], "allowed_data_tiers": ["public", "private"]},
         },
         "slots": {
             "slot:coder": {"pool": "primary_coder", "model": "gpt-coder", "effort": "high"},
-            "slot:auditor": {"pool": "primary_auditor", "model": "claude-auditor", "effort": "high"},
+            "slot:auditor": {"pool": "primary_auditor", "model": "gpt-auditor", "effort": "high"},
         },
     }
     profile: dict[str, Any] = {

@@ -121,15 +121,21 @@ class OrcaHostAdapter:
             timeout_seconds=timeout_seconds,
             env=None,
         )
-        actual_model, read_session, usage = extract_metadata_from_text(read.stdout)
-        if actual_model is None or usage is None:
-            launch_model, _, launch_usage = extract_metadata_from_text(launch.stdout)
-            if actual_model is None:
-                actual_model = launch_model
-            if usage is None:
-                usage = launch_usage
+        try:
+            envelope = json.loads(read.stdout)
+        except ValueError:
+            envelope = {}
+        if not isinstance(envelope, dict) or envelope.get("ok") is False:
+            envelope = {}
+        result = envelope.get("result", envelope)
+        if not isinstance(result, dict):
+            result = {}
+        read_session = result.get("session_id") or result.get("orcaSessionId")
+        actual_model = result.get("model") if read_session == session_id else None
+        usage = result.get("usage")
         return EngineInvocationResult(
             exit_code=read.exit_code,
+            evidence_source="orca_read" if actual_model else "unknown",
             stdout=read.stdout,
             stderr=read.stderr,
             declared_model=model,

@@ -2,10 +2,41 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
-from gateforge.adapters.process_utils import call_runner, extract_metadata_from_text
+from gateforge.adapters.process_utils import call_runner
+
+
+def _one_turn(stdout: str) -> tuple[str, dict[str, Any], str]:
+    """Decode exactly one CLI thread and completed turn. No recovery from broken JSONL."""
+    events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    if len(events) < 3 or not all(isinstance(event, dict) for event in events):
+        raise ValueError("Missing turn")
+    if (events[0]["type"] != "thread.started" or events[1]["type"] != "turn.started"
+            or events[-1]["type"] != "turn.completed"):
+        raise ValueError("Unexpected lifecycle")
+    thread = events[0]["thread_id"]
+    if not isinstance(thread, str) or not thread.strip():
+        raise ValueError("Missing thread")
+    model = events[-1].get("model")
+    for event in events:
+        if (event.get("thread_id", thread) != thread or event.get("error") is not None
+                or event.get("model", model) != model):
+            raise ValueError("Inconsistent thread or model")
+    answer = ""
+    for event in events[2:-1]:
+        if event["type"] not in ("item.started", "item.updated", "item.completed"):
+            raise ValueError("Unknown or incomplete turn")
+        item = event["item"]
+        if not isinstance(item, dict) or item["type"] == "error":
+            raise ValueError("Invalid item")
+        if event["type"] == "item.completed" and item["type"] == "agent_message":
+            answer = item["text"]
+            if not isinstance(answer, str):
+                raise ValueError("Invalid answer")
+    return thread, events[-1], answer
 
 
 class CodexCliAdapter:
@@ -28,6 +59,7 @@ class CodexCliAdapter:
             self._binary,
             "exec",
             "--ephemeral",
+            "--json",
             "-m",
             model,
             "-c",
@@ -50,10 +82,17 @@ class CodexCliAdapter:
     ) -> EngineInvocationResult:
         cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
         raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=None)
-        actual_model, session_id, usage = extract_metadata_from_text(raw.stdout)
+        # The assistant can print JSON or "model: ...". Never interpret its payload as metadata.
+        try:
+            session_id, turn, answer = _one_turn(raw.stdout)
+        except (ValueError, KeyError, TypeError):
+            session_id, turn, answer = None, {}, ""
+        actual_model = turn.get("model") if isinstance(turn.get("model"), str) else None
+        usage = turn.get("usage")
         return EngineInvocationResult(
             exit_code=raw.exit_code,
-            stdout=raw.stdout,
+            stdout=answer,
+            evidence_source="codex_turn" if actual_model else "unknown",
             stderr=raw.stderr,
             declared_model=model,
             actual_model=actual_model,

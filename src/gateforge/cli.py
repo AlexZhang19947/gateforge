@@ -135,20 +135,6 @@ def _load_profile_best_effort(project_id: str | None, config_root: Path) -> dict
         return None
 
 
-def _fallback_profile(project_id: str) -> dict[str, Any]:
-    return {
-        "schema_version": "profile.v1",
-        "project_id": project_id,
-        "repos": {},
-        "release_topology": {
-            "mode": "trunk_based",
-            "production_branch": "main",
-            "integration_branch": "develop",
-            "production_gate": "mandatory_human",
-        },
-    }
-
-
 def _resolve_repo_path(
     *,
     run: dict[str, Any] | None,
@@ -223,22 +209,32 @@ def _build_pr_dispatch_fn(
         branch = str(request.get("branch_name") or request.get("branch") or "")
         base = str(request.get("base_branch") or "main")
         client = GitHubClient(token=token)
+        expected = request.get("head_sha")
+        if not expected or client.branch_sha(owner, repo, branch) != expected:
+            raise RuntimeError("Remote head differs from verified candidate")
+
+        def validate_pr(pr):
+            if (pr.get("state") != "open" or pr.get("head", {}).get("sha") != expected
+                    or pr.get("base", {}).get("ref") != base):
+                raise RuntimeError("PR head, base or state drift")
+            return pr
+
         existing = client.find_pr_by_head(owner, repo, branch)
         if existing is not None:
-            return existing
+            return validate_pr(existing)
         pr_title = title or f"GateForge: {branch or run_id}"
         default_body = f"Created by GateForge run `{run_id}`."
         if gh_issue is not None:
             default_body = f"Refs #{gh_issue}\n\n{default_body}"
         pr_body = body or default_body
-        return client.create_pull_request(
+        return validate_pr(client.create_pull_request(
             owner,
             repo,
             head=branch,
             base=base,
             title=pr_title,
             body=pr_body,
-        )
+        ))
 
     return dispatch
 
@@ -865,7 +861,7 @@ def main(argv: list[str] | None = None) -> int:
             run = store.get_run(args.run_id)
             profile = _load_profile_best_effort(run.get("project_id"), config_root)
             if profile is None:
-                profile = _fallback_profile(str(run.get("project_id") or ""))
+                raise ValueError("Cannot verify PR policy without project profile")
             claim_receipts = store.list_receipts(args.run_id, "issue_claim")
             linked_issue: int | None = None
             if claim_receipts:

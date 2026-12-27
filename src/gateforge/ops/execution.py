@@ -1,0 +1,152 @@
+"""Shared pre-dispatch checks and candidate-bound evidence. No model selection here."""
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from gateforge.contracts.schemas import CandidateIdentity
+from gateforge.core.fsm import TransitionError
+from gateforge.core.store import ControlPlaneStore, EpochConflictError, utc_now_iso
+from gateforge.adapters.base import EngineInvocationResult
+from gateforge.routing.identity import verify_invocation
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = None) -> None:
+    row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run["run_id"],)).fetchone()
+    if not row or row["owner_epoch"] != run["owner_epoch"]:
+        raise EpochConflictError("Execution owner changed")
+    if (row["phase"] != phase or row["status"] not in ("READY", "RUNNING")
+            or any(row[k] != run[k] for k in ("phase", "status", "round", "active_candidate_id",
+                                              "branch_name", "worktree_path", "repo_id"))
+            or json.loads(row["routing_snapshot_json"]) != run["routing_snapshot"]
+            or json.loads(row["phase_results_json"]).get("HIGH_RISK_GATE") == "WAITING_HUMAN"):
+        raise TransitionError("Execution blocked: phase, status, routing or candidate changed")
+    pending = conn.execute(
+        "SELECT 1 FROM wal_ops WHERE run_id=? AND state IN "
+        "('INTENT_RECORDED','DISPATCHED','UNKNOWN','RECONCILE','MANUAL_REQUIRED') "
+        "AND NOT (idempotency_key=coalesce(?, '') AND state='INTENT_RECORDED')",
+        (run["run_id"], own_operation),
+    ).fetchone()
+    if pending:
+        raise TransitionError("Unresolved external operation")
+
+
+def guard(store: ControlPlaneStore, run: dict, phase: str, check=None) -> None:
+    with store.transaction() as conn:
+        guard_tx(conn, run, phase)
+        if check:
+            check(conn)
+
+
+def _verify_coder(conn, run, handoff, proof):
+    records = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? "
+                           "AND receipt_type='model_verification' ORDER BY receipt_id DESC", (run["run_id"],))
+    latest = next((item for (raw,) in records if (item := json.loads(raw)).get("slot") == "slot:coder"), {})
+    prior = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND schema_version='execution_handoff.v1' "
+                         "AND round < ? ORDER BY contract_id DESC LIMIT 1", (run["run_id"], handoff["round"])).fetchone()
+    expected_head = json.loads(prior[0])["candidate"]["head_sha"] if prior else handoff["candidate"]["base_sha"]
+    if (not proof["invocation_id"] or latest.get("invocation_id") != proof["invocation_id"]
+            or latest.get("round") != handoff["round"] or latest.get("owner_epoch") != handoff["owner_epoch"]
+            or latest.get("input_head") != expected_head or proof["input_head"] != expected_head
+            or latest.get("routing_digest") != digest(run["routing_snapshot"])
+            or not latest.get("request_digest") or latest.get("completed") is not True
+            or latest.get("verified") is not True or digest(latest) != proof["verification_digest"]):
+        raise TransitionError("Missing or stale implementation invocation")
+    slot = run["routing_snapshot"]["frozen_slots"]["slot:coder"]
+    _check_identity(slot, latest, run["track"])
+
+
+def _check_identity(slot, record, track):
+    result = EngineInvocationResult(exit_code=0, stdout="", stderr="", declared_model=record["declared_model"],
+                                    actual_model=record["actual_model"], session_id=record.get("session_id"),
+                                    native_steps=tuple(record["native_steps"]), evidence_source=record["source"])
+    if (record["requested_variant"] != slot["effort"]
+            or not verify_invocation(slot, result, role=record["slot"], track=track)["verified"]):
+        raise TransitionError("Stored identity differs from frozen route")
+
+
+def bind_execution(store, run, handoff, evidence, input_head, invocation_id):
+    """Claim one invocation for one candidate in the same write transaction."""
+    candidate = CandidateIdentity.from_dict(handoff["candidate"])
+    payload = {
+        "invocation_id": invocation_id, "owner_epoch": run["owner_epoch"], "round": handoff["round"],
+        "candidate": handoff["candidate"], "input_head": input_head,
+        "routing_digest": digest(run["routing_snapshot"]),
+        "files_digest": digest(handoff["control_plane_facts"]["changed_files"]),
+        "verification_digest": digest(evidence),
+    }
+    with store.transaction() as conn:
+        guard_tx(conn, run, "IMPLEMENT")
+        if (handoff["owner_epoch"] != run["owner_epoch"] or handoff["run_id"] != run["run_id"]
+                or handoff["round"] != run["round"] + 1):
+            raise TransitionError("Unexpected execution handoff")
+        _verify_coder(conn, run, handoff, payload)
+        rows = conn.execute("SELECT payload_json FROM receipts WHERE receipt_type='execution_binding'")
+        if any(json.loads(row[0])["invocation_id"] == invocation_id for row in rows):
+            raise TransitionError("Invocation already bound")
+        conn.execute("INSERT INTO receipts (run_id,receipt_type,candidate_id,payload_json,created_at) "
+                     "VALUES (?, 'execution_binding', ?, ?, ?)",
+                     (run["run_id"], candidate.candidate_id, json.dumps(payload, sort_keys=True), utc_now_iso()))
+    handoff["execution_binding"] = digest(payload)
+
+
+def check_binding(conn, run, handoff):
+    cid = CandidateIdentity.from_dict(handoff["candidate"]).candidate_id
+    if (cid != run["active_candidate_id"] or handoff["round"] != run["round"]
+            or handoff["run_id"] != run["run_id"]):
+        raise TransitionError("Stale handoff")
+    binding = handoff.get("execution_binding")
+    slots = run["routing_snapshot"].get("frozen_slots", {})
+    if not binding and "slot:coder" not in slots and "slot:auditor" in slots:
+        return  # Independently supplied review input, no GateForge implementation.
+    row = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND candidate_id=? "
+                       "AND receipt_type='execution_binding' ORDER BY receipt_id DESC LIMIT 1",
+                       (run["run_id"], cid)).fetchone()
+    if not row:
+        raise TransitionError("Missing execution binding")
+    proof = json.loads(row[0])
+    if (digest(proof) != binding or proof["candidate"] != handoff["candidate"]
+            or proof["round"] != handoff["round"] or proof["owner_epoch"] != handoff["owner_epoch"]
+            or proof["files_digest"] != digest(handoff["control_plane_facts"]["changed_files"])
+            or proof["routing_digest"] != digest(run["routing_snapshot"])):
+        raise TransitionError("Execution binding drift")
+    _verify_coder(conn, run, handoff, proof)
+
+
+def require_release(conn, run, *, head=None):
+    def latest(schema):
+        row = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND schema_version=? "
+                           "ORDER BY contract_id DESC LIMIT 1", (run["run_id"], schema)).fetchone()
+        if not row:
+            raise TransitionError("Missing " + schema)
+        return json.loads(row[0])
+    handoff = latest("execution_handoff.v1")
+    check_binding(conn, run, handoff)
+    verdict = latest("verification_verdict.v1")
+    if (verdict["bound_candidate_id"] != run["active_candidate_id"] or verdict["round"] != run["round"]
+            or verdict["tribunal_decision"] != "UPHELD" or not verdict.get("review_evidence")
+            or (head is not None and head != handoff["candidate"]["head_sha"])):
+        raise TransitionError("Missing or stale release evidence")
+    row = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND candidate_id=? AND receipt_id=? "
+                       "AND receipt_type='review_authority'",
+                       (run["run_id"], run["active_candidate_id"], verdict["review_evidence"]["id"])).fetchone()
+    proof = json.loads(row[0]) if row else {}
+    if (digest(proof) != verdict["review_evidence"]["digest"] or proof.get("verdict_id") != verdict["verdict_id"]
+            or proof.get("source") != verdict["review_evidence"].get("source")
+            or proof.get("candidate_id") != run["active_candidate_id"]
+            or (proof.get("source") == "NATIVE_MODEL_REVIEW" and (proof.get("verification") or {}).get("verified") is not True)
+            or (proof.get("source") == "AUTHORIZED_OVERRIDE" and not proof.get("authorization"))
+            or proof.get("source") not in {"NATIVE_MODEL_REVIEW", "AUTHORIZED_OVERRIDE"}
+            or proof.get("routing_digest") != digest(run["routing_snapshot"])):
+        raise TransitionError("Missing trusted review authority")
+    if proof["source"] == "NATIVE_MODEL_REVIEW":
+        verification = proof["verification"]
+        if verification["slot"] != "slot:auditor" or verification["completed"] is not True:
+            raise TransitionError("Invalid review verification")
+        _check_identity(run["routing_snapshot"]["frozen_slots"]["slot:auditor"], verification, run["track"])
+    return handoff["candidate"]
