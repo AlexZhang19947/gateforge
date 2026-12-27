@@ -55,12 +55,15 @@ def uncertain(result) -> bool:
             or result.exit_code < 0 or (not result.exit_code and reason != "completed"))
 
 
-def serialize_run(fn):
+def serialize_run(fn=None, *, role="slot:auditor", before_lock=None):
     """Serialize result consumers across direct run/verify and drive, including same-epoch processes.
 
     Use a separate, empty per-run SQLite lock file. Process death releases the OS lock.
     No control-plane transaction is held during a model request or local check.
     """
+    if fn is None:
+        return lambda f: serialize_run(f, role=role, before_lock=before_lock)
+
     @wraps(fn)
     def serialized(**kwargs):
         from gateforge.routing.config import default_state_root
@@ -72,6 +75,8 @@ def serialize_run(fn):
         from gateforge.routing.quota import check_unscoped_launch
         state_root = Path(kwargs.get("state_root") or default_state_root())
         check_unscoped_launch(state_root)
+        if before_lock:
+            before_lock(kwargs)
         if (state_root / "state.db").exists():
             from gateforge.core.probe_guard import ordinary
             with closing(ControlPlaneStore(state_root / "state.db", read_only=True)._connect()) as conn:
@@ -79,7 +84,6 @@ def serialize_run(fn):
                 row = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
                 if row:
                     from gateforge.adapters.go_runtime import require_route_custody
-                    role = "slot:coder" if "run" in kwargs else "slot:auditor"
                     require_route_custody({"routing_snapshot":json.loads(row[0])}, role)
         root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)

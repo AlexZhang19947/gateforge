@@ -72,7 +72,7 @@ def _worker(lab, grant, now, gate, loser):
             lab.migrate()
         else:
             control = _Controller(lab, grant)
-            with lab._witness.session(grant.plan, control.controller):
+            with lab._witness.session(grant.plan, control.controller, control.deadline):
                 for action in ("METADATA", "CATALOG", "QUOTA"):
                     control.handoff(action)
                 control.transition("REGISTERED")

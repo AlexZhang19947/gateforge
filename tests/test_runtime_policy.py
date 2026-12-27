@@ -171,6 +171,23 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertFalse(self.state.exists())
 
+    def test_go_first_delivery_before_any_lock(self):
+        from gateforge.core.store import ControlPlaneStore
+        self.configure(offline=False)
+        for existing in (False, True):
+            root = self.root / ("known" if existing else "absent")
+            if existing:
+                ControlPlaneStore(root / "state.db")
+            with patch("gateforge.ops.orchestrator.create_isolated_worktree") as work, \
+                 patch("gateforge.ops.orchestrator.claim_github_issue") as issue, \
+                 self.assertRaisesRegex(RoutingPolicyError, "GO_HOST_CUSTODY_UNAVAILABLE"):
+                run_delivery_pipeline(project_id="proj-drive",repo_key="main",goal="test",gh_issue=3,
+                                      state_root=root,config_root=self.cfg)
+            self.assertFalse((root / "model-locks").exists())
+            self.assertEqual(root.exists(),existing)
+            work.assert_not_called()
+            issue.assert_not_called()
+
     def test_host_gate_precedes_driver_lease_callback_and_git(self):
         from gateforge.core.store import ControlPlaneStore
         from gateforge.ops.drive import drive_run_pipeline

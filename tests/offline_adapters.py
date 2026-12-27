@@ -10,6 +10,10 @@ def allow_recorded_opencode(case):
             return override
         return _unbound_adapter(slot, override)
 
+    # Synthetic recorded replies still exercise the downstream identity checks.
+    custody = patch("gateforge.adapters.go_runtime.require_host_custody", return_value=None)
+    custody.start()
+    case.addCleanup(custody.stop)
     selector = patch("gateforge.ops.orchestrator._unbound_adapter", side_effect=recorded)
     selector.start()
     case.addCleanup(selector.stop)

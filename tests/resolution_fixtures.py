@@ -55,14 +55,16 @@ class Witness:
         self.used_sessions = set()
 
     @contextmanager
-    def session(self, plan, controller):
+    def session(self, plan, controller, deadline):
         with self.lock:
             keys = {plan.native, plan.runtime, plan.permit_serial, plan.limit_serial}
             require(self._intact() and plan.anchor not in self.stops, "WITNESS_UNAVAILABLE")
-            require(all(not keys.intersection(other) for other in self.sessions.values()), "SCOPE_BUSY")
+            require(all(not keys.intersection(other[0]) for other in self.sessions.values()), "SCOPE_BUSY")
             require(controller not in self.used_sessions, "SESSION_ENDED")
+            require(self.mappings.get(plan.native) == (plan.workspace,plan.account,plan.runtime,plan.binary),
+                    "UNTRUSTED_NATIVE")
             self.used_sessions.add(controller)
-            self.sessions[controller] = keys
+            self.sessions[controller] = (keys, plan, deadline, time.monotonic(), time.time())
         try:
             yield
         finally:
@@ -70,28 +72,41 @@ class Witness:
                 self.sessions.pop(controller)
 
 
+    def _held(self, controller, expected=None):
+        if controller not in self.sessions:
+            return False
+        _, plan, deadline, tick, started = self.sessions[controller]
+        return ((expected is None or expected == plan) and plan.anchor not in self.stops
+                and self.generation == plan.generation and started <= time.time() < deadline
+                and 0 <= time.monotonic()-tick < deadline-started
+                and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary))
+
     def reserve_step(self, plan, controller, head, operation, stage, deadline, peers):
         # A local state transition cannot substitute for a missing handoff.
         counts = {"REGISTERED":3, "PREPARED":3, "DISPATCHED":3, "PRIMARY":4, "HTTP":5,
                   "RESULT":8, "APPLIED":8, "UNKNOWN":6}
         with self.lock:
+            previous = {"REGISTERED":None, "PREPARED":"REGISTERED", "DISPATCHED":"PREPARED",
+                        "PRIMARY":"DISPATCHED", "HTTP":"PRIMARY", "RESULT":"HTTP",
+                        "APPLIED":"RESULT", "UNKNOWN":"HTTP"}
+            require(stage in previous and self.committed.get(controller) == previous[stage], "INVALID_STEP")
             trail = self.controllers.get(controller)
-            require(self.current(plan.root, head) and controller in self.sessions and plan.anchor not in self.stops
+            require(self.current(plan.root, head) and self._held(controller, plan)
                     and time.time() < deadline and trail and trail[0] == plan.ref
                     and len(trail[1]) == counts[stage]
                     and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary),
                     "CONTROL_LOST")
-            require(peers <= self.sessions.keys(), "ORPHANED_PROBE")
+            require(all(self._held(peer) for peer in peers), "ORPHANED_PROBE")
             ticket = self.reserve(plan.root, head, operation, plan.generation)
             self.transitions[operation] = (controller, stage, peers)
             return ticket
 
     def simulate(self, plan, controller, head, purpose, deadline, peers):
         with self.lock:
-            require(controller in self.sessions and plan.anchor not in self.stops
+            require(self._held(controller, plan)
                     and self.current(plan.root, head) and self.generation == plan.generation
                     and time.time() < deadline, "CONTROL_LOST")
-            require(peers <= self.sessions.keys(), "ORPHANED_PROBE")
+            require(all(self._held(peer) for peer in peers), "ORPHANED_PROBE")
             stages = {"METADATA":None, "CATALOG":None, "QUOTA":None, "FIXED_TITLE":"DISPATCHED",
                       "PRIMARY":"PRIMARY", "HTTP":"HTTP", "READBACK":"HTTP", "REAPED":"HTTP"}
             require(purpose in stages and self.committed.get(controller) == stages[purpose], "WRONG_HANDOFF")
@@ -166,7 +181,7 @@ class Witness:
             def valid():
                 step = self.transitions.get(operation)
                 return (self._intact() and self.pending == (root, ticket, operation)
-                        and (not step or (step[0] in self.sessions and step[2] <= self.sessions.keys()))
+                        and (not step or (self._held(step[0]) and all(self._held(peer) for peer in step[2])))
                         and generation == (0 if self.head is None else self.generation))
             require(valid(), "CUSTODY_LOST")
             yield valid

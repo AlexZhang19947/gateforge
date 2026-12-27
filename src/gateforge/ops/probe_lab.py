@@ -137,6 +137,9 @@ class _Controller:
     def transition(self, stage):
         p, lab = self.grant.plan, self.lab
         with lab._step:
+            expected = dict(zip(STAGES, (None, *STAGES)))
+            expected["UNKNOWN"] = "HTTP"
+            require(stage in expected and expected[stage] == self.previous, "INVALID_STEP")
             if stage in ("RESULT", "APPLIED"):
                 require(self.response, "MISSING_RECEIPT")
             head, peers = self._head()
@@ -169,7 +172,7 @@ def rehearse(lab: OfflineLedger, grant: PairedGrant, *, outcome="OK"):
     require(outcome in ("OK", "UNKNOWN"))
     control = _Controller(lab, grant)
     control._head()
-    with lab._witness.session(grant.plan, control.controller):
+    with lab._witness.session(grant.plan, control.controller, control.deadline):
         return _run(control, outcome)
 
 

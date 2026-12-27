@@ -367,7 +367,7 @@ class ProbeTests(unittest.TestCase):
     def test_r50_no_registration_without_ordered_preflight(self):
         grant = self.seal()
         control = _Controller(self.lab,grant)
-        with self.lab._witness.session(grant.plan, control.controller), self.assertRaises(Refused):
+        with self.lab._witness.session(grant.plan, control.controller, control.deadline), self.assertRaises(Refused):
             control.transition("REGISTERED")
         self.assertEqual(self.count("probe_grants"),0)
         self.assertIsNone(self.control.pending)
@@ -376,7 +376,7 @@ class ProbeTests(unittest.TestCase):
     def test_no_http_without_registration_and_dispatch(self):
         grant = self.seal()
         c = _Controller(self.lab, grant)
-        with self.control.session(grant.plan, c.controller):
+        with self.control.session(grant.plan, c.controller, c.deadline):
             for action in ("METADATA", "CATALOG", "QUOTA"):
                 c.handoff(action)
             for action in ("FIXED_TITLE", "PRIMARY", "HTTP"):
@@ -386,7 +386,7 @@ class ProbeTests(unittest.TestCase):
             c.transition("REGISTERED")
             with self.assertRaisesRegex(Refused, "WRONG_HANDOFF"):
                 c.handoff("FIXED_TITLE")
-        with self.assertRaisesRegex(Refused,"SESSION_ENDED"), self.control.session(grant.plan, c.controller):
+        with self.assertRaisesRegex(Refused,"SESSION_ENDED"), self.control.session(grant.plan, c.controller, c.deadline):
             self.fail("ended controller reopened")
         self.assertNotIn("HTTP",[p for _,p in self.control.actions])
 
@@ -408,11 +408,50 @@ class ProbeTests(unittest.TestCase):
             rehearse(self.lab,paired(self.lab,self.keys,self.anchor))
         self.assertEqual(self.count("receipts"),1)
 
+    def test_invalid_registration_step_cannot_reserve_or_cross_sessions(self):
+        grant = self.seal()
+        c = _Controller(self.lab,grant)
+        with self.control.session(grant.plan, c.controller, c.deadline):
+            for purpose in ("METADATA","CATALOG","QUOTA"):
+                c.handoff(purpose)
+            for stage in ("PREPARED", "DISPATCHED", "HTTP", "APPLIED", "BAD"):
+                with self.assertRaisesRegex(Refused, "INVALID_STEP"):
+                    c.transition(stage)
+            self.assertIsNone(self.control.pending)
+            self.assertEqual(self.count("probe_grants"),0)
+            other = paired(self.lab,self.keys,self.anchor)
+            with self.assertRaisesRegex(Refused, "CONTROL_LOST"):
+                self.control.reserve_step(other.plan,c.controller,self.control.head[1],
+                                          "e"*64,"REGISTERED",c.deadline,frozenset())
+        self.assertIsNone(self.control.pending)
+        self.assertEqual(rehearse(self.lab,grant)["state"],"APPLIED")
+
+    def test_r56_stale_active_controller_cannot_share_capacity(self):
+        self.seal()
+        a = paired(self.lab,self.keys,self.anchor,cap=2)
+        self.control.mappings[digest("two")] = ("a"*64,"b"*64,"two",digest("version"))
+        ctrl = _Controller(self.lab,a)
+        with self.control.session(a.plan, ctrl.controller, ctrl.deadline):
+            for action in ("METADATA","CATALOG","QUOTA"):
+                ctrl.handoff(action)
+            for stage in ("REGISTERED","PREPARED","DISPATCHED"):
+                ctrl.transition(stage)
+            binding = self.control.mappings.pop(a.plan.native)
+            for reason in ("drift", "expired"):
+                if reason == "expired":
+                    self.control.mappings[a.plan.native] = binding
+                    self.now = ctrl.deadline+1
+                b = paired(self.lab,self.keys,self.anchor,cap=2,runtime="two",native=digest("two"))
+                with self.subTest(reason=reason), self.assertRaisesRegex(Refused, "ORPHANED_PROBE"):
+                    rehearse(self.lab,b)
+                self.assertEqual(len(self.control.actions),3)
+                self.assertIsNone(self.control.pending)
+
     def test_r51_orphaned_dispatch_cannot_use_spare_capacity(self):
         self.seal()
         grant = paired(self.lab,self.keys,self.anchor,cap=2)
         c = _Controller(self.lab,grant)
-        with self.control.session(grant.plan,c.controller):
+        with self.control.session(grant.plan, c.controller, c.deadline):
             for purpose in ("METADATA","CATALOG","QUOTA"):
                 c.handoff(purpose)
             for step in ("REGISTERED","PREPARED","DISPATCHED"):

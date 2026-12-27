@@ -351,7 +351,7 @@ def _resolve_repo_path_for_drive(
     return None
 
 
-@models.serialize_run
+@models.serialize_run(role="slot:coder")
 def _execute_implement_step(
     *,
     run: dict[str, Any],

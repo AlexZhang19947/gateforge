@@ -456,7 +456,25 @@ def _is_executor_confirmed_stopped(invocation: EngineInvocationResult) -> bool:
     return False
 
 
-@models.serialize_run
+def _check_new_route(options):
+    """No run row exists yet. Select the coder before creating a lock file."""
+    from gateforge.adapters.go_runtime import require_route_custody
+    from gateforge.core.probe_guard import reserved, refuse
+    config = options.get("config_root") or default_config_root()
+    profile = load_project_profile(options["project_id"], config_root=config)
+    repos = profile.get("repos") or {}
+    repo = repos.get(options.get("repo_key") or next(iter(repos), None)) or {}
+    if reserved(options["run_id"], repo.get("repo_id")):
+        refuse()
+    track = determine_initial_track(tier=options.get("tier","M"), risk=options.get("risk","normal"),
+                                    expected_paths=list(options.get("expected_paths") or []),
+                                    high_risk_paths=list(profile.get("high_risk_paths") or []))
+    routing = build_frozen_routing_snapshot(models_cfg=load_models_config(config_root=config),
+                                            profile=profile, track=track)
+    require_route_custody({"routing_snapshot":routing}, "slot:coder")
+
+
+@models.serialize_run(role="slot:coder", before_lock=_check_new_route)
 def run_delivery_pipeline(
     *,
     project_id: str,
