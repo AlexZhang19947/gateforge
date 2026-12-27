@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from threading import Lock
+from threading import RLock
 import time
 
 from gateforge.core.model_invocation import digest
@@ -35,25 +35,42 @@ class Authorities:
 
 class Witness:
     def __init__(self):
-        self.lock = Lock()
+        self.lock = RLock()
         self.head = self.pending = self.last = None
         self.online = True
-        self.old_controller = False
+        self._old_controller = False
         self.generation = 1
         self.reserved_generation = None
         self.stops = {}
         self.confirmations = set()
 
+    @property
+    def old_controller(self):
+        return self._old_controller
+
+    @old_controller.setter
+    def old_controller(self, present):
+        with self.lock:
+            if present and not self._old_controller:
+                # Seeing an old controller breaks continuity. Its disappearance
+                # cannot reinstate a reservation from a previous generation.
+                self.generation += 1
+            self._old_controller = present
+
+    def _intact(self):
+        return (self.online and not self.old_controller and not self.stops
+                and self.reserved_generation == self.generation)
+
     def current(self, root, head):
         with self.lock:
-            return self.online and not self.stops and self.pending is None and self.head == (root, head) \
-                and self.reserved_generation == self.generation
+            return self._intact() and self.pending is None and self.head == (root, head)
 
     def reserve(self, root, previous, operation, generation):
         with self.lock:
             require(self.online and not self.stops and (self.head == (root, previous) or
                     (self.head is None and root == previous)), "WITNESS_UNAVAILABLE")
             require(not self.old_controller, "OLD_WRITER_NOT_EXCLUDED")
+            require(self.head is None or self._intact(), "GENERATION_MISMATCH")
             expected = 0 if self.head is None else self.generation
             require(self.pending is None and generation == expected, "GENERATION_MISMATCH")
             self.reserved_generation = self.generation
@@ -67,22 +84,20 @@ class Witness:
         # The callback reads memory only, never a service from a DB transaction.
         with self.lock:
             def valid():
-                return (self.online and not self.old_controller and not self.stops
-                        and self.pending == (root, ticket, operation)
-                        and self.generation == self.reserved_generation
+                return (self._intact() and self.pending == (root, ticket, operation)
                         and generation == (0 if self.head is None else self.generation))
             require(valid(), "CUSTODY_LOST")
             yield valid
 
     def confirmed(self, root, ticket, operation, head):
         with self.lock:
-            return (self.online and not self.stops
-                    and (root, ticket, operation, head) in self.confirmations)
+            return self._intact() and (root, ticket, operation, head) in self.confirmations
 
     def commit(self, root, ticket, operation, head):
         with self.lock:
             require(self.online and not self.stops, "WITNESS_UNAVAILABLE")
-            require(self.reserved_generation == self.generation, "GENERATION_MISMATCH")
+            require(not self.old_controller, "OLD_WRITER_NOT_EXCLUDED")
+            require(self._intact(), "GENERATION_MISMATCH")
             if self.last == (root, ticket, operation, head):
                 return head
             require(self.pending == (root, ticket, operation), "WITNESS_CONFLICT")

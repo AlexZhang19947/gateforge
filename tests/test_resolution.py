@@ -773,3 +773,46 @@ else:
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_consumptions").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM resolution_events").fetchone()[0], 3)
             self.assertEqual(tuple(db.execute("SELECT status,owner_epoch FROM runs").fetchone()), ("RUNNING", 1))
+
+    def test_old_controller_on_pending_migration_blocks_recovery(self):
+        with patch.object(self.witness, "commit", side_effect=OSError), self.assertRaises(OSError):
+            self.lab.migrate()
+        with self.lab._transaction() as db:
+            op = db.execute("SELECT operation_ref FROM resolution_events WHERE kind='MIGRATED'").fetchone()[0]
+        for present in (True, False):
+            self.witness.old_controller = present
+            with self.assertRaises(Refused):
+                self.lab.confirm(op)
+            with self.assertRaises(Refused):
+                self.lab.review(self.key)
+            with self.lab._transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM resolution_events").fetchone()[0], 2)
+        self.assertIsNotNone(self.witness.pending)
+
+    def test_old_controller_after_confirmation_invalidates_generation(self):
+        req = self.prepare()
+        original = self.lab.seal(req)
+        for present in (True, False):
+            self.witness.old_controller = present
+            self.assertFalse(self.witness.confirmed(*self.witness.last))
+            with self.assertRaisesRegex(Refused, "WITNESS_UNAVAILABLE"):
+                self.lab.confirm(req.operation())
+            receipt = self.lab.seal(req)
+            self.assertFalse(receipt["witness_current"])
+            self.assertEqual(receipt["audit_ref"], original["audit_ref"])
+            self.assertFalse(receipt["capacity_released"])
+
+    def test_old_controller_during_local_migration_rolls_back(self):
+        backup = self.lab._backup
+
+        def interrupt():
+            ref = backup()
+            self.witness.old_controller = True
+            return ref
+
+        with patch.object(self.lab, "_backup", side_effect=interrupt), self.assertRaisesRegex(Refused, "CUSTODY_LOST"):
+            self.lab.migrate()
+        self.assertIsNotNone(self.witness.pending)
+        with self.lab._transaction(version=1) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='resolution_events'").fetchone())
+            self.assertEqual(db.execute("SELECT state FROM model_invocations").fetchone()[0], "UNKNOWN")
