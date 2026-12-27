@@ -86,7 +86,7 @@ _reader_lock = threading.RLock()
 
 
 @contextmanager
-def snapshot(path: Path, tables: dict, *, private=False, version=None):
+def snapshot(path: Path, tables: dict, *, private=False, version=None, extensions=None):
     """A bounded projection over plain tables in a static, operator-supplied view."""
     with pinned_connection(path, private=private) as (db, path, before):
         db.row_factory = sqlite3.Row
@@ -96,10 +96,12 @@ def snapshot(path: Path, tables: dict, *, private=False, version=None):
         actual = db.execute("PRAGMA user_version").fetchone()[0]
         if version is not None and actual not in (version if isinstance(version, tuple) else (version,)):
             raise UnstableSnapshot
+        if extensions is not None:
+            tables = {**tables, **extensions.get(actual, {})}
         # Check only projected relations. Unrelated FTS tables may coexist.
         for name in tables:
             row = db.execute("SELECT type,sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
-            if not row and actual == 0 and version == (0, 1) and name == "model_invocations":
+            if not row and actual == 0 and version in ((0, 1), (0, 1, 2)) and name == "model_invocations":
                 continue
             if not row or row[0] != "table" or not row[1].upper().startswith("CREATE TABLE "):
                 raise UnstableSnapshot
@@ -122,7 +124,7 @@ def snapshot(path: Path, tables: dict, *, private=False, version=None):
         db.set_authorizer(authorize)
         if _files(path, private) != before:
             raise UnstableSnapshot
-        yield db
+        yield db if extensions is None else (db, actual)
 
 
 @contextmanager

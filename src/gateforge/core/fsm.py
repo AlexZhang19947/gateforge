@@ -204,7 +204,7 @@ class RunStateMachine:
         require_no_blocking_wal: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         if run["status"] in TERMINAL_STATUSES:
             raise TransitionError(f"Run {run_id} is already in terminal status {run['status']}")
         if phase is not None and phase not in VALID_PHASES:
@@ -257,7 +257,7 @@ class RunStateMachine:
         pre_commit_check: Callable[[Any], None] | None = None,
         require_no_blocking_wal: bool = False,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         retries = int(run["pre_handoff_retries"]) + 1
         retries_exceeded = retries > self.max_pre_handoff_retries
         payload: dict[str, Any] = {
@@ -310,7 +310,7 @@ class RunStateMachine:
         high_risk_paths: list[str] | None = None,
         extra_pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
         cid = handoff["candidate"]["candidate_id"]
         facts = handoff["control_plane_facts"]
@@ -395,7 +395,7 @@ class RunStateMachine:
         """Explicitly clear HIGH_RISK_GATE after human review."""
         if human_approved is not True:
             raise PolicyGateError("HIGH_RISK_GATE_REQUIRED: approve_high_risk_gate requires human_approved=True")
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         results = dict(run.get("phase_results") or {})
         results["HIGH_RISK_GATE"] = "APPROVED"
         return self.transition(
@@ -415,7 +415,7 @@ class RunStateMachine:
         *,
         extra_pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         validate_verification_verdict(verdict)
         if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN" or run.get("status") == "WAITING_HUMAN":
             raise TransitionError(
@@ -520,7 +520,7 @@ class RunStateMachine:
         pre_commit_check: Callable[[Any], None] | None = None,
         require_no_blocking_wal: bool = False,
     ) -> dict[str, Any]:
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         results = dict(run["phase_results"])
         results["STAGING_VERIFY"] = "NOT_APPLICABLE"
         return self.transition(
@@ -542,7 +542,7 @@ class RunStateMachine:
         is_executor_stopped_fn: Callable[[int | None], bool],
     ) -> dict[str, Any]:
         """Pause run for human editing; refuses takeover if active executor has not stopped."""
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         if run["status"] in TERMINAL_STATUSES:
             raise TransitionError(f"Cannot takeover terminal run {run_id}")
         if not is_executor_stopped_fn(run.get("active_executor_pid")):
@@ -566,7 +566,7 @@ class RunStateMachine:
         high_risk_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Return control from human to FSM: increments epoch, preserves round, validates PreHandoffHook output."""
-        run = self.store.get_run(run_id)
+        run = self.store.business_run(run_id)
         if run["status"] != "TAKEN_OVER":
             raise TransitionError(f"handback requires TAKEN_OVER status, got {run['status']}")
         if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN":

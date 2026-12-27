@@ -267,7 +267,7 @@ def evaluate_and_record_pool_switch(
     if partial_changed_files is None:
         raise PoolSwitchDeniedError("Automatic pool switch requires inventoried partial_changed_files")
 
-    with store.transaction() as conn:
+    with store.transaction(run_id=run_id) as conn:
         row = conn.execute(
             "SELECT owner_epoch, phase, active_candidate_id, routing_snapshot_json FROM runs WHERE run_id = ?",
             (run_id,),

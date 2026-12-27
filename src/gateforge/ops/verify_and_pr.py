@@ -446,7 +446,7 @@ def run_independent_verify(
     st_root = Path(state_root)
     repo_root = Path(repo_path)
     store = ControlPlaneStore(st_root / "state.db")
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     live_epoch = int(run["owner_epoch"])
     if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
         raise EpochConflictError(
@@ -477,7 +477,7 @@ def run_independent_verify(
             extra_pre_commit_check(conn)
 
     def check_input() -> None:
-        with store.transaction() as conn:
+        with store.transaction(run_id=run_id) as conn:
             review_guard(conn)
         if run.get("worktree_path") and Path(run["worktree_path"]).resolve() != repo_root.resolve():
             raise VerifyGitError("Different review worktree")
@@ -730,7 +730,7 @@ def open_pr_with_wal(
     st_root = Path(state_root)
     store = ControlPlaneStore(st_root / "state.db")
     wal = ExternalWAL(store)
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     live_epoch = int(run["owner_epoch"])
     if expected_owner_epoch is not None and live_epoch != int(expected_owner_epoch):
         raise EpochConflictError(
@@ -780,7 +780,7 @@ def open_pr_with_wal(
         for field in ("base_sha", "head_sha", "merge_tree_sha"):
             request[field] = verified[field]
 
-    with store.transaction() as conn:
+    with store.transaction(run_id=run_id) as conn:
         before_write(conn)
     if run.get("worktree_path"):
         wt = Path(run["worktree_path"])

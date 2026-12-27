@@ -257,7 +257,7 @@ def execute_serial_merge(
         head_sha=head_sha,
     )
 
-    run = store.get_run(run_id)
+    run = store.business_run(run_id)
     if run.get("phase") != "MERGE":
         raise MergeGateError(
             f"Merge requires run phase='MERGE', got phase={run.get('phase')!r}"

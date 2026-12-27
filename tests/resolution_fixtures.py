@@ -18,7 +18,7 @@ from gateforge.ops.resolution_lab import Submission
 class Authorities:
     def __init__(self):
         self.keys = {k: secrets.token_bytes(32) for k in (
-            "ATTEST_EVIDENCE", "SEAL_HISTORY", "ACCEPT_UNATTRIBUTED_RISK", "NEW_PROBE")}
+            "ATTEST_EVIDENCE", "SEAL_HISTORY", "ACCEPT_UNATTRIBUTED_RISK", "NEW_PROBE", "LIMIT_PROOF")}
 
     def sign(self, purpose, subject, *, issued=None, serial=None, ttl=180):
         now = int(time.time()) if issued is None else issued
@@ -42,7 +42,54 @@ class Witness:
         self.generation = 1
         self.reserved_generation = None
         self.stops = {}
+        self.recorded = {}
         self.confirmations = set()
+        self.actions = []
+        self.mappings = {}
+        self.controllers = {}
+        self.sessions = {}
+
+    @contextmanager
+    def session(self, plan, controller):
+        with self.lock:
+            keys = {plan.native, plan.runtime, plan.permit_serial, plan.limit_serial}
+            require(self._intact() and plan.anchor not in self.stops, "WITNESS_UNAVAILABLE")
+            require(all(not keys.intersection(other) for other in self.sessions.values()), "SCOPE_BUSY")
+            self.sessions[controller] = keys
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.sessions.pop(controller)
+
+
+    def reserve_step(self, plan, controller, head, operation, stage, deadline):
+        # A local state transition cannot substitute for a missing handoff.
+        counts = {"REGISTERED":3, "PREPARED":3, "DISPATCHED":3, "PRIMARY":4, "HTTP":5,
+                  "RESULT":8, "APPLIED":8, "UNKNOWN":6}
+        with self.lock:
+            trail = self.controllers.get(controller)
+            require(self.current(plan.root, head) and controller in self.sessions and plan.anchor not in self.stops
+                    and time.time() < deadline and trail and trail[0] == plan.ref
+                    and len(trail[1]) == counts[stage]
+                    and self.mappings.get(plan.native) == (plan.workspace, plan.account, plan.runtime, plan.binary),
+                    "CONTROL_LOST")
+            return self.reserve(plan.root, head, operation, plan.generation)
+
+    def simulate(self, plan, controller, head, purpose, deadline):
+        with self.lock:
+            require(controller in self.sessions and plan.anchor not in self.stops
+                    and self.current(plan.root, head) and self.generation == plan.generation
+                    and time.time() < deadline, "CONTROL_LOST")
+            scope = (plan.workspace, plan.account, plan.runtime, plan.binary)
+            require(self.mappings.get(plan.native) == scope, "UNTRUSTED_NATIVE")
+            order = ("METADATA", "CATALOG", "QUOTA", "FIXED_TITLE", "PRIMARY", "HTTP", "READBACK", "REAPED")
+            previous = self.controllers.setdefault(controller, (plan.ref, []))
+            require(previous[0] == plan.ref and len(previous[1]) < len(order)
+                    and order[len(previous[1])] == purpose, "WRONG_HANDOFF")
+            previous[1].append(purpose)
+            self.actions.append((plan.rid, purpose))
+            return digest(["handoff.v1", plan.ref, controller, head, purpose])
 
     @property
     def old_controller(self):
@@ -58,16 +105,23 @@ class Witness:
             self._old_controller = present
 
     def _intact(self):
-        return (self.online and not self.old_controller and not self.stops
+        return (self.online and not self.old_controller and self.stops.keys() == self.recorded.keys()
                 and self.reserved_generation == self.generation)
 
     def current(self, root, head):
         with self.lock:
             return self._intact() and self.pending is None and self.head == (root, head)
 
+    def recoverable(self, root, operation):
+        with self.lock:
+            require(self._intact(), "WITNESS_UNAVAILABLE")
+            candidate = self.pending or self.last
+            require(candidate and candidate[0] == root and candidate[2] == operation, "WITNESS_CONFLICT")
+            return candidate[1]
+
     def reserve(self, root, previous, operation, generation):
         with self.lock:
-            require(self.online and not self.stops and (self.head == (root, previous) or
+            require(self.online and self.stops.keys() == self.recorded.keys() and (self.head == (root, previous) or
                     (self.head is None and root == previous)), "WITNESS_UNAVAILABLE")
             require(not self.old_controller, "OLD_WRITER_NOT_EXCLUDED")
             require(self.head is None or self._intact(), "GENERATION_MISMATCH")
@@ -95,7 +149,7 @@ class Witness:
 
     def commit(self, root, ticket, operation, head):
         with self.lock:
-            require(self.online and not self.stops, "WITNESS_UNAVAILABLE")
+            require(self.online and self.stops.keys() == self.recorded.keys(), "WITNESS_UNAVAILABLE")
             require(not self.old_controller, "OLD_WRITER_NOT_EXCLUDED")
             require(self._intact(), "GENERATION_MISMATCH")
             if self.last == (root, ticket, operation, head):
@@ -107,6 +161,21 @@ class Witness:
             self.confirmations.add(self.last)
             return head
 
+
+    def record_stop(self, root, operation, stop_ref, previous, head):
+        with self.lock:
+            require(self.online and self.stops.get(operation) == stop_ref, "WITNESS_CONFLICT")
+            if operation in self.recorded:
+                return self.recorded[operation]
+            if self.pending and self.pending[2] == operation:
+                self.pending = None
+            else:
+                require(self.head == (root, previous) or
+                        (self.last and self.last[2] == operation and self.head == (root, self.last[3])),
+                        "WITNESS_CONFLICT")
+            self.head = (root, head)
+            self.recorded[operation] = head
+            return head
 
     def freeze(self, root, operation, stop_ref):
         with self.lock:
@@ -135,3 +204,15 @@ def proposal(subject, authorities, decision=NOT_SENT, **changes):
     review = draft.review_ref()
     risk = authorities.sign("ACCEPT_UNATTRIBUTED_RISK", review) if decision == RISK else None
     return replace(draft, approval=authorities.sign("SEAL_HISTORY", review), risk=risk)
+
+
+def paired(lab, keys, anchor, **changes):
+    from gateforge.core.probe_plan import ProbePlan, PairedGrant
+    facts = dict(root=lab._root_id, build=lab._build, anchor=anchor, project=digest("project"),
+                 account="b"*64, workspace="a"*64, runtime="new", native=digest("new"), binary=digest("version"),
+                 generation=1, cap=1, permit_serial=secrets.token_hex(32), limit_serial=secrets.token_hex(32))
+    plan = ProbePlan(**{**facts, **changes})
+    lab._witness.mappings.setdefault(plan.native, (plan.workspace, plan.account, plan.runtime, plan.binary))
+    limit = keys.sign("LIMIT_PROOF", plan.ref, serial=plan.limit_serial)
+    subject = digest([plan.ref, digest(limit.claims())])
+    return PairedGrant(plan, keys.sign("NEW_PROBE", subject, serial=plan.permit_serial), limit)

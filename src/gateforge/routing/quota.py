@@ -127,7 +127,7 @@ def require_capacity(conn, policy: dict, *, owner=None, preparing=None) -> None:
     pending = conn.execute(
         "SELECT r.routing_snapshot_json,m.role,m.state,m.attempt_id,r.run_id "
         "FROM runs r LEFT JOIN model_invocations m ON m.run_id=r.run_id "
-        "WHERE r.repo_id='synthetic:probe' AND (m.state IS NULL OR m.state NOT IN "
+        "WHERE (r.repo_id='synthetic:probe' OR substr(r.run_id,1,6)='probe_') AND (m.state IS NULL OR m.state NOT IN "
         "('DISPATCHED','UNKNOWN','APPLIED','FAILED_CONFIRMED','REJECTED'))")
     for route, role, state, aid, rid in pending:
         if (preparing and state == "PREPARED" and preparing.attempt_id == aid and preparing.run_id == rid):

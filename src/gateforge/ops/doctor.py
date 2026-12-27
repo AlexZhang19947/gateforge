@@ -138,8 +138,8 @@ def _check_probe_registration(conn, project, workspace, checked_at):
     rows = conn.execute(
         "SELECT r.routing_snapshot_json, m.role FROM runs r "
         "LEFT JOIN model_invocations m ON m.run_id=r.run_id "
-        "WHERE r.repo_id='synthetic:probe' AND r.project_id=? AND "
-        "(r.created_at >= ? OR m.state IN ('DISPATCHED','UNKNOWN'))", (project, issued))
+        "WHERE (r.repo_id='synthetic:probe' OR substr(r.run_id,1,6)='probe_') AND "
+        "(r.created_at >= ? OR m.state IN ('DISPATCHED','UNKNOWN'))", (issued,))
     for route, role in rows:
         slots = json.loads(route).get("frozen_slots", {})
         previous = [slots.get(role, {})] if role else slots.values()
@@ -158,11 +158,26 @@ def _probe(runtime, state_root, route, report):
     from gateforge.routing.identity import verify_invocation
     from gateforge.routing.policy import RoutingPolicyError
 
-    store = ControlPlaneStore(state_root / "state.db")
     # A plugin, binary, slot or title change affects execution identity only.
+    runtime._guard()
     grant = runtime.report
     rid = "probe_" + digest(["go-probe-v1", runtime.project, grant["account_ref"],
                               grant["workspace_ref"], grant["checked_at"]])
+    class FirstProbe(ControlPlaneStore):
+        # Private to the one fresh registration. Never reopen an old run as a controller.
+        registered = False
+
+        def _guard_writes(self, db, run_id):
+            from gateforge.core.probe_guard import refuse
+            if run_id != rid:
+                refuse()
+            row = db.execute("SELECT repo_id FROM runs WHERE run_id=?", (rid,)).fetchone()
+            if not self.registered and row:
+                raise sqlite3.IntegrityError("duplicate probe registration")
+            if self.registered and (not row or row[0] != "synthetic:probe"):
+                refuse()
+
+    store = FirstProbe(state_root / "state.db")
     report["run_id"] = rid
     try:
         run = store.create_run(run_id=rid, project_id=runtime.project, repo_id="synthetic:probe",
@@ -171,6 +186,7 @@ def _probe(runtime, state_root, route, report):
                                    conn, runtime.project, grant["workspace_ref"], grant["checked_at"]))
     except sqlite3.IntegrityError:
         raise RoutingPolicyError("PROBE_ALREADY_REGISTERED") from None
+    store.registered = True
     attempt = Attempt.prepare(store, run, runtime.role, {"binding": runtime.identity},
                               lambda conn: guard_tx(conn, run, "IMPLEMENT"))
     report["inference"] = "UNKNOWN"

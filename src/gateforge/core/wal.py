@@ -92,7 +92,7 @@ class ExternalWAL:
         now = utc_now_iso()
         req_json = json.dumps(redact_obj(request), sort_keys=True)
         expected_fp = compute_request_fingerprint(run_id=run_id, op_type=op_type, request_json=req_json)
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
@@ -298,7 +298,7 @@ class ExternalWAL:
                 )
                 reconciled.append(updated)
             finally:
-                with self.store.transaction() as conn:
+                with self.store.transaction(run_id=run_id) as conn:
                     conn.execute(
                         """
                         DELETE FROM locks
@@ -323,7 +323,7 @@ class ExternalWAL:
         now = utc_now_iso()
         res_json = json.dumps(redact_obj(result), sort_keys=True) if result is not None else None
         err = redact_text(error_text) if error_text is not None else None
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")

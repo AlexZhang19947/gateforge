@@ -191,6 +191,7 @@ def reconcile_runs_readonly(
         manual = [r for r in probes.values() if r["action"] == "MANUAL_REQUIRED"]
         return {"read_only": True, "side_effects": "none", "db_exists": True, "total_runs": count,
                 "running_runs": sum(r["status"] == "RUNNING" for r in probes.values()),
+                "sealed_runs": [r for r in probes.values() if r["action"] == "SEALED"],
                 "scope": "STATIC_ONLY", "orphan_candidates": manual, "runs": list(probes.values())}
     store = ControlPlaneStore(db_path, read_only=True)
     wal = ExternalWAL(store)

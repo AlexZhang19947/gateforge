@@ -15,9 +15,10 @@ from gateforge.core.model_invocation import Attempt, digest
 from gateforge.core.store import ControlPlaneStore
 
 
-def seed_ledger(root, state="UNKNOWN"):
-    store = ControlPlaneStore(root / "state.db")
-    policy = dict(account_ref="b"*64, workspace_ref="a"*64, runtime_id="synthetic", max_in_flight=1)
+def seed_ledger(root, state="UNKNOWN", *, cap=1):
+    from legacy_probe import LegacyStore
+    store = LegacyStore(root / "state.db")
+    policy = dict(account_ref="b"*64, workspace_ref="a"*64, runtime_id="synthetic", max_in_flight=cap)
     slot = dict(model="opencode-go/deepseek-v4.1-flash", provider_id="opencode-go",
                 model_id="deepseek-v4.1-flash", effort="high", subscription_policy=policy)
     run = store.create_run(run_id="probe_"+"d"*64, project_id="PRIVATE_MARKER", repo_id="synthetic:probe",

@@ -13,18 +13,7 @@ from gateforge.core.resolution import (
     BLOCKED, DECISIONS, MAX_PACKET, RISK, Refused, classify, evidence, number, reference, require,
 )
 from gateforge.core.snapshot import local_file, snapshot
-from gateforge.ops.inspection import _ERRORS, _LEDGER, _json, _ledger_evidence, _legacy_claim, _native_evidence
-
-_TABLES = {
-    **_LEDGER,
-    "runs": _LEDGER["runs"] | {"phase", "status", "track", "phase_results_json", "created_at", "updated_at",
-                              "round", "pre_handoff_retries", "task_kind"},
-    "wal_ops": _LEDGER["wal_ops"] | {"op_id", "request_json", "result_json", "error_text",
-                                    "created_at", "updated_at"},
-    "model_invocations": _LEDGER["model_invocations"] | {"updated_at"},
-    "events": _LEDGER["events"] | {"created_at"},
-}
-
+from gateforge.ops.inspection import _ERRORS, _TABLES, _json, _ledger_evidence, _legacy_claim, _native_evidence
 
 @dataclass(frozen=True)
 class Target:

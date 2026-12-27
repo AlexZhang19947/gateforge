@@ -197,6 +197,15 @@ export default {
 """
 
 
+def require_host_custody():
+    """This distribution has no independently managed host identity or launch service.
+
+    A fresh directory, a billing file and the offline ledger are not host evidence.
+    There is intentionally no runtime option, callback or environment override.
+    """
+    raise RoutingPolicyError("GO_HOST_CUSTODY_UNAVAILABLE")
+
+
 class GoRuntime:
     engine_name = "opencode_cli"
 
@@ -223,6 +232,7 @@ class GoRuntime:
             require(state == "DISPATCHED" and self.identity and
                     self.identity == inputs.get("runtime_binding", inputs.get("binding")), "GO_DISPATCH_NOT_BOUND")
         check_capacity(self.state_root, self.slot["subscription_policy"], owner=owner)
+        require_host_custody()
 
     def _policy(self):
         current = build_frozen_routing_snapshot(
@@ -279,6 +289,7 @@ class GoRuntime:
                     require(part["name"] in allowed, "UNAUTHORIZED_NATIVE_TOOL")
 
     def _environment(self, home, work):
+        self._guard()
         plugin = home / "guard"
         plugin.mkdir()
         (plugin / "index.js").write_text(_PLUGIN)

@@ -221,8 +221,14 @@ class ControlPlaneStore:
             conn.execute("PRAGMA user_version=1")
             conn.execute("COMMIT")
 
+    def _guard_writes(self, db, run_id):
+        from gateforge.core.probe_guard import guard_writes, ordinary
+        if run_id is not None:
+            ordinary(db, run_id)
+        guard_writes(db)
+
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, run_id=None) -> Iterator[sqlite3.Connection]:
         if self.read_only:
             raise PermissionError("ControlPlaneStore is opened in read-only mode")
         conn = self._connect()
@@ -231,10 +237,15 @@ class ControlPlaneStore:
             # A pre-existing v1 handle must not become a writer after an upgrade.
             if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise RuntimeError("Unsupported GateForge state version, use the matching release")
+            self._guard_writes(conn, run_id)
             yield conn
             conn.execute("COMMIT;")
-        except Exception:
-            conn.execute("ROLLBACK;")
+        except Exception as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.IntegrityError) and str(exc) == "PROBE_RUN_RESERVED":
+                from gateforge.core.probe_guard import refuse
+                refuse()
             raise
         finally:
             conn.close()
@@ -254,9 +265,12 @@ class ControlPlaneStore:
         worktree_path: str | None = None,
         pre_insert_check: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
+        if (repo_id == "synthetic:probe" and not run_id.startswith("probe_")) or status == "SEALED":
+            from gateforge.core.probe_guard import refuse
+            refuse()
         now = utc_now_iso()
         snap = json.dumps(redact_obj(routing_snapshot or {}), sort_keys=True)
-        with self.transaction() as conn:
+        with self.transaction(run_id=run_id) as conn:
             if pre_insert_check is not None:
                 pre_insert_check(conn)
             conn.execute(
@@ -281,6 +295,16 @@ class ControlPlaneStore:
         data["routing_snapshot"] = json.loads(data.pop("routing_snapshot_json"))
         data["phase_results"] = json.loads(data.pop("phase_results_json"))
         return data
+
+    def business_run(self, run_id: str):
+        """Reject reserved work before a callback, lease or resource change."""
+        from gateforge.core.probe_guard import reserved, refuse
+        if reserved(run_id):
+            refuse()
+        run = self.get_run(run_id)
+        if reserved(run_id, run["repo_id"], run["status"]):
+            refuse()
+        return run
 
     def list_runs(self, project_id: str | None = None) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
@@ -309,6 +333,9 @@ class ControlPlaneStore:
         event_payload: dict[str, Any] | None = None,
         **fields: Any,
     ) -> dict[str, Any]:
+        if fields.get("status") == "SEALED":
+            from gateforge.core.probe_guard import refuse
+            refuse()
         allowed = {
             "phase",
             "status",
@@ -353,7 +380,7 @@ class ControlPlaneStore:
             params.append(expected_phase)
 
         enforce_wal_clean = bool(require_no_blocking_wal) or (fields.get("phase") == "CLOSED")
-        with self.transaction() as conn:
+        with self.transaction(run_id=run_id) as conn:
             if pre_commit_check is not None:
                 pre_commit_check(conn)
             if enforce_wal_clean:
@@ -412,7 +439,7 @@ class ControlPlaneStore:
         )
 
     def append_event(self, run_id: str, expected_epoch: int, event_type: str, payload: dict[str, Any]) -> None:
-        with self.transaction() as conn:
+        with self.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Run not found: {run_id}")
@@ -465,7 +492,7 @@ class ControlPlaneStore:
         candidate_id: str | None = None,
         round_num: int | None = None,
     ) -> int:
-        with self.transaction() as conn:
+        with self.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != expected_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")
@@ -501,7 +528,7 @@ class ControlPlaneStore:
         *,
         candidate_id: str | None = None,
     ) -> int:
-        with self.transaction() as conn:
+        with self.transaction(run_id=run_id) as conn:
             row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or int(row["owner_epoch"]) != expected_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={expected_epoch} for run {run_id}")

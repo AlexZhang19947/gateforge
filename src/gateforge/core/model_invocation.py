@@ -72,6 +72,10 @@ def serialize_run(fn):
         from gateforge.routing.quota import check_unscoped_launch
         state_root = Path(kwargs.get("state_root") or default_state_root())
         check_unscoped_launch(state_root)
+        if (state_root / "state.db").exists():
+            from gateforge.core.probe_guard import ordinary
+            with closing(ControlPlaneStore(state_root / "state.db", read_only=True)._connect()) as conn:
+                ordinary(conn, run_id)
         root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(root / (digest(run_id) + ".lock"), timeout=0)) as lock:
@@ -84,6 +88,12 @@ def serialize_run(fn):
 
 
 def pending(store: ControlPlaneStore, run_id: str) -> dict | None:
+    if run_id.startswith("probe_"):
+        from gateforge.ops.inspection import ledger_snapshot
+        with ledger_snapshot(store.db_path) as (conn, seals):
+            row = conn.execute("SELECT * FROM model_invocations WHERE run_id=? "
+                               "AND state NOT IN ('APPLIED','FAILED_CONFIRMED','REJECTED')", (run_id,)).fetchone()
+            return {**dict(row), **seals.get(run_id, {})} if row else None
     with closing(store._connect()) as conn:
         # Old read-only snapshots must not be migrated by a preview.
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
@@ -94,6 +104,10 @@ def pending(store: ControlPlaneStore, run_id: str) -> dict | None:
 
 
 def summary(store: ControlPlaneStore, run: dict) -> dict | None:
+    if run["run_id"].startswith("probe_") or run.get("repo_id") == "synthetic:probe":
+        from gateforge.ops.inspection import probe_index
+        entries, _ = probe_index(store.db_path.parent, run_id=run["run_id"])
+        return entries.get(run["run_id"])
     row = pending(store, run["run_id"])
     if not row:
         return None
@@ -122,7 +136,7 @@ class Attempt:
         # Only a persisted policy-approved switch after confirmed failure opens another scope.
         key = digest([rid, phase, role, round_no, candidate, len(route.get("switch_history", []))])
         fingerprint = digest([route, run["repo_id"], run["branch_name"], run["worktree_path"], inputs])
-        with store.transaction() as conn:
+        with store.transaction(run_id=rid) as conn:
             guard(conn)
             row = conn.execute("SELECT * FROM model_invocations WHERE request_id=?", (key,)).fetchone()
             if row:
@@ -190,7 +204,7 @@ class Attempt:
                                     {"attempt_id": self.attempt_id, "request_id": self.request_id})
 
     def advance(self, expected: str, state: str, **fields) -> None:
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=self.run_id) as conn:
             self.advance_tx(conn, expected, state, **fields)
 
     @contextmanager
@@ -214,7 +228,7 @@ class Attempt:
 
     def receipt(self, evidence: dict, *, candidate_id=None):
         """Idempotently project a durable result into the existing receipts interface."""
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=self.run_id) as conn:
             self.guard(conn)
             rows = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND receipt_type='model_verification'",
                                 (self.run_id,))

@@ -157,7 +157,16 @@ Before upgrading, stop writers and preserve the complete state directory. First 
 
 ### Dedicated OpenCode Go runtime
 
-Use a separately provisioned OpenCode 2.x OAuth login for one project. Do not copy the personal database, credentials, or the legacy auth file. Managed Go execution currently requires macOS with a working sandbox-exec profile. Other platforms report unsupported. Older selectors can still be previewed but unbound delivery will stop before creating a worktree.
+**Live Go operations are blocked in this build.** The host has no independently
+verified registration and isolation service. Metadata checks, probes and Go
+delivery stop with `GO_HOST_CUSTODY_UNAVAILABLE` or an earlier scope error
+before opening the native database or running a process. An empty state root,
+a new login or a billing file cannot establish custody. No command-line flag,
+environment variable or simulated authority can enable it. Other adapters
+retain their existing policies.
+
+The configuration below documents the offline protocol and legacy evidence.
+Do not provision new credentials to resolve an outstanding attempt.
 
 Put this policy on the Go pool or on the coder or auditor slot in the external models.json. The slot uses a qualified Go model and an explicit effort. A pool and slot cannot disagree, and no fallback pool is allowed.
 
@@ -180,25 +189,20 @@ dispatch with `TITLE_REQUEST_DENIED` when the private marker is available. This
 diagnostic cannot establish whether an earlier primary request reached the
 provider. Keep unknown attempts blocked for reconciliation.
 
-OpenCode 2.6.7 uses the `device` login method for the OAuth connection. Run
-`opencode auth login opencode --standalone --method device` only after preparing
-the isolated environment below. Standalone mode starts the same approved executable
-as a loopback service. The Go sandbox permits this child and reads system timezone
-data. Other executables remain blocked. A cold model catalog must agree with the
-activated plugin on the selected model. The plugin checks the requested variant
-and reads quota through the standalone API under the same sandbox at preflight
-and before each request. No plugin SDK usage method is required.
-
-Under the external configuration root, provision go/editor as an owner-only directory (0700). Use a fresh isolated HOME and XDG directories and set OPENCODE_DB to its absolute opencode.db path during official standalone login. Keep a single OAuth connection. Obtain identifiers from the local credential metadata and usage API, hash their exact UTF-8 text without a newline, and never log tokens. Use regular, owner-only files (0600). Beside the database put billing.json with the following fields.
+Legacy evidence can include a dedicated, owner-only directory (0700), a
+standalone OpenCode 2.6.7 database and billing.json (0600). Keep existing
+credentials isolated and never copy a personal login database. The sandbox,
+activated plugin catalog, exact variant and quota checks are exercised offline.
+Historical billing evidence has the following fields.
 
 - project_id, account_ref and workspace_ref must match the authorized project and account.
 - binary_sha256 must pin the approved OpenCode executable bytes.
 - checked_at and expires_at are integer Unix seconds spanning at most 24 hours.
 - use_balance, allow_paid_fallback and auto_purchase must all be JSON false. Attest only after verifying the settings in the correct Console workspace. This is an operator statement, not a billing receipt.
 
-Use `gateforge doctor --project demo` for a static check. Add `--runtime --slot coder` to inspect live metadata without inference. Only an explicit `--probe --slot coder` authorizes the fixed OK request. It may consume allowance. Each operator attestation grants one persistent attempt per state root, scoped to project, account, workspace and check time. Runtime upgrades and configuration changes cannot renew that grant. Legacy registrations in the same scope at or after the check time also block dispatch. Never repeat an uncertain probe using a different ID or root.
-
-The same workspace shares dispatch capacity within one GateForge state root. Unknown attempts retain capacity. Metadata is checked before and after execution. Each primary request hook checks credential and workspace references, available allowance and the expiry and digest of the approval. Missing hook capabilities or missing native credential IDs block acceptance. The provider CLI requires network access. The sandbox restricts local files and execution, not the provider's upstream routing. The guard denies auxiliary models and retries where observable. Other clients and invisible provider activity remain outside the guarantee. A missing field or unverified native step is a stop condition.
+Use `gateforge doctor --project demo` for a static check. Neither `--runtime`
+nor `--probe` can grant permission here. Never repeat an uncertain probe using
+a different ID or root.
 
 Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. Crossproof decide needs a separate `--external-authorization` reference. Passing it explicitly authorizes external spend outside the Go allowance. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.
 
@@ -352,3 +356,19 @@ It creates its own temporary database. Sealing preserves the original UNKNOWN
 attempt and manual fence. A lost confirmation can only be reconciled against
 the same operation. Revocation and conflicts keep the hold. No production
 signer, rollback witness, isolation service or capacity release is installed.
+
+### Historical holds and offline capacity tests
+
+For a quiescent test ledger, `invocation inspect`, `status --reconcile`, `resume`
+and `usage` retain the original UNKNOWN and show the separate SEALED audit
+state. A static report cannot verify a live guarantee. A seal stays outside
+the resumable queue and dry-run drive returns no planned phases. Never remove
+its manual fence. A pending confirmation, conflict or withdrawal keeps a hold.
+
+The internal rehearsal pairs a new, single-use approval with a separate
+zero-payment limit proof issued strictly after sealing. It counts active work
+across projects, checks exclusive native custody and records a fixed, simulated
+request with one receipt. Only temporary fixtures run this protocol. If the
+test worker exits with unmerged SQLite WAL frames, static queries stop.
+Explicit recovery on the owned test ledger can reconcile an exact pending
+operation. It never resumes a request. No production database can be supplied.

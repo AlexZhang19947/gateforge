@@ -136,7 +136,7 @@ def validate_approval(item, purpose, subject, verifier, now):
     for ref in (item.issuer, item.serial, item.subject):
         reference(ref)
     require(type(item.signature) is bytes and 0 < len(item.signature) <= 4096)
-    lifetime = DYNAMIC_SECONDS if purpose == "ATTEST_EVIDENCE" else APPROVAL_SECONDS
+    lifetime = DYNAMIC_SECONDS if purpose in ("ATTEST_EVIDENCE", "LIMIT_PROOF") else APPROVAL_SECONDS
     require(number(item.issued_at) <= now < number(item.expires_at) <= item.issued_at + lifetime,
             "APPROVAL_EXPIRED")
     claims_ref = digest(item.claims())

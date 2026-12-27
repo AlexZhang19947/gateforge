@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from contextlib import closing
 from decimal import Decimal, localcontext
 from pathlib import Path
 
@@ -149,35 +148,25 @@ def usage_report(state_root: Path, run_id: str, *, rates=None, billing=None):
     """A missing meter or an unconfirmed charge always stays unknown."""
     try:
         store = ControlPlaneStore(state_root / "state.db", read_only=True)
-        conflict = False
-        if run_id.startswith("probe_"):
-            from gateforge.core.snapshot import snapshot
-            fields = ("request_id", "attempt_id", "owner_epoch", "role", "round", "state", "checkpoint", "run_id")
-            from gateforge.core.invocation_facts import conflicting_runs
-            from gateforge.ops.inspection import _LEDGER
-            with snapshot(store.db_path, _LEDGER, version=1) as conn:
-                conflict = run_id in conflicting_runs(conn)
-                run = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                if not run:
-                    return {"ok": False, "reason": "RUN_NOT_FOUND"}
-                rows = conn.execute("SELECT " + ",".join(fields) + " FROM model_invocations WHERE run_id=?",
-                                    (run_id,)).fetchall()
-        else:
-            with closing(store._connect()) as conn:
-                conn.execute("BEGIN")
-                run = conn.execute("SELECT owner_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                if not run:
-                    return {"ok": False, "reason": "RUN_NOT_FOUND"}
-                table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'")
-                if not table.fetchone():
-                    return {"ok": False, "reason": "NO_INVOCATION_LEDGER"}
-                rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY rowid", (run_id,)).fetchall()
+        from gateforge.core.invocation_facts import conflicting_runs
+        from gateforge.ops.inspection import ledger_snapshot
+        with ledger_snapshot(store.db_path, legacy=True) as (conn, seals):
+            run = conn.execute("SELECT owner_epoch,repo_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if not run:
+                return {"ok": False, "reason": "RUN_NOT_FOUND"}
+            probe = run_id.startswith("probe_") or run[1] == "synthetic:probe"
+            conflict = probe and run_id in conflicting_runs(conn)
+            seal = seals.get(run_id)
+            rows = conn.execute("SELECT * FROM model_invocations WHERE run_id=? ORDER BY updated_at,attempt_id",
+                                (run_id,)).fetchall()
         prices = _rates(rates)
         refs = {digest(r["attempt_id"]) for r in rows if r["state"] != "PREPARED"}
         bills = _billing(billing, digest(run_id), refs)
         items = [_attempt(r, prices.get("items", {}), bills) for r in rows]
         for row, item in zip(rows, items):
-            if conflict or ((run_id.startswith("probe_") or row["owner_epoch"] != run[0]) and item["state"] not in TERMINAL):
+            if seal:
+                item.update(seal)
+            elif conflict or ((probe or row["owner_epoch"] != run[0]) and item["state"] not in TERMINAL):
                 item["action"] = "MANUAL_REQUIRED"
         sent = [item for item in items if item["state"] != "PREPARED"]
         return {"ok": True, "schema": "usage.v1", "run_ref": digest(run_id),

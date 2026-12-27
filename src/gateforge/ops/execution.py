@@ -34,7 +34,7 @@ def guard_tx(conn: Any, run: dict, phase: str, *, own_operation: str | None = No
 
 
 def guard(store: ControlPlaneStore, run: dict, phase: str, check=None) -> None:
-    with store.transaction() as conn:
+    with store.transaction(run_id=run["run_id"]) as conn:
         guard_tx(conn, run, phase)
         if check:
             check(conn)
@@ -77,7 +77,7 @@ def bind_execution(store, run, handoff, evidence, input_head, invocation_id, *, 
         "files_digest": digest(handoff["control_plane_facts"]["changed_files"]),
         "verification_digest": digest(evidence),
     }
-    with store.transaction() as conn:
+    with store.transaction(run_id=run["run_id"]) as conn:
         guard_tx(conn, run, "IMPLEMENT")
         if (handoff["owner_epoch"] != run["owner_epoch"] or handoff["run_id"] != run["run_id"]
                 or handoff["round"] != run["round"] + 1):

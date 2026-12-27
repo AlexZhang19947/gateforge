@@ -1,6 +1,7 @@
 """Offline invocation evidence. No grant, mutation, native client or provider access."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import hashlib
 import os
@@ -25,9 +26,31 @@ _LEDGER = {
     "locks": {"owner_run_id"},
     "domain_claims": {"run_id"},
 }
+_TABLES = {
+    **_LEDGER,
+    "runs": _LEDGER["runs"] | {"phase", "status", "track", "phase_results_json", "created_at", "updated_at",
+                              "round", "pre_handoff_retries", "task_kind"},
+    "wal_ops": _LEDGER["wal_ops"] | {"op_id", "request_json", "result_json", "error_text",
+                                    "created_at", "updated_at"},
+    "model_invocations": _LEDGER["model_invocations"] | {"updated_at"},
+    "events": _LEDGER["events"] | {"created_at"},
+}
+
+
 _STATES = (*TERMINAL, "PREPARED", "DISPATCHED", "UNKNOWN", "RESULT",
            "COMMITTING", "COMMITTED", "CHECKING", "CHECKED")
 _ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError)
+
+
+@contextmanager
+def ledger_snapshot(path, *, legacy=False):
+    from gateforge.core.resolution_audit import AUDIT_COLUMNS, static_index
+    versions = (0, 1, 2) if legacy else (1, 2)
+    with snapshot(path, _TABLES, version=versions, extensions={2: AUDIT_COLUMNS}) as (db, version):
+        seals = static_index(db) if version == 2 else {}
+        if seals and seals.keys() & conflicting_runs(db):
+            raise UnstableSnapshot
+        yield db, seals
 
 
 def _json(raw):
@@ -70,7 +93,7 @@ def _native_evidence(db, slot):
     }
 
 
-def _ledger_evidence(db, key):
+def _ledger_evidence(db, key, seals=None):
     if not re.fullmatch("[0-9a-f]{32}|[0-9a-f]{64}", key):
         return None
     if len(key) == 64:
@@ -90,6 +113,7 @@ def _ledger_evidence(db, key):
         raise UnstableSnapshot
     row = rows[0]
     rid, state = row["run_id"], row["state"]
+    seal = (seals or {}).get(rid, {})
     route, checkpoint = _json(row["routing_snapshot_json"]), _json(row["checkpoint"])
     slot = route["frozen_slots"][row["role"]]
     request = digest([rid, row["phase"], row["role"], row["round"], row["candidate"],
@@ -116,7 +140,7 @@ def _ledger_evidence(db, key):
     binding = checkpoint["input"].get("binding")
     checks = {
         "request_matches": request == row["request_id"], "fingerprint_matches": fingerprint == row["fingerprint"],
-        "owner_matches": row["epoch"] == row["owner_epoch"], "manual_fence": fence,
+        "owner_matches": row["epoch"] == row["owner_epoch"] + int(seal.get("run_state") == "SEALED"), "manual_fence": fence,
         "scope_matches": scope_ok, "probe_label": probe,
         "binding_recorded": isinstance(binding, str) and bool(re.fullmatch("[0-9a-f]{64}", binding)),
         "event_sequence_matches": sequence_ok and events == ["RUN_CREATED", "MODEL_DISPATCHED", "MODEL_UNKNOWN"],
@@ -133,7 +157,7 @@ def _ledger_evidence(db, key):
     checks["history_matches"] = rid not in conflicting_runs(db)
     checks["consistent"] = state == "UNKNOWN" and all(checks.values())
     return slot, {
-        "execution_state": state, "attempt_ref": digest(key), "request_ref": digest(row["request_id"]),
+        **seal, "execution_state": state, "attempt_ref": digest(key), "request_ref": digest(row["request_id"]),
         "run_ref": digest(rid), "project_ref": digest(row["project_id"]), "checkpoint_ref": digest(checkpoint),
         "wall_ms": integer(checkpoint.get("wall_ms")), "diagnostic": diagnostic(checkpoint.get("diagnostic")),
         "ledger": checks, "origin": "UNVERIFIED", "process_terminal": "UNVERIFIED",
@@ -164,8 +188,8 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
     blocked = {"ok": False, "schema": "inspection.v1", "may_redispatch": False, "capacity_released": False,
                "resolution_state": "STILL_UNRESOLVED", "incremental_cash_usd": None}
     try:
-        with snapshot(state_root / "state.db", _LEDGER, version=1) as db:
-            evidence = _ledger_evidence(db, attempt)
+        with ledger_snapshot(state_root / "state.db") as (db, seals):
+            evidence = _ledger_evidence(db, attempt, seals)
             if evidence is None:
                 return {**blocked, "reason": "ATTEMPT_NOT_FOUND"}
             slot, ledger = evidence
@@ -175,7 +199,11 @@ def inspect_invocation(state_root: Path, attempt: str, *, native_snapshot: Path 
             if native_snapshot is not None:
                 with snapshot(native_snapshot, NATIVE_TABLES, private=True) as raw:
                     native = _native_evidence(raw, slot)
-        pending = ledger["execution_state"] not in TERMINAL or not ledger["ledger"]["history_matches"]
+        if ledger.get("run_state") == "SEALED":
+            return {**blocked, **ledger, "ok": True, "native": native,
+                    "can_resolve": False, "gaps": [ledger["hold_reason"]]}
+        pending = (ledger["execution_state"] not in TERMINAL or not ledger["ledger"]["history_matches"]
+                   or ledger.get("capacity_held") is True)
         gaps = ["ORIGIN_UNVERIFIED", "PROCESS_TERMINATION_UNVERIFIED", "PROVIDER_STATUS_UNKNOWN",
                 "NO_RELEASE_AUTHORITY"]
         if not ledger["ledger"]["consistent"] and ledger["ledger"]["probe_label"]:
@@ -202,8 +230,7 @@ def probe_index(state_root: Path, project_id=None, run_id=None):
         return {}, 0
     try:
         result = {}
-        tables = {**_LEDGER, "runs": _LEDGER["runs"] | {"status"}}
-        with snapshot(path, tables, version=(0, 1)) as db:
+        with ledger_snapshot(path, legacy=True) as (db, seals):
             rows = db.execute("SELECT run_id,repo_id,status FROM runs WHERE (? IS NULL OR project_id=?) "
                               "AND (? IS NULL OR run_id=?)", (project_id, project_id, run_id, run_id)).fetchall()
 
@@ -225,7 +252,15 @@ def probe_index(state_root: Path, project_id=None, run_id=None):
                 result[rid] = {"run_ref": digest(rid), "attempt_ref": digest(calls[0][0]) if single else None,
                                "execution_state": state, "may_redispatch": False,
                                "status": status if status in VALID_STATUSES else "UNKNOWN",
-                               "action": "CLOSED" if state in TERMINAL and rid not in conflicts else "MANUAL_REQUIRED"}
+                               "action": "CLOSED" if state in TERMINAL and rid not in conflicts else "MANUAL_REQUIRED",
+                               "capacity_held": state not in TERMINAL or rid in conflicts,
+                               "hold_reason": None if state in TERMINAL and rid not in conflicts else "UNRESOLVED"}
+                if rid in seals:
+                    result[rid].update(seals[rid])
+                    if seals[rid].get("run_state") == "SEALED":
+                        result[rid]["status"] = "SEALED"
+                    elif not single and seals[rid].get("probe_stage") == "REGISTERED":
+                        result[rid]["execution_state"] = "REGISTERED"
         return result, len(rows)
     except _ERRORS:
         raise TransitionError("EVIDENCE_UNSTABLE") from None

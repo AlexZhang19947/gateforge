@@ -64,7 +64,13 @@ class PolicyTests(unittest.TestCase):
                 local_check_commands=['test -z "$GF_PRIVATE_MARKER"'])
         self.assertTrue(result["ok"])
 
-    def configure(self):
+    def configure(self, *, offline=True):
+        if offline:
+            # Intercept the new outer gate only in this synthetic protocol harness.
+            # The process boundary below is also intercepted independently.
+            custody = patch("gateforge.adapters.go_runtime.require_host_custody", return_value=None)
+            custody.start()
+            self.addCleanup(custody.stop)
         from gateforge.adapters.go_runtime import reference, GoRuntime
         import time
         self.slot["subscription_policy"] = dict(account_ref=reference("private-credential"),
@@ -165,6 +171,32 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertFalse(self.state.exists())
 
+    def test_no_live_go_from_empty_or_replaced_root(self):
+        from gateforge.ops.doctor import runtime_report
+        from gateforge.ops.orchestrator import delivery_adapter
+        from gateforge.adapters.go_runtime import GoRuntime
+        self.configure(offline=False)
+        with patch.dict(os.environ, {"OPENCODE_DB": str(self.runtime.db), "GF_OFFLINE": "1"}), \
+             patch("gateforge.adapters.go_runtime._private") as native, \
+             patch("gateforge.adapters.go_runtime.require_quiescent_native") as opened, \
+             patch("gateforge.adapters.go_runtime.run_in_process_group") as launch:
+            for index, root in enumerate((self.state, self.root / "empty", self.root / "other")):
+                if index == 2:
+                    from gateforge.core.store import ControlPlaneStore
+                    ControlPlaneStore(root / "state.db")
+                for probe in (True, False):
+                    report = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=root,
+                                            slot_name="slot:coder", probe=probe)
+                    self.assertEqual(report["reason"], "GO_HOST_CUSTODY_UNAVAILABLE")
+                    self.assertEqual(report["inference"], "NOT_STARTED")
+                with self.assertRaisesRegex(RoutingPolicyError, "GO_HOST_CUSTODY_UNAVAILABLE"):
+                    delivery_adapter(self.policy, self.cfg, root, "proj-drive", "slot:coder")
+                with self.assertRaisesRegex(RoutingPolicyError, "GO_HOST_CUSTODY_UNAVAILABLE"):
+                    GoRuntime(self.policy, self.cfg, "proj-drive", "slot:coder", state_root=root)._binding()
+            for spy in (native, opened, launch, GoRuntime._run):
+                spy.assert_not_called()
+        self.assertFalse((self.root / "empty").exists())
+
     def test_ac29_33_35_runtime_and_single_probe_only_synthetic(self):
         from gateforge.ops.doctor import runtime_report
         self.configure()
@@ -188,7 +220,8 @@ class PolicyTests(unittest.TestCase):
         from gateforge.core.store import ControlPlaneStore
         from gateforge.ops.doctor import runtime_report
         self.configure()
-        store = ControlPlaneStore(self.state / "state.db")
+        from legacy_probe import LegacyStore
+        store = LegacyStore(self.state / "state.db")
         run = store.create_run(run_id="probe_prior", project_id="same", repo_id="synthetic:probe",
                                phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=self.route)
         previous = Attempt.prepare(store, run, "slot:coder", {}, lambda conn: None)
@@ -273,7 +306,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_legacy_probe_registration_survives_runtime_changes(self):
         from gateforge.core.model_invocation import Attempt
-        from gateforge.core.store import ControlPlaneStore
+        from legacy_probe import LegacyStore as ControlPlaneStore
         from gateforge.ops.doctor import runtime_report
         from gateforge.ops.execution import guard_tx
         self.configure()
@@ -322,7 +355,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(sum(args[1] == "run" for args, _, _ in self.calls), 1)
 
     def test_later_grant_never_supersedes_unresolved_dispatch(self):
-        from gateforge.core.store import ControlPlaneStore
+        from legacy_probe import LegacyStore as ControlPlaneStore
         from gateforge.ops.doctor import runtime_report
         self.configure()
         self.slot["subscription_policy"]["max_in_flight"] = 2

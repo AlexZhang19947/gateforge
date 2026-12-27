@@ -462,10 +462,12 @@ class ResolutionTests(unittest.TestCase):
         route = run["routing_snapshot"]
         route["frozen_slots"]["slot:coder"]["subscription_policy"].update(
             workspace_ref="e"*64, runtime_id="other")
-        sibling = self.lab.fixture.create_run(run_id="probe_"+"b"*64, project_id="second",
+        from legacy_probe import LegacyStore
+        fixture = LegacyStore(self.lab.fixture.db_path)
+        sibling = fixture.create_run(run_id="probe_"+"b"*64, project_id="second",
                                              repo_id="synthetic:probe", phase="IMPLEMENT", track="standard",
                                              status="RUNNING", routing_snapshot=route)
-        other = Attempt.prepare(self.lab.fixture, sibling, "slot:coder", {"binding":"b"*64}, lambda c: None)
+        other = Attempt.prepare(fixture, sibling, "slot:coder", {"binding":"b"*64}, lambda c: None)
         other.advance("PREPARED", "DISPATCHED")
         other.advance("DISPATCHED", "UNKNOWN")
         return other

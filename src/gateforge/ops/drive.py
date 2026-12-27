@@ -184,7 +184,7 @@ def _acquire_driver_lease(
     lock_key = f"drive:{run_id}"
     now = time.monotonic()
     expires = now + ttl_seconds
-    with store.transaction() as conn:
+    with store.transaction(run_id=run_id) as conn:
         row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise KeyError(f"Run not found: {run_id}")
@@ -207,7 +207,7 @@ def _acquire_driver_lease(
 
 
 def _release_driver_lease(store: ControlPlaneStore, *, lock_key: str, driver_id: str) -> None:
-    with store.transaction() as conn:
+    with store.transaction(run_id=lock_key.removeprefix("drive:")) as conn:
         conn.execute("DELETE FROM locks WHERE lock_key = ? AND owner_run_id = ?", (lock_key, driver_id))
 
 
@@ -689,7 +689,12 @@ def drive_run_pipeline(
     lock-free CI/approval reconciliation, in-lock live remote verification, and mandatory
     human confirmation halt at `GATE_DONE` (never setting `human_confirmed=True`).
     """
-    if run_id.startswith("probe_") and not dry_run:
+    from gateforge.ops.inspection import probe_index
+    probes, _ = probe_index(Path(state_root) if state_root is not None else default_state_root(), run_id=run_id)
+    if run_id.startswith("probe_") or probes:
+        if dry_run:
+            return {"ok": True, "dry_run": True, "side_effects": "none", "planned_phases": [],
+                    "halt_reason": "PROBE_RUN_RESERVED", "probe": probes.get(run_id)}
         raise TransitionError("PROBE_RUN_RESERVED")
     norm_until = normalize_drive_until(until)
     target_phase = _UNTIL_TO_PHASE[norm_until]

@@ -47,7 +47,7 @@ class DomainClaimRegistry:
     def claim(self, *, repo_id: str, domain_id: str, run_id: str) -> list[str]:
         """Record a soft domain claim and return any other runs currently claiming the same domain."""
         claim_key = f"{repo_id}:{domain_id}:{run_id}"
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             others = [
                 r["run_id"]
                 for r in conn.execute(
@@ -65,7 +65,7 @@ class DomainClaimRegistry:
         return others
 
     def release_all(self, run_id: str) -> None:
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             conn.execute("DELETE FROM domain_claims WHERE run_id = ?", (run_id,))
 
     def list_claims(self, repo_id: str, domain_id: str) -> list[str]:
@@ -103,7 +103,7 @@ class OrderedLockManager:
         now = self._clock()
         expires = now + ttl_seconds
 
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             run_row = conn.execute("SELECT owner_epoch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if run_row is None or int(run_row["owner_epoch"]) != owner_epoch:
                 raise EpochConflictError(f"Stale owner_epoch={owner_epoch} for run {run_id}")
@@ -146,7 +146,7 @@ class OrderedLockManager:
             )
 
     def release(self, *, lock_key: str, run_id: str, owner_epoch: int) -> bool:
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             cur = conn.execute(
                 "DELETE FROM locks WHERE lock_key = ? AND owner_run_id = ? AND owner_epoch = ?",
                 (lock_key, run_id, owner_epoch),
@@ -154,7 +154,7 @@ class OrderedLockManager:
             return cur.rowcount == 1
 
     def release_all_for_run(self, run_id: str) -> int:
-        with self.store.transaction() as conn:
+        with self.store.transaction(run_id=run_id) as conn:
             cur = conn.execute("DELETE FROM locks WHERE owner_run_id = ?", (run_id,))
             return cur.rowcount
 

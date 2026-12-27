@@ -641,7 +641,8 @@ def _main(argv: list[str] | None = None) -> int:
         print(json.dumps({"runs": runs}, indent=2))
         return 0
 
-    if args.command in ("abort", "supersede", "open-pr", "drive", "verify") and args.run_id.startswith("probe_"):
+    if args.command in ("abort", "supersede", "open-pr", "drive", "verify") and args.run_id.startswith("probe_") \
+            and not (args.command == "drive" and args.dry_run):
         raise TransitionError("PROBE_RUN_RESERVED")
 
     if args.command == "abort":

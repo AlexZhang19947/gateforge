@@ -243,7 +243,7 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
     tree, paths = frozen
     if not paths:
         return
-    with attempt.store.transaction() as conn:
+    with attempt.store.transaction(run_id=attempt.run_id) as conn:
         attempt.guard(conn)
         _run_git(worktree_path, ["--literal-pathspecs", "add", "--", *paths])
     if (_git_text(worktree_path, ["write-tree"]).strip() != tree
@@ -252,7 +252,7 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
             or _git_text(worktree_path, ["rev-parse", "HEAD"]).strip() != input_head):
         raise OrchestratorGitError("Staged tree differs from frozen output")
     check()
-    with attempt.store.transaction() as conn:
+    with attempt.store.transaction(run_id=attempt.run_id) as conn:
         attempt.guard(conn)
         _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
                                  "commit", "-m", f"gateforge: deliver {run_id}", "-m",
@@ -491,6 +491,14 @@ def run_delivery_pipeline(
     if chosen_key not in repos:
         raise ValueError(f"Unknown repo key {chosen_key!r}; available: {sorted(repos.keys())}")
     repo_cfg = repos[chosen_key]
+    from gateforge.core.probe_guard import reserved, refuse
+    if reserved(run_id or "", repo_cfg["repo_id"]):
+        refuse()
+    if run_id and (st_root / "state.db").exists():
+        from contextlib import closing
+        with closing(ControlPlaneStore(st_root / "state.db", read_only=True)._connect()) as db:
+            if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                raise TransitionError("RUN_ID_ALREADY_REGISTERED")
     repo_path = Path(repo_cfg["local_path"])
     base_branch = repo_cfg.get("default_base_branch", "main")
     expected = list(expected_paths or [])
@@ -937,14 +945,14 @@ def resume_run_pipeline(
 ) -> dict[str, Any]:
     """Reload a run and reconcile all non-terminal WAL ops before continuing."""
     st_root = Path(state_root)
-    if run_id.startswith("probe_"):
-        from gateforge.ops.inspection import probe_index
-        probes, _ = probe_index(st_root, run_id=run_id)
+    from gateforge.ops.inspection import probe_index
+    probes, _ = probe_index(st_root, run_id=run_id)
+    if probes or run_id.startswith("probe_"):
         if run_id not in probes:
             raise TransitionError("PROBE_NOT_FOUND")
         entry = probes[run_id]
         return {"model_invocation": entry, "needs_probe": False,
-                "blocked_by_manual_wal": entry["action"] == "MANUAL_REQUIRED", "read_only": True}
+                "blocked_by_manual_wal": entry["action"] != "CLOSED", "read_only": True}
     store = ControlPlaneStore(st_root / "state.db", read_only=probe_fn is None)
     wal = ExternalWAL(store)
     run = store.get_run(run_id)

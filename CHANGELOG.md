@@ -4,6 +4,7 @@ All notable changes to GateForge are documented in this file.
 
 ## Unreleased
 
+- Block live Go startup without independent host custody. Preserve sealed attempts in static reports and rehearse paired approval, capacity and crash recovery on disposable ledgers.
 - Preview evidence for an unresolved Go probe with `invocation resolve`. The CLI keeps all holds in place. Migration, approval consumption and seal recovery are exercised only on disposable test ledgers.
 - Inspect model attempts from offline snapshots and reject unresolved Go scope before metadata startup. Unmanaged OpenCode now refuses inherited native execution.
 - Pre-name Go sessions to avoid automatic title requests. Record bounded hook denial codes without changing retry permissions.
