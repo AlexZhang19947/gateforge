@@ -136,9 +136,12 @@ def _probe(runtime, state_root, route, report):
     result = attempt.dispatch(lambda: runtime.invoke(prompt="Reply with OK only.", cwd=None,
                               model=runtime.slot["model"], effort=runtime.slot["effort"], timeout_seconds=90))
     proof = verify_invocation(runtime.slot, result, role=runtime.role, track="standard")
+    proof["runtime"] = runtime.report
+    proof["invocation_id"] = attempt.attempt_id
+    proof["request_id"] = attempt.request_id
     if (not proof["verified"] or not proof["completed"] or result.exit_reason != "completed"
             or result.stdout.strip() != "OK" or len(result.native_steps) != 1):
-        attempt.advance("DISPATCHED", "UNKNOWN")
+        attempt.advance("DISPATCHED", "UNKNOWN", verification=proof)
         raise RoutingPolicyError("PROBE_UNVERIFIED")
     attempt.advance("DISPATCHED", "RESULT", verification=proof)
     store.update_run_cas(rid, run["owner_epoch"], expected_phase="IMPLEMENT",

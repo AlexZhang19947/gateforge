@@ -140,6 +140,11 @@ Every core invariant is verified offline via fault-injection in `tests/` (**144 
 - **Zero Telemetry & Zero Repo Footprint**: Only providers in `allowed_providers` see your code; all logs are redacted; 0 personal files are added to your repo.
 - **Hard Boundaries**: Never stores/uploads API keys, never bypasses branch protection, never auto-deploys production (`mandatory_human`), and never runs untrusted PoCs outside a hardened no-network container.
 
+## Model usage
+
+Use `gateforge usage RUN_ID` to inspect a redacted, read-only summary of delivery attempts.
+[Accounting and evidence](docs/SETUP.md#accounting-for-one-run) covers optional price and receipt files.
+
 ## Contributors & Acknowledgments
 
 - **[@qdb0704](https://github.com/qdb0704)** — Co-designer of the multi-model adversarial verification workflow and core design contributor.

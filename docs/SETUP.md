@@ -185,3 +185,67 @@ Use `gateforge doctor --project demo` for a static check. Add `--runtime --slot 
 The same workspace shares dispatch capacity within one GateForge state root. Unknown attempts retain capacity. Metadata is checked before and after execution. Each primary request hook checks credential and workspace references, available allowance and the expiry and digest of the approval. Missing hook capabilities or missing native credential IDs block acceptance. The provider CLI requires network access. The sandbox restricts local files and execution, not the provider's upstream routing. The guard denies auxiliary models and retries where observable. Other clients and invisible provider activity remain outside the guarantee. A missing field or unverified native step is a stop condition.
 
 Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. Crossproof decide needs a separate `--external-authorization` reference. Passing it explicitly authorizes external spend outside the Go allowance. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.
+
+## Accounting for one run
+
+Run `gateforge usage RUN_ID` with the same global `--state-root` used for delivery.
+It reads one SQLite snapshot. It does not contact a model, open a session, migrate the
+database or replay work. The accounting unit is a unique model attempt in this ledger.
+Prepared intents have no dispatch. A dispatch can fail before the provider sees it.
+A pending or unknown outcome requires reconciliation of the original attempt.
+No complete provider history, external verifier calls or historical billing is implied.
+
+OpenCode step finishes are deltas by default. An explicit `usage_kind: "cumulative"`
+uses the last nondecreasing value per series. Replayed steps count once. Conflicting
+steps, resets, missing counts and mixed modes leave affected values unknown. Execution
+identity continues to require the original, ordered, complete assistant messages.
+Other adapters can supply final usage snapshots. Only observed categories are reported.
+`wall_ms` runs from dispatch through the first result checkpoint, including local work.
+The report omits session IDs, workspace and login references, paths, prompts and replies.
+Model and invocation references are hashes. Token categories can overlap across providers.
+`observed` sums each field only when present for every dispatched attempt, with null for
+unknowns. Check attempt status and observed event counts before drawing conclusions.
+
+Optional local files provide independent comparisons. Use
+`gateforge usage RUN_ID --rates rates.json --billing receipts.json`.
+Keep these private and separate from the Go preflight attestation. Amounts are decimal
+strings in USD. Substitute the exact source digest and report references below.
+
+```json
+{
+  "schema": "rates.v1", "currency": "USD", "unit": "per_million",
+  "source_sha256": "<64 lowercase hex digits>",
+  "items": {
+    "provider/model#high": {"input":"1","output":"2","reasoning":"0","cache_read":"0.1","cache_write":"1"}
+  }
+}
+```
+
+Each price is the additional contribution of that counter per million units for the
+exact model and variant. Adjust the source rates for any overlap before use, including
+zero when a category is already fully priced. Omit unsupported models. Estimates need
+verified identity, all five counters, and a single priced primary group or final snapshot.
+The example rates are synthetic. The provider's reported amount stays separate.
+
+```json
+{
+  "schema": "billing.v1", "currency": "USD", "source": "operator_receipt",
+  "run_ref": "<run_ref from usage>",
+  "items": {
+    "<attempt_ref from usage>": {
+      "confirmed": true, "receipt_sha256": "<digest of the distinct receipt line>",
+      "subscription_usd": "0.02", "incremental_cash_usd": "0"
+    }
+  }
+}
+```
+
+Supply only amounts confirmed for that attempt. Omit any unavailable field. GateForge
+validates the reference format, membership and uniqueness within the file. The operator
+is responsible for verifying the underlying receipt. Quota window percentages, including
+unchanged values, never establish allowance consumption or cash paid.
+
+[Offline acceptance index](acceptance.json) lists criteria 1–100 by delivery phase and
+unittest ID. Run `python -m unittest discover -s tests -v` from the repository root.
+Check skips on the target platform. Live runtime checks, a billable probe, actual
+delivery and business acceptance each need separate evidence and authorization.

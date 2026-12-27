@@ -40,13 +40,12 @@ def observed_events(stdout: str) -> dict[str, int]:
     return counts
 
 
-def parse_stream(stdout: str) -> tuple[str, list[str], str, dict[str, int]]:
+def parse_stream(stdout: str) -> tuple[str, list[str], str]:
     """Accept a closed sequence of unique steps from one fresh CLI invocation."""
     session = ""
     steps: list[str] = []
     active = None
     text: list[str] = []
-    usage: dict[str, int] = {}
     stopped = False
     for line in stdout.splitlines():
         if not line.strip():
@@ -72,22 +71,21 @@ def parse_stream(stdout: str) -> tuple[str, list[str], str, dict[str, int]]:
         elif kind == "step_finish":
             if part["reason"] not in ("tool-calls", "stop"):
                 raise ValueError("unexpected finish")
+            if part.get("tokens") is not None and not isinstance(part["tokens"], dict):
+                raise ValueError("malformed step metadata")
             active = None
             stopped = part["reason"] == "stop"
-            for key in ("input", "output", "reasoning"):
-                count = (part.get("tokens") or {}).get(key)
-                if type(count) is int and count >= 0:
-                    usage[key] = usage.get(key, 0) + count
         elif kind != "reasoning" and not (
             kind == "tool_use" and part.get("tool") not in (None, "task", "agent")
         ):
             raise ValueError("unsupported auxiliary, subagent or retry event")
     if not stopped or not "".join(text).strip():
         raise ValueError("missing final step or output")
-    return session, steps, "".join(text), usage
+    return session, steps, "".join(text)
 
 
-def read_steps(payload: str, session: str, steps: list[str], final_text: str, counts: dict[str, int]) -> tuple[dict[str, str], ...]:
+def read_steps(payload: str, session: str, steps: list[str], final_text: str, counts: dict[str, int],
+               costs: dict | None = None) -> tuple[dict[str, str], ...]:
     page = json.loads(payload)
     if not isinstance(page["cursor"], dict) or any(page["cursor"].get(k) for k in ("next", "previous")):
         raise ValueError("incomplete native message history")
@@ -110,6 +108,8 @@ def read_steps(payload: str, session: str, steps: list[str], final_text: str, co
             text = "".join(part["text"] for part in content if part["type"] == "text")
             if text != final_text:
                 raise ValueError("native output differs from stream")
+        if costs is not None:
+            costs[row["id"]] = row.get("cost")
         m = row["model"]
         records.append(dict(message_id=row["id"], provider=m["providerID"], model=m["id"],
                             variant=m["variant"], finish=row["finish"]))

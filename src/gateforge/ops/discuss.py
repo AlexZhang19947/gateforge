@@ -25,6 +25,7 @@ from gateforge.adapters.crossproof import (
 )
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core.redactor import redact_obj, redact_text
+from gateforge.core.metering import tokens
 from gateforge.core.store import utc_now_iso
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.adapters.base import EngineInvocationResult
@@ -638,7 +639,7 @@ def run_discuss(
             "report": redact_text(stdout) if valid else "",
             "stderr": redact_text(invocation["stderr"]),
             "session_id": invocation["session_id"],
-            "usage": invocation["usage"],
+            "usage": tokens(invocation["usage"]) or None,
         }
         if parsed is not None:
             report_entry["parsed"] = parsed

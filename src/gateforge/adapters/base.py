@@ -21,6 +21,7 @@ class EngineInvocationResult:
     native_steps: tuple[dict[str, str], ...] = ()
     evidence_source: str = "adapter_metadata"
     observed_events: dict[str, int] | None = None
+    meter: dict[str, Any] | None = None
 
 
 class ExecutorAdapter(Protocol):

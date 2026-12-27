@@ -311,7 +311,6 @@ def _normalize_key(key: Any) -> str:
 
 _SESSION_KEYS = {"sessionid", "threadid", "conversationid", "session"}
 _MODEL_KEYS = {"model", "modelid", "modelname"}
-_USAGE_KEYS = {"usage", "tokenusage", "tokens"}
 
 
 def _nested_string(value: Any, keys: set[str]) -> str | None:
@@ -326,11 +325,10 @@ def _nested_string(value: Any, keys: set[str]) -> str | None:
 
 
 def extract_metadata_from_events(events: list[dict[str, Any]]) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """Best-effort extraction of (actual_model, session_id, usage) from parsed JSON events."""
+    """Legacy session lookup. Unscoped fields are never accounting evidence."""
     explicit_model: str | None = None
     generic_model: str | None = None
     session_id: str | None = None
-    usage: dict[str, Any] | None = None
 
     for event in events:
         for node in _walk_dicts(event):
@@ -348,13 +346,8 @@ def extract_metadata_from_events(events: list[dict[str, Any]]) -> tuple[str | No
                     candidate = _nested_string(value, {"id", "sessionid", "threadid"})
                     if candidate and session_id is None:
                         session_id = candidate
-                if nk in _USAGE_KEYS and isinstance(value, dict) and value:
-                    if usage is None:
-                        usage = {}
-                    for usage_key, usage_value in value.items():
-                        usage[usage_key] = usage_value
 
-    return explicit_model or generic_model, session_id, usage
+    return explicit_model or generic_model, session_id, None
 
 
 _PLAIN_SESSION_RE = re.compile(
@@ -366,7 +359,6 @@ _PLAIN_ACTUAL_MODEL_RE = re.compile(
 _PLAIN_MODEL_RE = re.compile(
     r"(?im)^\s*model\s*[:=]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,200})"
 )
-_PLAIN_USAGE_RE = re.compile(r"(?im)^\s*usage\s*[:=]\s*(\{.*\})\s*$")
 
 
 def extract_metadata_from_text(text: str) -> tuple[str | None, str | None, dict[str, Any] | None]:
@@ -389,14 +381,4 @@ def extract_metadata_from_text(text: str) -> tuple[str | None, str | None, dict[
     if match:
         session_id = match.group(1).rstrip(".,;")
 
-    usage: dict[str, Any] | None = None
-    match = _PLAIN_USAGE_RE.search(text)
-    if match:
-        try:
-            parsed = json.loads(match.group(1))
-        except (json.JSONDecodeError, ValueError):
-            parsed = None
-        if isinstance(parsed, dict) and parsed:
-            usage = parsed
-
-    return model, session_id, usage
+    return model, session_id, None

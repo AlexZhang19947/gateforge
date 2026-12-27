@@ -140,6 +140,11 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 - **零遥测、零侵入**：仅 `allowed_providers` 白名单内的供应商接触项目上下文；落盘日志强制脱敏；业务仓库 0 新增个人文件。
 - **明确红线**：绝不托管/上传 API Key、绝不绕过分支保护、绝不自动部署生产（硬锁 `mandatory_human`）、绝不在无加固无网容器时自动执行不可信反例代码。
 
+## 模型用量
+
+用 `gateforge usage RUN_ID` 只读核对交付调用。报告脱敏显示各次用量、耗时与费用来源。
+[用量核对说明](docs/SETUP.zh-CN.md#单次任务用量核对)介绍如何提供标准价及独立凭据。
+
 ## 共建与致谢
 
 - **[@qdb0704](https://github.com/qdb0704)** — 多模型对抗验证机制共创与核心设计贡献者。

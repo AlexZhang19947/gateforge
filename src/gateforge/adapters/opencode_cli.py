@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
+from gateforge.core.metering import stream_meter, tokens
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.process_utils import call_runner
 from gateforge.adapters.opencode_runtime import observed_events, parse_stream, read_steps, selector
@@ -43,11 +44,12 @@ class OpenCodeCliAdapter:
         deadline = time.monotonic() + timeout_seconds
         raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds)
         counts = observed_events(raw.stdout)
-        session = actual = usage = None
+        costs = {}
+        session = actual = None
         text, steps = "", ()
         if not raw.timed_out and raw.exit_code == 0:
             try:
-                session, ids, text, usage = parse_stream(raw.stdout)
+                session, ids, text = parse_stream(raw.stdout)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError()
@@ -57,14 +59,15 @@ class OpenCodeCliAdapter:
                 page = call_runner(self._runner, lookup, cwd=cwd, timeout_seconds=min(30, remaining))
                 if page.exit_code or page.timed_out:
                     raise ValueError("native lookup incomplete")
-                steps = read_steps(page.stdout, session, ids, text, counts)
+                steps = read_steps(page.stdout, session, ids, text, counts, costs)
                 actual = steps[-1]["provider"] + "/" + steps[-1]["model"]
             except (ValueError, TypeError, KeyError, AttributeError, OSError):
                 # Never upgrade stdout, tool input or selected defaults to identity proof.
                 steps, text = (), ""
+        meter = stream_meter(raw.stdout, costs if steps else None)
         return EngineInvocationResult(
             exit_code=raw.exit_code, stdout=text, stderr=raw.stderr,
-            declared_model=model, actual_model=actual, session_id=session, usage=usage,
+            declared_model=model, actual_model=actual, session_id=session, usage=tokens(meter) or None, meter=meter,
             timed_out=raw.timed_out, exit_reason=raw.exit_reason, cleanup_receipt=raw.cleanup_receipt,
             observed_events=counts,
             native_steps=steps, evidence_source="native_assistant_message" if steps else "unknown",

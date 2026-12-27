@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 import sqlite3
+import time
+import uuid
 from functools import wraps
 from pathlib import Path
 from contextlib import closing
@@ -149,7 +150,11 @@ class Attempt:
         if row["state"] != expected:
             raise TransitionError("Stale invocation checkpoint: " + row["state"])
         payload = json.loads(row["checkpoint"])
+        if expected == "DISPATCHED" and "started_ns" in payload:
+            elapsed = time.time_ns() - payload["started_ns"]
+            fields["wall_ms"] = elapsed // 1_000_000 if elapsed >= 0 else None
         if state == "DISPATCHED":
+            fields["started_ns"] = time.time_ns()
             from gateforge.routing.quota import require_capacity
             route = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
             role = conn.execute("SELECT role FROM model_invocations WHERE attempt_id=?", (self.attempt_id,)).fetchone()

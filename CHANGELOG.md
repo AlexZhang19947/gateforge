@@ -2,6 +2,11 @@
 
 All notable changes to GateForge are documented in this file.
 
+## Unreleased
+
+- Added per-attempt usage evidence and the read-only `gateforge usage` report with separate provider, reference price, subscription and cash fields.
+- Indexed offline model acceptance criteria and regression tests in [the evidence registry](docs/acceptance.json).
+
 ## [2.0.0] - 2026-12-25
 - **Hardened Safety Foundation (Batch 1–2)**:
   - Atomic single-transaction verdict/lease commits, `owner_epoch + expected_phase` CAS fencing, and strict External WAL idempotency (`DISPATCHED`/`UNKNOWN`/`MANUAL_REQUIRED` never blind-redispatch).

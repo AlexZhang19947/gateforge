@@ -288,6 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Incrementally initialize project config without overwriting models.json")
     p_init.add_argument("--project", required=True)
 
+    usage = sub.add_parser("usage", help="Read redacted model accounting for one run")
+    usage.add_argument("run_id")
+    usage.add_argument("--rates", type=Path)
+    usage.add_argument("--billing", type=Path)
+
     p_doc = sub.add_parser("doctor", help="Run environment and configuration self-check")
     p_doc.add_argument("--project", default=None)
     levels = p_doc.add_mutually_exclusive_group()
@@ -516,6 +521,13 @@ def _main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(payload, indent=2))
         return 0
+
+    if args.command == "usage":
+        from gateforge.ops.usage import usage_report
+        report = usage_report(args.state_root or default_state_root(), args.run_id,
+                              rates=args.rates, billing=args.billing)
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
 
     if args.command == "doctor":
         if args.runtime or args.probe:

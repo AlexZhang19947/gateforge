@@ -266,6 +266,7 @@ class GoRuntime:
                         "PROJECT_CONFIG_FORBIDDEN")
             env = self._environment(home, work)
             binary = self._inspect(home, env, work)
+            before = self.report["used_pct"]
             def guarded(args, *, timeout_seconds, **kwargs):
                 current, proof, _, proof_hash = self._binding()
                 require(str(current) == binary and time.time() < proof["expires_at"]
@@ -279,5 +280,6 @@ class GoRuntime:
             result = OpenCodeCliAdapter(binary=binary, runner=guarded).invoke(
                 prompt=prompt, cwd=str(work), model=model, effort=effort, timeout_seconds=timeout_seconds)
             self._inspect(home, env, work)
+            self.report["before_pct"] = before
             require(result.native_steps, "MISSING_NATIVE_EVIDENCE")
             return result

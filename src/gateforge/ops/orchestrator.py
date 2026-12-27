@@ -18,6 +18,7 @@ from gateforge.routing.quota import check_capacity
 from gateforge.adapters.orca_host import OrcaHostAdapter
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core import model_invocation as models
+from gateforge.core.metering import tokens
 from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine, TransitionError, determine_initial_track
 from gateforge.core.store import ControlPlaneStore
@@ -698,7 +699,7 @@ def run_delivery_pipeline(
                 "declared_model": invocation.declared_model,
                 "actual_model": invocation.actual_model,
                 "timeout_seconds": effective_timeout,
-                "usage": invocation.usage if isinstance(invocation.usage, dict) else None,
+                "usage": tokens(invocation.usage) or None,
             },
         )
 
