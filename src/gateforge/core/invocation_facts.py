@@ -86,19 +86,22 @@ def _complete_probe(conn, rid, epoch, aid, req, role, slot, ck):
         suffix = digest(["go-probe-v1",project,policy["account_ref"],policy["workspace_ref"],start])
     if rid != "probe_" + suffix:
         return False
-    meter = proof.get("meter", {})
-    if not isinstance(meter,dict) or meter.get("status") in ("CONFLICT","AMBIGUOUS"):
+    # Both supported native writers persist the single observed primary
+    # finish. Meter deduplication preserves counts but never proves success.
+    meter = proof.get("meter")
+    if (not isinstance(meter, dict) or meter.get("schema") != "meter.v1"
+            or meter.get("status") not in ("OBSERVED", "PARTIAL")
+            or type(meter.get("duplicates")) is not int or meter["duplicates"] != 0):
         return False
-    groups = meter.get("groups",{})
-    if not isinstance(groups,dict) or set(groups)-{"primary"}:
+    groups = meter.get("groups")
+    if not isinstance(groups, dict) or set(groups) != {"primary"}:
         return False
-    for counter in (meter, *groups.values()):
-        if (not isinstance(counter,dict) or ("steps" in counter and
-                (type(counter["steps"]) is not int or counter["steps"] != 1))):
+    for counter in (meter, groups["primary"]):
+        if not isinstance(counter, dict) or type(counter.get("steps")) is not int or counter["steps"] != 1:
             return False
-    for events in (proof.get("observed_events", {}), meter.get("events",{})):
-        if not isinstance(events,dict) or any(type(v) is not int or v != (1 if k=="step_start" else 0)
-                                             for k,v in events.items()):
+    for counts in (proof.get("observed_events"), meter.get("events")):
+        if (not isinstance(counts, dict) or "step_start" not in counts
+                or any(type(v) is not int or v != (1 if k=="step_start" else 0) for k,v in counts.items())):
             return False
     steps = proof["native_steps"]
     if not isinstance(steps, list) or len(steps) != 1:

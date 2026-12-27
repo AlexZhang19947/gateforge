@@ -47,6 +47,10 @@ def seed_ledger(root, state="UNKNOWN", *, cap=1, verified=False):
                 "slot":"slot:coder", "track":"standard", "declared_model":slot["model"], "requested_variant":"high",
                 "native_steps":[{"model":slot["model_id"], "provider":"opencode-go", "variant":"high",
                                  "finish":"stop", "message_id":"msg_synthetic"}],
+                "observed_events":{"step_start":1},
+                "meter":{"schema":"meter.v1","status":"PARTIAL","steps":1,"duplicates":0,
+                         "groups":{"primary":{"steps":1,"kind":"delta","input":3,"provider_usd":None}},
+                         "events":{"step_start":1},"tokens":{"input":3},"provider_usd":None},
                 "runtime":{**policy, "binding":"d"*64, "mode":"probe", "service":"standalone",
                            "expires_at":attempt.read()[1]["started_ns"]//10**9+1800}}
         attempt.advance("DISPATCHED", "UNKNOWN" if state == "UNKNOWN" else "RESULT", **proof)
@@ -513,7 +517,8 @@ class InspectTests(unittest.TestCase):
         from gateforge.ops.orchestrator import resume_run_pipeline
         from gateforge.ops.usage import usage_report
         from gateforge.routing.quota import check_capacity, check_unscoped_launch
-        for mutation in ("meter", "expired", "meter-title", "retry", "auxiliary", "checked", "missing-time", "missing-policy", "valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
+        meter_cases = ("meter","meter-title","duplicate","duplicate-type","total","primary","conflict","ambiguous")
+        for mutation in (*meter_cases, "expired", "retry", "auxiliary", "checked", "missing-time", "missing-policy", "valid", "repeat", "missing", "swap", "no-proof", "running", "epoch", "other-wal",
                          "wrong-model", "missing-session", "missing-message", "denial", "unreaped"):
             with self.subTest(mutation=mutation):
                 root = self.root / mutation
@@ -524,13 +529,22 @@ class InspectTests(unittest.TestCase):
                     pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
                     require_no_blocking_wal=True)
                 with attempt.store.transaction() as db:
-                    if mutation in ("meter","expired","meter-title","retry","auxiliary","checked","missing-time","missing-policy"):
+                    if mutation in (*meter_cases,"expired","retry","auxiliary","checked","missing-time","missing-policy"):
                         ck = json.loads(db.execute("SELECT checkpoint FROM model_invocations").fetchone()[0])
                         proof = ck["verification"]
-                        if mutation == "meter":
-                            proof["meter"] = {"steps":2, "groups":{"primary":{"steps":1},"title":{"steps":1}}}
-                        elif mutation == "meter-title":
-                            proof["meter"] = {"steps":1,"groups":{"title":{"steps":1}}}
+                        meter = proof["meter"]
+                        if mutation in ("meter","meter-title"):
+                            meter["groups"]["title"] = {"steps":1}
+                            if mutation=="meter":
+                                meter["steps"] = 2
+                        elif mutation in ("duplicate","duplicate-type"):
+                            meter["duplicates"] = 1 if mutation=="duplicate" else False
+                        elif mutation == "primary":
+                            meter["groups"]["primary"]["steps"] = 2
+                        elif mutation == "total":
+                            meter["steps"] = 2
+                        elif mutation in ("conflict","ambiguous"):
+                            meter["status"] = mutation.upper()
                         elif mutation == "expired":
                             proof["runtime"]["expires_at"] = ck["started_ns"]//10**9-1
                         elif mutation == "checked":
@@ -584,7 +598,10 @@ class InspectTests(unittest.TestCase):
                     self.assertNotIn("PROBE_CHAIN_INCOMPLETE", view["gaps"])
                 self.assertEqual(view["action"], expected)
                 self.assertEqual(probe_index(root)[0][rid]["action"], expected)
-                self.assertEqual(usage_report(root,rid)["attempts"][0]["action"], expected)
+                usage = usage_report(root,rid)["attempts"][0]
+                self.assertEqual(usage["action"], expected)
+                if mutation == "duplicate":
+                    self.assertEqual((usage["tokens"]["input"],usage["duplicates"]),(3,1))
                 self.assertEqual(resume_run_pipeline(run_id=rid, state_root=root)["blocked_by_manual_wal"], not valid)
                 for call in (lambda: check_unscoped_launch(root), lambda: check_capacity(
                         root, {"workspace_ref":"a"*64, "runtime_id":"synthetic", "max_in_flight":1})):
