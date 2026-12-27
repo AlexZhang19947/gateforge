@@ -138,7 +138,7 @@ See [`profiles.example/models.example.json`](../profiles.example/models.example.
 
 ### Execution evidence and compatibility
 
-The provider or an explicit compatible adapter selects the executor. Renaming a pool never selects a different CLI. Configure OpenCode with a qualified model and matching effort. The adapter uses standalone mode and an explicit variant. It rejects read-only work until isolation can be enforced. Use a supported independent reviewer such as Codex. Subscription limits, automatic recovery and paid fallback protection are not certified by this change.
+The provider or an explicit compatible adapter selects the executor. Renaming a pool never selects a different CLI. Configure OpenCode with a qualified model and matching effort. The adapter uses standalone mode and an explicit variant. Read-only OpenCode work requires the dedicated Go runtime below. Verify the runtime on the target platform before handing it business data.
 
 OpenCode verification requires a complete ordered set of observed assistant steps from the same session and native message IDs. A partial page, unknown step, retry, auxiliary model event or inconsistent identity prevents handoff. Evidence covers observed steps only. Vendor revision and billing may remain unknown. Keep the original worktree and receipts on any failure. A legacy run missing candidate evidence requires manual reconciliation.
 
@@ -154,3 +154,34 @@ Run `gateforge resume <run_id>` to inspect the original attempt. Use `status --r
 - GateForge serializes direct and driven delivery attempts in the same state root. It cannot deduplicate independent run IDs, provider-internal requests, or unrelated clients.
 
 Before upgrading, stop writers and preserve the complete state directory. First writable open of a version-zero database with runs creates a private, integrity-checked SQLite backup beside it (`*.pre-invocations-*`). Read-only previews do not migrate. Unfinished legacy IMPLEMENT and VERIFY runs require manual reconciliation even when no receipt exists. A pending attempt also leaves a manual WAL guard understood by the preceding release. Never mix executable versions or roll back over newly dispatched work. Only restore a verified pre-upgrade snapshot to a separate directory when there have been no subsequent external effects or unsettled operations. Compare runs and receipts before switching. Keep the original state for reconciliation.
+
+### Dedicated OpenCode Go runtime
+
+Use a separately provisioned OpenCode 2.x OAuth login for one project. Do not copy the personal database, credentials, or the legacy auth file. Managed Go execution currently requires macOS with a working sandbox-exec profile. Other platforms report unsupported. Older selectors can still be previewed but unbound delivery will stop before creating a worktree.
+
+Put this policy on the Go pool or on the coder or auditor slot in the external models.json. The slot uses a qualified Go model and an explicit effort. A pool and slot cannot disagree, and no fallback pool is allowed.
+
+```json
+{
+  "subscription_policy": {
+    "runtime_id": "editor",
+    "account_ref": "<sha256 of OAuth credential identifier>",
+    "workspace_ref": "<sha256 of workspace identifier>",
+    "max_in_flight": 1,
+    "min_remaining_pct": 5
+  }
+}
+```
+
+Under the external configuration root, provision go/editor as an owner-only directory (0700). Use a fresh isolated HOME and XDG directories and set OPENCODE_DB to its absolute opencode.db path during official standalone login. Keep a single OAuth connection. Obtain identifiers from the local credential metadata and usage API, hash their exact UTF-8 text without a newline, and never log tokens. Use regular, owner-only files (0600). Beside the database put billing.json with the following fields.
+
+- project_id, account_ref and workspace_ref must match the authorized project and account.
+- binary_sha256 must pin the approved OpenCode executable bytes.
+- checked_at and expires_at are integer Unix seconds spanning at most 24 hours.
+- use_balance, allow_paid_fallback and auto_purchase must all be JSON false. Attest only after verifying the settings in the correct Console workspace. This is an operator statement, not a billing receipt.
+
+Use `gateforge doctor --project demo` for a static check. Add `--runtime --slot coder` to inspect live metadata without inference. Only an explicit `--probe --slot coder` authorizes the fixed OK request. It may consume allowance. Each probe binding has one persistent attempt per state root. Never repeat an uncertain probe using a different ID or root.
+
+The same workspace shares dispatch capacity within one GateForge state root. Unknown attempts retain capacity. Metadata is checked before and after execution. Each primary request hook checks credential and workspace references, available allowance and the expiry and digest of the approval. Missing hook capabilities or missing native credential IDs block acceptance. The provider CLI requires network access. The sandbox restricts local files and execution, not the provider's upstream routing. The guard denies auxiliary models and retries where observable. Other clients and invisible provider activity remain outside the guarantee. A missing field or unverified native step is a stop condition.
+
+Local checks use a private environment on both run and drive. macOS additionally enforces read-only project access and denies network access. On other systems only run trusted test commands in an independently isolated environment. Crossproof decide needs a separate `--external-authorization` reference. Passing it explicitly authorizes external spend outside the Go allowance. The RFC records the reference digest and separate billing scope. Leave the verifier disabled for zero external inference.

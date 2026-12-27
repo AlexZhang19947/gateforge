@@ -496,6 +496,7 @@ def _run_optional_crossproof(
     crossproof_bin: str = "crossproof",
     crossproof_timeout: float = 300.0,
     crossproof_runner: Callable[..., Any] | None = None,
+    external_authorization: str | None = None,
 ) -> tuple[CrossproofDecideResult | None, dict[str, Any]]:
     mode = _normalize_verifier_mode(verifier)
     if mode == "none":
@@ -518,6 +519,7 @@ def _run_optional_crossproof(
     # Explicit `--verifier crossproof` or available `auto` runs fail-closed.
     result = run_crossproof_decide(
         question=safe_topic,
+        external_authorization=external_authorization,
         cwd=repo_path,
         must=safe_must,
         forbid=safe_forbid,
@@ -526,7 +528,10 @@ def _run_optional_crossproof(
         executable=crossproof_bin,
         runner=crossproof_runner,
     )
-    return result, {"mode": mode, "used": "crossproof", "reason": "ok"}
+    from gateforge.core.model_invocation import digest
+    return result, {"mode": mode, "used": "crossproof", "reason": "ok",
+                    "authorization_digest": digest(external_authorization),
+                    "billing_scope": "external", "cash_increment": None}
 
 
 def run_discuss(
@@ -544,6 +549,7 @@ def run_discuss(
     crossproof_bin: str = "crossproof",
     crossproof_timeout: float = 300.0,
     crossproof_runner: Callable[..., Any] | None = None,
+    external_authorization: str | None = None,
 ) -> dict[str, Any]:
     """Run a blind multi-family Stage 0 review and persist a redacted RFC artifact."""
     if not isinstance(topic, str) or not topic.strip():
@@ -672,11 +678,13 @@ def run_discuss(
         crossproof_bin=crossproof_bin,
         crossproof_timeout=crossproof_timeout,
         crossproof_runner=crossproof_runner,
+        external_authorization=external_authorization,
     )
     if cp_result is not None:
         artifact = apply_crossproof_decision_to_rfc(
             artifact, cp_result, verifier_mode=verifier_mode, tier=tier
         )
+        artifact["verifier"].update(verifier_meta)
     elif verifier_mode != "none":
         artifact["verifier"] = verifier_meta
 
@@ -698,6 +706,7 @@ def build_rfc_with_verifier(
     crossproof_bin: str = "crossproof",
     crossproof_timeout: float = 300.0,
     crossproof_runner: Callable[..., Any] | None = None,
+    external_authorization: str | None = None,
 ) -> dict[str, Any]:
     """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
     verifier_mode = _normalize_verifier_mode(verifier)
@@ -713,12 +722,14 @@ def build_rfc_with_verifier(
         crossproof_bin=crossproof_bin,
         crossproof_timeout=crossproof_timeout,
         crossproof_runner=crossproof_runner,
+        external_authorization=external_authorization,
     )
     if cp_result is not None:
-        return apply_crossproof_decision_to_rfc(
+        artifact = apply_crossproof_decision_to_rfc(
             artifact, cp_result, verifier_mode=verifier_mode, tier=tier
         )
-    if verifier_mode != "none":
+        artifact["verifier"].update(verifier_meta)
+    elif verifier_mode != "none":
         artifact["verifier"] = verifier_meta
     return _redact_artifact(artifact)
 

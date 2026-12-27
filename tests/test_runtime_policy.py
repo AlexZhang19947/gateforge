@@ -1,0 +1,386 @@
+"""Subscription, permission and shared quota contracts. No live provider calls."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from gateforge.ops.orchestrator import run_delivery_pipeline
+from gateforge.routing.policy import build_frozen_routing_snapshot, RoutingPolicyError
+from test_batch3_drive_and_crossproof import _setup_workspace
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.repo, self.cfg, self.state, self.models, self.profile = _setup_workspace(self.root)
+        self.profile["allowed_providers"].append("opencode")
+        self.models["pools"]["go"] = dict(provider="opencode", engine="cli", family="deepseek",
+                                          allowed_data_tiers=["private", "public"])
+        self.slot = dict(pool="go", model="opencode-go/deepseek-v4.1-flash", effort="high")
+        self.models["slots"]["slot:coder"] = self.slot
+        self.save()
+
+    def save(self):
+        (self.cfg / "models.json").write_text(json.dumps(self.models))
+        (self.cfg / "profiles/proj-drive.json").write_text(json.dumps(self.profile))
+
+    def test_ac18_missing_binding_stops_before_any_delivery_effect(self):
+        with patch("gateforge.ops.orchestrator.create_isolated_worktree", side_effect=AssertionError("worktree")) as wt, \
+             patch("gateforge.ops.orchestrator.claim_github_issue") as issue, \
+             patch("gateforge.adapters.opencode_cli.OpenCodeCliAdapter.invoke") as model:
+            with self.assertRaises(RuntimeError):
+                run_delivery_pipeline(project_id="proj-drive", repo_key="main", goal="offline", gh_issue=5,
+                                      state_root=self.state, config_root=self.cfg)
+            for effect in (wt, issue, model):
+                effect.assert_not_called()
+
+    def test_ac92_first_run_does_not_inherit_host_environment(self):
+        from test_batch3_drive_and_crossproof import _StubCoderAdapter
+        self.models["slots"]["slot:coder"] = dict(pool="primary_coder", model="gpt-coder", effort="high")
+        self.save()
+        with patch.dict(os.environ, {"GF_PRIVATE_MARKER":"inherited"}):
+            result = run_delivery_pipeline(
+                project_id="proj-drive", repo_key="main", goal="check", config_root=self.cfg,
+                state_root=self.state, adapter_override=_StubCoderAdapter(),
+                local_check_commands=['test -z "$GF_PRIVATE_MARKER"'])
+        self.assertTrue(result["ok"])
+
+    def configure(self):
+        from gateforge.adapters.go_runtime import reference, GoRuntime
+        import time
+        self.slot["subscription_policy"] = dict(account_ref=reference("private-credential"),
+                                                workspace_ref=reference("private-workspace"), runtime_id="fixture")
+        self.save()
+        self.auth = [{"id": "opencode", "connections": [{"type": "credential", "method": "oauth",
+                                                         "id": "private-credential"}]}]
+        self.usage = {"data": {"workspace": {"id": "private-workspace"}, "go": {
+            k: {"limited": False, "percent": 23} for k in ("rolling", "weekly", "monthly")}}}
+        self.catalog = {"data": [dict(providerID="opencode-go", id="deepseek-v4.1-flash", variants={"high": {}})]}
+        self.route = self.freeze()
+        self.policy = self.route["frozen_slots"]["slot:coder"]
+        self.runtime = GoRuntime(self.policy, self.cfg, "proj-drive", "slot:coder")
+        self.runtime.directory.mkdir(mode=0o700, parents=True)
+        self.runtime.db.touch(mode=0o600)
+        self.proof = dict(self.slot["subscription_policy"], project_id="proj-drive", use_balance=False,
+                          allow_paid_fallback=False, auto_purchase=False, binary_sha256=hashlib.sha256(b"offline").hexdigest(),
+                          checked_at=int(time.time()) - 5, expires_at=int(time.time()) + 600)
+        self.runtime.approval.touch(mode=0o600)
+        self.runtime.approval.write_text(json.dumps(self.proof))
+        self.binary = self.root / "dummy-binary"
+        self.binary.write_text("offline")
+        self.calls = []
+        which = patch("gateforge.adapters.go_runtime.shutil.which", return_value=str(self.binary))
+        which.start()
+        self.addCleanup(which.stop)
+        mock = patch.object(GoRuntime, "_run", autospec=True, side_effect=self.respond)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def freeze(self):
+        return build_frozen_routing_snapshot(models_cfg=self.models, profile=self.profile, track="standard")
+
+    def respond(self, runtime, args, home, env, cwd, timeout):
+        from gateforge.adapters.process_utils import ProcessResult
+        from test_execution_identity import history
+        self.calls.append((args, cwd, env))
+        self.assertEqual(Path(env["OPENCODE_DB"]), self.runtime.db)
+        self.assertIn("--standalone", args)
+        self.assertNotIn("--auto", args)
+        self.assertNotIn("GF_PRIVATE_MARKER", env)
+        (home / "ready").touch()
+        if args[1] == "run":
+            (home / "primary").touch()
+            step, page = history()
+            for item in step:
+                if item["type"] == "text":
+                    item["part"]["text"] = "OK"
+            return ProcessResult(0, "\n".join(map(json.dumps, step[3:])), "")
+        if "session.message.list" in args:
+            row = history()[1]["data"][-1]
+            row["credentialID"] = "private-credential"
+            row["content"][0]["text"] = "OK"
+            return ProcessResult(0, json.dumps({"data": [row], "cursor": {}}), "")
+        data = self.auth if args[1] == "auth" else self.usage if "experimental.usage.limits" in args else self.catalog
+        return ProcessResult(0, json.dumps(data), "")
+
+    def test_ac10_11_12_13_14_15_16_86_reject_before_effects(self):
+        import copy
+        self.configure()
+        cases = [
+            ([], self.usage, self.catalog, self.proof),
+            ([{"id":"opencode","connections":[dict(type="credential",method="key")]}], self.usage, self.catalog, self.proof),
+            (self.auth, {"data":dict(self.usage["data"], workspace={"id":"other"})}, self.catalog, self.proof),
+            (self.auth, {"data":{}}, self.catalog, self.proof),
+            (self.auth, {"data":{"workspace":{"id":"private-workspace"}}}, self.catalog, self.proof),
+            (self.auth, self.usage, {"data":[dict(self.catalog["data"][0], variants={"low":{}})]}, self.proof),
+            (self.auth, self.usage, {"data":[dict(self.catalog["data"][0], providerID="opencode")]}, self.proof),
+            (self.auth, self.usage, self.catalog, dict(self.proof, use_balance=True)),
+            (self.auth, self.usage, self.catalog, dict(self.proof, auto_purchase=True)),
+            (self.auth, self.usage, self.catalog, dict(self.proof, expires_at=0)),
+            (self.auth, self.usage, self.catalog, {}),
+        ]
+        for k in ("rolling", "weekly", "monthly"):
+            usage = copy.deepcopy(self.usage)
+            usage["data"]["go"][k]["percent"] = 100
+            cases.append((self.auth, usage, self.catalog, self.proof))
+        for n, (self.auth, self.usage, self.catalog, proof) in enumerate(cases):
+            self.runtime.approval.write_text(json.dumps(proof))
+            with self.subTest(case=n), self.assertRaises(RoutingPolicyError):
+                self.runtime.preflight()
+        self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
+
+    def test_ac17_static_doctor_and_preview_no_dynamic_calls(self):
+        from gateforge.ops.doctor import run_doctor
+        from gateforge.cli import compute_dry_run_plan
+        self.configure()
+        run_doctor(project_id="proj-drive", config_root=self.cfg)
+        compute_dry_run_plan(project_id="proj-drive", goal="offline", config_root=self.cfg)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.state.exists())
+
+    def test_ac29_33_35_runtime_and_single_probe_only_synthetic(self):
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        args = dict(project_id="proj-drive", config_root=self.cfg, state_root=self.state, slot_name="slot:coder")
+        with patch.dict(os.environ, {"GF_PRIVATE_MARKER":"private-value"}):
+            report = runtime_report(**args)
+            self.assertTrue(report["ok"], report)
+            self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
+            probe = runtime_report(**args, probe=True)
+        self.assertTrue(probe["ok"], probe)
+        self.assertFalse(runtime_report(**args, probe=True)["ok"])
+        call, = [(a, cwd, env) for a, cwd, env in self.calls if a[1] == "run"]
+        self.assertEqual(call[0][-1], "Reply with OK only.")
+        self.assertEqual(call[1], Path(call[2]["HOME"]))
+        self.assertEqual(call[2]["GF_MODE"], "probe")
+        for marker in ("private-value", "private-workspace", "private-credential", str(self.repo)):
+            self.assertNotIn(marker, json.dumps([report,probe]))
+
+    def test_ac32_73_74_76_85_runtime_changes_before_dispatch(self):
+        self.configure()
+        self.runtime.preflight()
+        def blocked():
+            with self.assertRaises(RuntimeError):
+                self.runtime.invoke(prompt="private-input", cwd=self.repo, model=self.slot["model"], effort="high")
+            self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
+        self.auth[0]["connections"][0]["id"] = "changed"
+        blocked()
+        self.auth[0]["connections"][0]["id"] = "private-credential"
+        self.usage["data"]["go"]["weekly"]["limited"] = True
+        blocked()
+        self.usage["data"]["go"]["weekly"]["limited"] = False
+        self.profile["allowed_providers"].remove("opencode")
+        self.save()
+        blocked()
+        self.profile["allowed_providers"].append("opencode")
+        self.save()
+        self.binary.write_text("different")
+        blocked()
+        self.binary.write_text("offline")
+        (self.repo / "opencode.json").write_text("{}")
+        blocked()
+
+    def test_ac75_frozen_permission_billing_and_substitution(self):
+        self.configure()
+        self.assertEqual(self.route["schema_version"], "routing_snapshot.v2")
+        self.assertFalse(self.policy["billing_policy"]["allow_paid_fallback"])
+        self.assertFalse(self.policy["execution_policy"]["allow_model_substitution"])
+        self.assertEqual(self.policy["permission_profile"], "restricted_implementation")
+        self.slot["subscription_policy"]["max_in_flight"] = 9
+        self.assertEqual(self.policy["subscription_policy"]["max_in_flight"], 1)
+        self.slot["fallback_pool"] = "primary_coder"
+        with self.assertRaises(RoutingPolicyError):
+            self.freeze()
+
+    def test_ac83_84_same_workspace_shared_dispatch_claim(self):
+        from gateforge.core.store import ControlPlaneStore
+        from gateforge.core.fsm import TransitionError
+        from gateforge.core.model_invocation import Attempt
+        from gateforge.ops.execution import guard_tx
+        self.configure()
+        store = ControlPlaneStore(self.state / "state.db")
+        def prepared(project):
+            self.policy["pool"] = project
+            run = store.create_run(run_id=project, project_id=project, repo_id="local:"+project,
+                                   phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=self.route)
+            return Attempt.prepare(store, run, "slot:coder", {}, lambda conn: guard_tx(conn, run, "IMPLEMENT"))
+        one, two = prepared("first"), prepared("second")
+        one.advance("PREPARED","DISPATCHED")
+        with self.assertRaises(TransitionError):
+            two.advance("PREPARED","DISPATCHED")
+        one.advance("DISPATCHED","UNKNOWN")
+        with self.assertRaises(TransitionError):
+            two.advance("PREPARED","DISPATCHED")
+        self.assertEqual(two.read()[0], "PREPARED")
+
+    def test_ac34_unsupported_isolation_prevents_launch(self):
+        from gateforge.adapters.isolation import sandbox, IsolationError
+        with patch("sys.platform", "unsupported"), self.assertRaises(IsolationError):
+            sandbox(["missing"], home=self.root, work=self.repo, mode="review")
+
+    @unittest.skipUnless(sys.platform == "darwin", "native containment is macOS only")
+    def test_ac30_31_real_sandbox_denies_writes_and_private_sibling(self):
+        import subprocess
+        from gateforge.adapters.isolation import sandbox, clean_env
+        home = self.root / "home"
+        home.mkdir()
+        sibling = self.root / "private"
+        sibling.write_text("offline\n")
+        for mode in ("review", "implement", "check"):
+            args = ["/bin/bash", "-c", 'echo changed > sample; if read line < "$1"; then echo LEAK; fi; echo done',
+                    "case", str(sibling)]
+            proc = subprocess.run(sandbox(args, home=home, work=self.repo, mode=mode), cwd=self.repo,
+                                  env=clean_env(home), capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.stdout.strip(), "done", proc.stderr)
+            self.assertEqual((self.repo/"sample").exists(), mode == "implement")
+            (self.repo/"sample").unlink(missing_ok=True)
+
+    def test_ac93_drive_checks_strip_host_environment(self):
+        from test_batch3_drive_and_crossproof import _StubCoderAdapter, _seed_scout_run
+        from gateforge.ops.drive import drive_run_pipeline
+        self.models["slots"]["slot:coder"] = dict(pool="primary_coder", model="gpt-coder", effort="high")
+        self.save()
+        _seed_scout_run(state_root=self.state, models_cfg=self.models, profile=self.profile, run_id="checks")
+        with patch.dict(os.environ, {"GF_PRIVATE_MARKER":"inherited"}):
+            result = drive_run_pipeline(run_id="checks", state_root=self.state, config_root=self.cfg, until="implement",
+                                        coder_adapter_override=_StubCoderAdapter(),
+                                        local_check_commands=['test -z "$GF_PRIVATE_MARKER"'])
+        self.assertTrue(result["ok"], result)
+
+    def test_ac94_95_external_inference_needs_separate_authority(self):
+        from gateforge.ops.discuss import build_rfc_with_verifier
+        from gateforge.adapters.crossproof import CrossproofExecutionError
+        runner = Mock()
+        build_rfc_with_verifier(topic="test", verifier="none", crossproof_runner=runner)
+        with self.assertRaises(CrossproofExecutionError):
+            build_rfc_with_verifier(topic="test", verifier="crossproof", crossproof_runner=runner)
+        runner.assert_not_called()
+
+    def test_bound_coder_through_real_ledger(self):
+        from gateforge.core.store import ControlPlaneStore
+        self.configure()
+        result = run_delivery_pipeline(project_id="proj-drive", repo_key="main", goal="offline",
+                                       config_root=self.cfg, state_root=self.state)
+        self.assertTrue(result["ok"], result)
+        evidence, = ControlPlaneStore(self.state / "state.db").list_receipts(result["run_id"], "model_verification")
+        self.assertEqual(evidence["payload"]["runtime"]["account_ref"], self.policy["subscription_policy"]["account_ref"])
+        self.assertEqual(evidence["payload"]["runtime"]["mode"], "implement")
+        self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), 1)
+
+    def test_bound_review_uses_only_read_tools(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        self.configure()
+        self.models["slots"]["slot:auditor"] = dict(self.slot)
+        self.save()
+        slot = self.freeze()["frozen_slots"]["slot:auditor"]
+        reviewer = GoRuntime(slot, self.cfg, "proj-drive", "slot:auditor")
+        reviewer.preflight()
+        result = reviewer.invoke(prompt="review", cwd=self.repo, model=slot["model"], effort="high", read_only=True)
+        self.assertEqual(result.stdout, "OK")
+        cmd, = [item for item in self.calls if item[0][1] == "run"]
+        rules = json.loads(cmd[2]["OPENCODE_CONFIG_CONTENT"])["permissions"]
+        self.assertEqual([r["action"] for r in rules if r["effect"] == "allow"], ["read"])
+
+    def test_ac18_bound_but_depleted_stops_before_issue(self):
+        self.configure()
+        self.usage["data"]["go"]["monthly"]["limited"] = True
+        with patch("gateforge.ops.orchestrator.claim_github_issue") as issue:
+            with self.assertRaisesRegex(RoutingPolicyError, "MONTHLY"):
+                run_delivery_pipeline(project_id="proj-drive", repo_key="main", goal="offline", gh_issue=1,
+                                       config_root=self.cfg, state_root=self.state)
+            issue.assert_not_called()
+        self.assertFalse((self.state / "worktrees").exists())
+        self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
+
+    def test_native_credential_and_tools_cannot_be_hidden_by_matching_preflight(self):
+        self.configure()
+        self.runtime.preflight()
+        args = ["binary", "api", "session.message.list"]
+        for mode, tool in (("review","write"), ("probe","read"), ("implement","shell")):
+            self.runtime.mode = mode
+            row = {"credentialID":"private-credential","content":[{"type":"tool","name":tool}]}
+            with self.assertRaisesRegex(RoutingPolicyError, "UNAUTHORIZED_NATIVE_TOOL"):
+                self.runtime._verify_native(args, json.dumps({"data":[row]}))
+            with self.assertRaisesRegex(RoutingPolicyError, "UNAUTHORIZED_STREAM_TOOL"):
+                self.runtime._verify_native(["binary","run"],json.dumps({"type":"tool_use","part":{"tool":tool}}))
+            for credential in (None, "different"):
+                with self.assertRaises(RoutingPolicyError):
+                    self.runtime._verify_native(args,json.dumps({"data":[dict(row,content=[],credentialID=credential)]}))
+
+    def test_ac35_go_error_never_persists_raw_output(self):
+        from gateforge.adapters.process_utils import ProcessResult
+        self.configure()
+        original = self.respond
+        marker = "offline private error canary"
+        def fail(runtime, args, home, env, cwd, timeout):
+            if args[1] == "run":
+                (home / "primary").touch()
+                return ProcessResult(1, marker, marker)
+            return original(runtime, args, home, env, cwd, timeout)
+        from gateforge.adapters.go_runtime import GoRuntime
+        GoRuntime._run.side_effect = fail
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from gateforge.cli import main
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            rc = main(["--config-root", str(self.cfg), "--state-root", str(self.state), "run", "--project",
+                       "proj-drive", "--goal", "offline", "--execute"])
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn(marker, output.getvalue())
+        db = self.state / "state.db"
+        self.assertTrue(db.exists())
+        for path in self.state.glob("state.db*"):
+            self.assertNotIn(marker.encode(), path.read_bytes())
+
+    def test_strict_check_requires_platform_containment(self):
+        from gateforge.adapters.isolation import IsolationError
+        from gateforge.verification.pre_handoff import run_local_checks
+        with patch("sys.platform", "other"), patch("subprocess.run") as launch:
+            with self.assertRaises(IsolationError):
+                run_local_checks(commands=["true"], cwd=self.repo, cas=Mock(), require_isolation=True)
+            launch.assert_not_called()
+
+    def test_request_hook_expiry_limits_and_one_probe(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("optional offline JavaScript hook harness requires Node")
+        self.configure()
+        self.runtime.mode = "probe"
+        home = self.root / "hook"
+        home.mkdir()
+        env = self.runtime._environment(home, home)
+        self.runtime._inspect(home, env, home)
+        code = """
+import plugin from './guard/index.js'
+const hooks = {}
+const ctx = {
+  session:{hook:(k,fn)=>{hooks[k]=fn}},
+  integration:{list:()=>({data:JSON.parse(process.env.AUTH_FIXTURE)})},
+  experimental:{usage:{limits:()=>JSON.parse(process.env.USAGE_FIXTURE)}}
+}
+await plugin.setup(ctx)
+const e = {kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+await hooks['model.request'](e)
+if (process.env.REPEAT) await hooks['model.request'](e)
+"""
+        (home / "package.json").write_text('{"type":"module"}')
+        env.update(AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage))
+        for overrides, expected in [({}, 0), ({"REPEAT": "yes"}, 76), ({"GF_EXPIRY":"1"},76),
+                                    ({"GF_ACCOUNT":"wrong"},76), ({"GF_MIN_REMAINING":"90"},76),
+                                    ({"GF_PROOF_HASH":"wrong"},76), ({"USAGE_FIXTURE":"{}"},76)]:
+            with self.subTest(overrides=list(overrides)):
+                (home / "primary").unlink(missing_ok=True)
+                p = subprocess.run([node,"--input-type=module","-e",code], cwd=home, env={**env,**overrides},
+                                   capture_output=True,timeout=10)
+                self.assertEqual(p.returncode, expected, p.stderr[:160])

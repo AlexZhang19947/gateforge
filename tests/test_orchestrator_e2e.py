@@ -419,12 +419,17 @@ class TestOrchestratorE2E(unittest.TestCase):
                         store.update_run_cas(stage, 1, status="WAITING_HUMAN")
                     original(*args, **kwargs)
 
-                with patch.object(orchestrator, "_commit_worktree_changes", interrupt):
+                def simulate_dirty_check(**kw):
+                    (kw["cwd"] / "app/service.py").write_text("changed after commit")
+                    return []
+
+                with patch.object(orchestrator, "_commit_worktree_changes", interrupt), \
+                     patch.object(orchestrator, "run_local_checks", simulate_dirty_check):
                     with self.assertRaises((orchestrator.OrchestratorGitError, TransitionError)):
                         run_delivery_pipeline(
                             project_id="demo-app", repo_key="backend", state_root=self.state_root, config_root=self.cfg_root,
                             goal="drift check", run_id=stage, adapter_override=MockCoderAdapter(),
-                            local_check_commands=["echo changed >> app/service.py"])
+                            local_check_commands=[])
                 store = ControlPlaneStore(self.state_root / "state.db")
                 self.assertFalse(store.get_contracts(stage, "execution_handoff.v1"))
                 self.assertTrue(_git(wt, "status", "--porcelain"))

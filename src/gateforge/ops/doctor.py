@@ -79,3 +79,69 @@ def run_doctor(
             ok = False
 
     return {"ok": ok, "checks": checks}
+
+
+def runtime_report(*, project_id, config_root, state_root, slot_name, probe=False):
+    """The default doctor never reaches this entry point."""
+    from gateforge.adapters.go_runtime import GoRuntime
+    from gateforge.adapters.isolation import IsolationError
+    from gateforge.routing.policy import RoutingPolicyError, build_frozen_routing_snapshot
+    from gateforge.routing.quota import check_capacity
+    from gateforge.core.fsm import TransitionError
+
+    report = {"ok": False, "mode": "probe" if probe else "runtime", "slot": slot_name,
+              "inference": "NOT_STARTED"}
+    try:
+        if not project_id:
+            raise RoutingPolicyError("PROJECT_REQUIRED")
+        profile = load_project_profile(project_id, config_root=config_root)
+        route = build_frozen_routing_snapshot(models_cfg=load_models_config(config_root), profile=profile,
+                                              track="standard")
+        slot = route["frozen_slots"].get(slot_name, {})
+        if slot.get("provider_id") != "opencode-go":
+            raise RoutingPolicyError("UNSUPPORTED: Go runtime slot required")
+        runtime = GoRuntime(slot, config_root, project_id, slot_name, probe=probe)
+        report["runtime"] = runtime.preflight()
+        check_capacity(state_root, slot["subscription_policy"])
+        if probe:
+            _probe(runtime, state_root, route, report)
+        report["ok"] = True
+    except (RoutingPolicyError, IsolationError, TransitionError) as exc:
+        report["reason"] = str(exc)
+    except Exception as exc:
+        report["reason"] = type(exc).__name__
+    return report
+
+
+def _probe(runtime, state_root, route, report):
+    """One fixed prompt per operator attestation. No project paths, tools or recovery dispatch."""
+    import sqlite3
+    from gateforge.core.model_invocation import Attempt
+    from gateforge.core.store import ControlPlaneStore
+    from gateforge.ops.execution import guard_tx
+    from gateforge.routing.identity import verify_invocation
+    from gateforge.routing.policy import RoutingPolicyError
+
+    store = ControlPlaneStore(state_root / "state.db")
+    rid = "probe_" + runtime.identity
+    report["run_id"] = rid
+    try:
+        run = store.create_run(run_id=rid, project_id=runtime.project, repo_id="synthetic:probe",
+                               phase="IMPLEMENT", status="RUNNING", track="standard", routing_snapshot=route)
+    except sqlite3.IntegrityError:
+        raise RoutingPolicyError("PROBE_ALREADY_REGISTERED") from None
+    attempt = Attempt.prepare(store, run, runtime.role, {"binding": runtime.identity},
+                              lambda conn: guard_tx(conn, run, "IMPLEMENT"))
+    report["inference"] = "UNKNOWN"
+    result = attempt.dispatch(lambda: runtime.invoke(prompt="Reply with OK only.", cwd=None,
+                              model=runtime.slot["model"], effort=runtime.slot["effort"], timeout_seconds=90))
+    proof = verify_invocation(runtime.slot, result, role=runtime.role, track="standard")
+    if (not proof["verified"] or not proof["completed"] or result.exit_reason != "completed"
+            or result.stdout.strip() != "OK" or len(result.native_steps) != 1):
+        attempt.advance("DISPATCHED", "UNKNOWN")
+        raise RoutingPolicyError("PROBE_UNVERIFIED")
+    attempt.advance("DISPATCHED", "RESULT", verification=proof)
+    store.update_run_cas(rid, run["owner_epoch"], expected_phase="IMPLEMENT",
+                         pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
+                         status="COMPLETED", require_no_blocking_wal=True)
+    report.update(inference="VERIFIED", steps=1, billing="UNKNOWN", usage=result.usage)

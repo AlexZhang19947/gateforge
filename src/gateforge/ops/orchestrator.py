@@ -13,6 +13,8 @@ from typing import Any, Callable
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.codex_cli import CodexCliAdapter
 from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
+from gateforge.adapters.go_runtime import GoRuntime
+from gateforge.routing.quota import check_capacity
 from gateforge.adapters.orca_host import OrcaHostAdapter
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core import model_invocation as models
@@ -41,6 +43,7 @@ from gateforge.verification.pre_handoff import (
     LocalCheckResult,
     build_control_plane_handoff,
     run_local_checks,
+    validate_local_checks,
 )
 
 
@@ -89,9 +92,28 @@ def create_isolated_worktree(
 def select_adapter_for_slot(slot_cfg: dict[str, Any]) -> Any:
     """Select an execution adapter from a frozen slot config (engine / pool / provider)."""
     adapter = resolve_adapter(slot_cfg)
+    if slot_cfg.get("model", "").startswith("opencode-go/"):
+        raise RoutingPolicyError("GO_BINDING_REQUIRED")
     if any(k in slot_cfg for k in UNSUPPORTED_POLICIES):
         raise RoutingPolicyError("UNSUPPORTED: runtime policy enforcement is not available")
     return {"codex_cli": CodexCliAdapter, "opencode_cli": OpenCodeCliAdapter, "orca_host": OrcaHostAdapter}[adapter]()
+
+
+def delivery_adapter(slot, cfg_root, state_root, project, role, override=None):
+    if slot.get("subscription_policy"):
+        if override is not None:
+            raise RoutingPolicyError("Cannot override a subscription-bound adapter")
+        adapter = GoRuntime(slot, cfg_root, project, role)
+        adapter.preflight()
+        check_capacity(state_root, slot["subscription_policy"])
+        return adapter
+    if override is not None:
+        return override
+    return select_adapter_for_slot(slot)
+
+
+def runtime_evidence(adapter):
+    return adapter.report if isinstance(adapter, GoRuntime) else {}
 
 
 DEFAULT_TRACK_TIMEOUT_SECONDS: dict[str, float] = {
@@ -249,12 +271,12 @@ def _coder_prompt(run, goal):
             "Modify files only inside the current working directory. Do NOT push, open PRs, or call external APIs.")
 
 
-def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, check=None):
+def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, check=None):
     def guard(conn):
         execution.guard_tx(conn, run, "IMPLEMENT")
         if check:
             check(conn)
-    inputs = {"prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
+    inputs = {"runtime_binding": runtime_evidence(adapter).get("binding"), "prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
               "checks": execution.digest(commands), "profile": execution.digest(profile)}
     return models.Attempt.prepare(store, run, "slot:coder", inputs, guard)
 
@@ -462,6 +484,14 @@ def run_delivery_pipeline(
     expected = list(expected_paths or [])
     high_risk_paths = list(profile.get("high_risk_paths") or [])
 
+    profile_verification = profile.get("verification") or {}
+    repo_verification = repo_cfg.get("verification") or {}
+    commands = (list(local_check_commands) if local_check_commands is not None else
+                list(repo_verification.get("l1_commands") or profile_verification.get("l1_commands") or []))
+
+    error = validate_local_checks(commands)
+    if error:
+        raise ValueError(error)
     track = determine_initial_track(
         tier=tier,
         risk=risk,
@@ -470,8 +500,8 @@ def run_delivery_pipeline(
     )
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
 
-    if adapter_override is None:
-        select_adapter_for_slot(routing["frozen_slots"].get("slot:coder", {}))
+    adapter = delivery_adapter(routing["frozen_slots"].get("slot:coder", {}), cfg_root, st_root,
+                               project_id, "slot:coder", adapter_override)
 
     resolved_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
     branch_name = f"gateforge/{resolved_run_id}"
@@ -562,21 +592,15 @@ def run_delivery_pipeline(
         )
 
     slot_cfg = dict(coder_slot)
-    adapter = adapter_override if adapter_override is not None else select_adapter_for_slot(slot_cfg)
     declared_model = str(slot_cfg.get("model", ""))
     effort = str(slot_cfg.get("effort", "medium"))
     prompt = _coder_prompt(run, task_contract["objective"])
-    profile_verification = profile.get("verification") or {}
-    repo_verification = repo_cfg.get("verification") or {}
-    commands = (list(local_check_commands) if local_check_commands is not None else
-                list(repo_verification.get("l1_commands") or profile_verification.get("l1_commands") or []))
-
     effective_timeout = resolve_executor_timeout_seconds(track, timeout_seconds)
     pool_switch_record: dict[str, Any] | None = None
 
     while True:
         _check_tree(worktree_path, branch_name, base_sha)
-        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile)
+        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter)
         invocation_id = attempt.attempt_id
         execution.guard(store, run, "IMPLEMENT")
         invocation_error: str | None = None
@@ -615,7 +639,7 @@ def run_delivery_pipeline(
             }
 
         verification_payload.update(
-            invocation_id=invocation_id, request_digest=execution.digest(prompt),
+            runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
             owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
             input_head=base_sha, round=int(run["round"]) + 1,
         )
@@ -791,6 +815,7 @@ def run_delivery_pipeline(
         commands=commands,
         cwd=worktree_path,
         cas=cas,
+        require_isolation=bool(slot_cfg.get("subscription_policy")),
     )
 
     round_num = max(1, int(run.get("round") or 0) + 1)

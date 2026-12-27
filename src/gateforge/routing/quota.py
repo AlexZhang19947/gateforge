@@ -103,3 +103,35 @@ class QuotaManager:
         if data["status"] == "cooling_down" and data["cooldown_until_mono"] is not None and now >= data["cooldown_until_mono"]:
             data["status"] = "healthy"
         return data
+
+
+def require_capacity(conn, policy: dict) -> None:
+    """Run inside the dispatch transaction. Aliases and projects share one workspace allowance."""
+    import json
+    from gateforge.core.fsm import TransitionError
+
+    if not policy:
+        return
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_invocations'").fetchone():
+        return
+    cap = policy["max_in_flight"]
+    active = 0
+    for state, checkpoint in conn.execute(
+        "SELECT state, checkpoint FROM model_invocations WHERE state IN ('DISPATCHED','UNKNOWN')"
+    ):
+        scope = json.loads(checkpoint).get("allowance")
+        if not scope or scope["workspace_ref"] != policy["workspace_ref"]:
+            continue
+        if state == "UNKNOWN":
+            raise TransitionError("GO_ALLOWANCE_UNRESOLVED")
+        active += 1
+        cap = min(cap, scope["max_in_flight"])
+    if active >= cap:
+        raise TransitionError("GO_CONCURRENCY_LIMIT")
+
+
+def check_capacity(state_root, policy: dict) -> None:
+    path = state_root / "state.db"
+    if path.is_file():
+        with closing(ControlPlaneStore(path, read_only=True)._connect()) as conn:
+            require_capacity(conn, policy)

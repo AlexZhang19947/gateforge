@@ -149,6 +149,15 @@ class Attempt:
         if row["state"] != expected:
             raise TransitionError("Stale invocation checkpoint: " + row["state"])
         payload = json.loads(row["checkpoint"])
+        if state == "DISPATCHED":
+            from gateforge.routing.quota import require_capacity
+            route = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+            role = conn.execute("SELECT role FROM model_invocations WHERE attempt_id=?", (self.attempt_id,)).fetchone()
+            slot = json.loads(route[0]).get("frozen_slots", {}).get(role[0], {})
+            policy = slot.get("subscription_policy")
+            if policy:
+                require_capacity(conn, policy)
+                fields["allowance"] = {k: policy[k] for k in ("workspace_ref", "max_in_flight")}
         if payload.keys() & fields.keys():
             raise TransitionError("Cannot overwrite model evidence")
         payload.update(redact_obj(fields))

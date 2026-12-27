@@ -126,6 +126,7 @@ def run_in_process_group(
     cwd: str | None = None,
     timeout_seconds: float = 600.0,
     env: dict[str, str] | None = None,
+    input_text: str | None = None,
 ) -> ProcessResult:
     """Run a command in its own process group (POSIX) or subprocess (Windows) and reap on wall-clock timeout.
 
@@ -139,6 +140,7 @@ def run_in_process_group(
     popen_kwargs: dict[str, Any] = {
         "cwd": cwd,
         "env": env,
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
@@ -147,7 +149,7 @@ def run_in_process_group(
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
-        out, err = proc.communicate(timeout=timeout_seconds)
+        out, err = proc.communicate(input=input_text, timeout=timeout_seconds)
         exit_code = int(proc.returncode if proc.returncode is not None else -1)
         pg_terminated = (not _is_process_group_alive(proc.pid)) if hasattr(os, "killpg") else (proc.poll() is not None)
         receipt = {

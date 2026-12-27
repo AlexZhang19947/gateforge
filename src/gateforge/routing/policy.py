@@ -6,6 +6,7 @@ import copy
 import json
 from dataclasses import dataclass
 from typing import Any
+import re
 
 from gateforge.routing.identity import resolve_adapter
 from gateforge.core.redactor import redact_obj
@@ -52,6 +53,49 @@ class ModelVerificationResult:
     declared_model: str
     actual_model: str | None
     reason: str
+
+
+def freeze_go_policy(slot, pool, spec, role):
+    """Compile the only supported strict billing contract. Never accept an implicit fallback."""
+    raw = {}
+    for field in UNSUPPORTED_POLICIES:
+        if field in spec and field in pool and pool[field] != spec[field]:
+            raise RoutingPolicyError(f"Conflicting pool and slot {field}")
+        if field in pool or field in spec:
+            raw[field] = copy.deepcopy(spec.get(field, pool.get(field)))
+    if not raw:
+        return
+    if slot.get("provider_id") != "opencode-go" or role not in ("slot:coder", "slot:auditor"):
+        raise RoutingPolicyError("UNSUPPORTED: explicit policies require a primary OpenCode Go slot")
+    sub = raw.get("subscription_policy")
+    required = {"workspace_ref", "account_ref", "runtime_id"}
+    optional = {"max_in_flight", "min_remaining_pct", "required_provider", "allow_paid_fallback", "billing_mode"}
+    if not isinstance(sub, dict) or not required <= sub.keys() or sub.keys() - required - optional:
+        raise RoutingPolicyError("Incomplete or unsupported subscription policy")
+    if (not all(isinstance(sub[k], str) and re.fullmatch("[a-f0-9]{64}", sub[k])
+                for k in ("account_ref", "workspace_ref"))
+            or not isinstance(sub["runtime_id"], str) or not re.fullmatch("[a-z0-9_-]{1,64}", sub["runtime_id"])
+            or sub.get("required_provider", "opencode-go") != "opencode-go"
+            or sub.get("allow_paid_fallback", False) is not False
+            or sub.get("billing_mode", "subscription_only") != "subscription_only"):
+        raise RoutingPolicyError("Invalid Go identity or billing policy")
+    sub.setdefault("max_in_flight", 1)
+    sub.setdefault("min_remaining_pct", 1)
+    if (type(sub["max_in_flight"]) is not int or not 1 <= sub["max_in_flight"] <= 32
+            or type(sub["min_remaining_pct"]) is not int or not 1 <= sub["min_remaining_pct"] <= 100):
+        raise RoutingPolicyError("Invalid concurrency or remaining allowance")
+    fixed = {
+        "billing_policy": {"mode": "subscription_only", "allow_paid_fallback": False},
+        "execution_policy": {"allow_model_substitution": False, "allow_auxiliary_models": False,
+                             "allow_automatic_retry": False},
+        "permission_profile": "restricted_implementation" if role == "slot:coder" else "read_only",
+        "identity_policy": {"minimum_evidence": "native_message", "require_exact_provider": True,
+                            "require_exact_model": True, "require_exact_variant": True},
+    }
+    for key, expected in fixed.items():
+        if key in raw and json.dumps(raw[key], sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise RoutingPolicyError(f"UNSUPPORTED: cannot enforce {key}")
+    slot.update(fixed, subscription_policy=sub)
 
 
 def _resolve_pool_slot(
@@ -106,9 +150,7 @@ def _resolve_pool_slot(
     if slot.get("adapter") == "opencode_cli":
         slot["provider_id"], slot["model_id"] = model.split("#", 1)[0].split("/", 1)
         slot["variant"] = effort
-    for field in UNSUPPORTED_POLICIES:
-        if field in pool or field in spec:
-            raise RoutingPolicyError(f"UNSUPPORTED: cannot enforce {field}")
+    freeze_go_policy(slot, pool, spec, slot_name)
     return slot
 
 
@@ -182,12 +224,14 @@ def build_frozen_routing_snapshot(
                     project_id=project_id,
                 )
             )
+        if frozen_fallbacks and primary.get("subscription_policy"):
+            raise RoutingPolicyError("Subscription-only slots cannot switch pools")
         if frozen_fallbacks:
             primary["fallback_pools"] = frozen_fallbacks
         resolved[slot_name] = primary
 
     return {
-        "schema_version": "routing_snapshot.v1",
+        "schema_version": "routing_snapshot.v2" if any(s.get("subscription_policy") for s in resolved.values()) else "routing_snapshot.v1",
         "track": track,
         "frozen_slots": resolved,
         "switch_history": [],

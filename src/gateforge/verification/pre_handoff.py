@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import re
+import sys
+import tempfile
 import subprocess
+from gateforge.adapters.isolation import sandbox, clean_env
+from gateforge.core.redactor import redact_text
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,25 +27,43 @@ class LocalCheckResult:
     stdout_cas_sha256: str
 
 
+_FORBIDDEN_EXTERNAL_WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\bgh\b[^;&|]*\b(pr|issue|release)\s+(create|merge|close|edit|comment)\b"),
+    re.compile(r"(?i)\bgh\b[^;&|]*\bapi\b[^;&|]*((-X|--method)[\s=]+(POST|PUT|PATCH|DELETE)\b|(\s|^)(-[fF]|--field|--raw-field|--input)\b)"),
+    re.compile(r"(?i)\bgit\b[^;&|]*\bpush\b"),
+    re.compile(r"(?i)\bgit\b[^;&|]*\bremote\s+set-url\b"),
+)
+
+
+def validate_local_checks(commands: list[str]) -> str | None:
+    """Reject local check commands that attempt forbidden external writes during batch-3 drive."""
+    for cmd in commands:
+        for pat in _FORBIDDEN_EXTERNAL_WRITE_PATTERNS:
+            if pat.search(cmd):
+                return f"FORBIDDEN_EXTERNAL_WRITE_COMMAND: {redact_text(cmd)}"
+    return None
+
+
 def run_local_checks(
     *,
     commands: list[str],
     cwd: Path,
     cas: RedactedCAS,
     timeout_seconds: float = 300.0,
-    env: dict[str, str] | None = None,
+    require_isolation: bool = False,
 ) -> list[LocalCheckResult]:
+    error = validate_local_checks(commands)
+    if error:
+        raise ValueError(error)
     results: list[LocalCheckResult] = []
     for cmd in commands:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=str(cwd),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
+        with tempfile.TemporaryDirectory(prefix="gf-check-home-") as tmp:
+            home = Path(tmp)
+            argv = ["/bin/sh", "-c", cmd]
+            if sys.platform == "darwin" or require_isolation:
+                argv = sandbox(argv, home=home, work=cwd, mode="check")
+            proc = subprocess.run(argv, cwd=str(cwd), env=clean_env(home), stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=timeout_seconds)
         combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         digest = cas.put_text(combined)
         results.append(LocalCheckResult(cmd=cmd, returncode=proc.returncode, stdout_cas_sha256=digest))
@@ -93,6 +116,7 @@ def build_control_plane_handoff(
         "scope_expanded": scope_expanded,
         "secret_scan_ok": secret_ok,
         "verification_mode": verification_mode,
+        "local_check_isolation": ("macos_sandbox" if sys.platform == "darwin" else "env_only") if local_checks else "not_run",
         "test_tampering_warnings": tamper_warnings,
         "local_checks": [
             {"cmd": c.cmd, "returncode": c.returncode, "stdout_cas_sha256": c.stdout_cas_sha256}

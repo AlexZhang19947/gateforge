@@ -495,6 +495,7 @@ def parse_crossproof_decide_output(
 def run_crossproof_decide(
     *,
     question: str,
+    external_authorization: str | None = None,
     cwd: str | Path | None = None,
     must: Sequence[str] = (),
     forbid: Sequence[str] = (),
@@ -526,6 +527,8 @@ def run_crossproof_decide(
                 f"Crossproof CLI is unavailable ({avail.reason}); install `crossproof` or pass --verifier none"
             )
         resolved_exe = avail.resolved_path
+    if not isinstance(external_authorization, str) or not external_authorization.strip():
+        raise CrossproofExecutionError("External model call requires separate authorization and billing")
 
     cmd = build_crossproof_decide_command(
         executable=resolved_exe,

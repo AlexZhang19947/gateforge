@@ -24,9 +24,6 @@ Strict safety invariants:
 from __future__ import annotations
 
 import json
-import os
-import re
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -67,6 +64,7 @@ from gateforge.ops.merge_gate import (
     execute_serial_merge,
 )
 from gateforge.ops import execution
+from gateforge.verification.pre_handoff import validate_local_checks
 from gateforge.core import model_invocation as models
 from gateforge.ops.orchestrator import (
     _check_tree,
@@ -80,7 +78,8 @@ from gateforge.ops.orchestrator import (
     _list_worktree_partial_changes,
     create_isolated_worktree,
     resolve_executor_timeout_seconds,
-    select_adapter_for_slot,
+    delivery_adapter,
+    runtime_evidence,
 )
 from gateforge.ops.verify_and_pr import (
     _extract_pr_number,
@@ -152,46 +151,6 @@ DEFAULT_MAX_STEPS = 12
 HARD_MAX_STEPS = 50
 DEFAULT_DRIVER_LEASE_TTL_SECONDS = 3600.0
 
-_EXTERNAL_CREDENTIAL_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-        "GH_CONFIG_DIR",
-        "GITLAB_TOKEN",
-        "LINEAR_API_KEY",
-        "SLACK_BOT_TOKEN",
-        "SLACK_TOKEN",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_PROFILE",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "NPM_TOKEN",
-        "PYPI_API_TOKEN",
-        "TWINE_PASSWORD",
-        "DOCKER_PASSWORD",
-        "DOCKER_CONFIG",
-        "KUBECONFIG",
-        "SSH_AUTH_SOCK",
-        "SSH_AGENT_PID",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "NETRC",
-    }
-)
-
-_CREDENTIAL_KEY_RE = re.compile(r"(?i)(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL)")
-
-_FORBIDDEN_EXTERNAL_WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\bgh\b[^;&|]*\b(pr|issue|release)\s+(create|merge|close|edit|comment)\b"),
-    re.compile(r"(?i)\bgh\b[^;&|]*\bapi\b[^;&|]*((-X|--method)[\s=]+(POST|PUT|PATCH|DELETE)\b|(\s|^)(-[fF]|--field|--raw-field|--input)\b)"),
-    re.compile(r"(?i)\bgit\b[^;&|]*\bpush\b"),
-    re.compile(r"(?i)\bgit\b[^;&|]*\bremote\s+set-url\b"),
-)
-
-
 def normalize_drive_until(until: str | None) -> str:
     """Validate and normalize `--until`; forbids direct progression to `closed` or unknown targets."""
     value = str(until if until is not None else "verify").strip().lower()
@@ -202,25 +161,6 @@ def normalize_drive_until(until: str | None) -> str:
     return value
 
 
-def _build_isolated_check_env(isolated_home: Path) -> dict[str, str]:
-    """Strip external-write credentials, git config overrides, redirect HOME/XDG, and disable auth prompts."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in _EXTERNAL_CREDENTIAL_ENV_KEYS
-        and not _CREDENTIAL_KEY_RE.search(k)
-        and not k.upper().startswith("GIT_CONFIG_")
-    }
-    env["HOME"] = str(isolated_home)
-    env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
-    env["GH_CONFIG_DIR"] = str(isolated_home / ".config" / "gh")
-    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GH_PROMPT_DISABLED"] = "1"
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return env
-
-
 def _validate_string_list_policy(profile: dict[str, Any], key: str) -> tuple[list[str] | None, str | None]:
     """Strictly validate a security path list field in profile (reject None, str, or non-str elements)."""
     if key not in profile:
@@ -229,15 +169,6 @@ def _validate_string_list_policy(profile: dict[str, Any], key: str) -> tuple[lis
     if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
         return None, f"INVALID_PROFILE_POLICY: {key!r} must be a list of strings, got {type(val).__name__}"
     return list(val), None
-
-
-def _validate_local_check_commands(commands: list[str]) -> str | None:
-    """Reject local check commands that attempt forbidden external writes during batch-3 drive."""
-    for cmd in commands:
-        for pat in _FORBIDDEN_EXTERNAL_WRITE_PATTERNS:
-            if pat.search(cmd):
-                return f"FORBIDDEN_EXTERNAL_WRITE_COMMAND: {redact_text(cmd)}"
-    return None
 
 
 def _acquire_driver_lease(
@@ -429,6 +360,7 @@ def _execute_implement_step(
     lease_key: str,
     driver_id: str,
     state_root: Path,
+    config_root: Path,
     profile: dict[str, Any] | None,
     profile_error: str | None,
     repo_path_override: Path | None,
@@ -506,7 +438,7 @@ def _execute_implement_step(
 
     try:
         effective_timeout = resolve_executor_timeout_seconds(str(run["track"]), timeout_seconds)
-        adapter = coder_adapter_override if coder_adapter_override is not None else select_adapter_for_slot(coder_slot)
+        adapter = delivery_adapter(coder_slot, config_root, state_root, run["project_id"], "slot:coder", coder_adapter_override)
     except Exception as exc:
         return _fail_pre_handoff(f"invalid_executor_config: {exc}")
 
@@ -519,7 +451,7 @@ def _execute_implement_step(
         commands = list(local_check_commands)
     else:
         commands = list(repo_ver.get("l1_commands") or profile_ver.get("l1_commands") or [])
-    forbidden_cmd_err = _validate_local_check_commands(commands)
+    forbidden_cmd_err = validate_local_checks(commands)
     if forbidden_cmd_err is not None:
         return _fail_pre_handoff(forbidden_cmd_err, exit_reason="forbidden_command")
 
@@ -591,7 +523,7 @@ def _execute_implement_step(
         prior = store.get_contracts(run_id, "execution_handoff.v1")
         if not prior or prior[-1]["candidate"]["head_sha"] != input_head or prior[-1]["candidate"]["candidate_id"] != run["active_candidate_id"]:
             return _fail_pre_handoff("stale input candidate")
-    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, guard)
+    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, guard)
     invocation_id = attempt.attempt_id
     state, data = attempt.read()
     if state == "PREPARED":
@@ -602,7 +534,7 @@ def _execute_implement_step(
         ))
         execution.guard(store, run, "IMPLEMENT", guard)
         evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
-        evidence.update(invocation_id=invocation_id, request_digest=execution.digest(prompt),
+        evidence.update(runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
                         owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
                         input_head=input_head, round=int(run["round"]) + 1)
         _save_result(attempt, evidence, invocation, worktree_path, input_head)
@@ -619,9 +551,8 @@ def _execute_implement_step(
     if state != "CHECKED":
         attempt.advance("COMMITTED", "CHECKING")
         cas = RedactedCAS(Path(state_root) / "cas")
-        with tempfile.TemporaryDirectory(prefix="gf-check-home-") as iso_home:
-            local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas,
-                                            env=_build_isolated_check_env(Path(iso_home)))
+        local_checks = run_local_checks(commands=commands, cwd=worktree_path, cas=cas,
+                                        require_isolation=bool(coder_slot.get("subscription_policy")))
         round_num = max(1, int(run.get("round") or 0) + 1)
 
         # Never synthesize an automatic waiver for bugfix tasks; require explicit causal_repro or explicit waiver_reason.
@@ -1026,6 +957,7 @@ def drive_run_pipeline(
                             lease_key=lease_key,
                             driver_id=driver_id,
                             state_root=st_root,
+                            config_root=cfg_root,
                             profile=profile,
                             profile_error=profile_error,
                             repo_path_override=repo_path,
@@ -1120,6 +1052,7 @@ def drive_run_pipeline(
                             crossproof_timeout=crossproof_timeout,
                             crossproof_runner=crossproof_runner,
                             profile=profile,
+                            config_root=cfg_root,
                             auto_trace_dir=eff_auto_trace,
                         )
                         step_record["action"] = "verify"
