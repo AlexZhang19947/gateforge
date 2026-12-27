@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from gateforge.core.metering import unique_fields
-from gateforge.core.model_invocation import FENCE, TERMINAL, digest
+from gateforge.core.model_invocation import FENCE, TERMINAL, TRANSITIONS, digest
 
 
 def conflicting_runs(conn):
@@ -17,16 +17,19 @@ def conflicting_runs(conn):
     conflicts = set()
     fences = {(rid, epoch, key): state for rid, epoch, key, state in conn.execute(
         "SELECT run_id,owner_epoch,idempotency_key,state FROM wal_ops WHERE op_type=?", (FENCE,))}
-    last = {}
+    paths = {}
     for rid, epoch, kind, payload in conn.execute(
             "SELECT run_id,owner_epoch,event_type,payload_json FROM events "
             "WHERE event_type GLOB 'MODEL_*' ORDER BY event_id"):
         try:
             data = json.loads(payload, object_pairs_hook=unique_fields)
             key = (rid, epoch, data["attempt_id"], data["request_id"])
-            if last.get(key) in (*TERMINAL, "UNKNOWN"):
+            path = paths.setdefault(key, [])
+            next_state = kind[6:]
+            if next_state not in TRANSITIONS.get(path[-1] if path else "PREPARED", ()):
                 conflicts.add(rid)
-            last[key] = kind[6:]
+            else:
+                path.append(next_state)
         except (TypeError, ValueError, KeyError, RecursionError):
             conflicts.add(rid)
     rows = conn.execute(
@@ -36,12 +39,14 @@ def conflicting_runs(conn):
     for rid, epoch, aid, req, phase, role, n, candidate, state, raw, fp, repo, branch, work, route in rows:
         try:
             fence = fences.pop((rid, epoch, "model:" + aid), None)
-            event = last.pop((rid, epoch, aid, req), None)
-            if (not repo or (event != (None if state == "PREPARED" else state))
+            path = paths.pop((rid, epoch, aid, req), [])
+            if (not repo or (path[-1] if path else "PREPARED") != state
                     or fence != (None if state in TERMINAL else "MANUAL_REQUIRED")):
                 conflicts.add(rid)
             if state in TERMINAL and repo != "synthetic:probe" and not rid.startswith("probe_"):
                 continue
+            if repo == "synthetic:probe" and state == "APPLIED" and path != ["DISPATCHED", "RESULT", "APPLIED"]:
+                conflicts.add(rid)
             cfg = json.loads(route, object_pairs_hook=unique_fields)
             ck = json.loads(raw, object_pairs_hook=unique_fields)
             expected = digest([rid, phase, role, n, candidate, len(cfg.get("switch_history", []))])
@@ -56,5 +61,5 @@ def conflicting_runs(conn):
         except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
             conflicts.add(rid)
     conflicts.update(k[0] for k in fences)
-    conflicts.update(k[0] for k in last)
+    conflicts.update(k[0] for k in paths)
     return conflicts

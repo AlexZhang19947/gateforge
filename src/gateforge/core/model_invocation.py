@@ -25,6 +25,16 @@ def active_dispatch():
     return _dispatch.get()
 
 
+# Event readers and transactional writers must agree on the entire path.
+TRANSITIONS = {
+    "PREPARED": {"DISPATCHED"},
+    "DISPATCHED": {"UNKNOWN", "FAILED_CONFIRMED", "REJECTED", "RESULT"},
+    "RESULT": {"COMMITTING", "APPLIED"},
+    "COMMITTING": {"COMMITTED"},
+    "COMMITTED": {"CHECKING"},
+    "CHECKING": {"CHECKED", "REJECTED"},
+    "CHECKED": {"APPLIED", "REJECTED"},
+}
 TERMINAL = ("APPLIED", "FAILED_CONFIRMED", "REJECTED")
 UNRESOLVED = ("DISPATCHED", "UNKNOWN", "CHECKING")
 FENCE = "model_invocation_v1"
@@ -144,16 +154,7 @@ class Attempt:
             return row["state"], json.loads(row["checkpoint"])
 
     def advance_tx(self, conn, expected: str, state: str, **fields) -> None:
-        allowed = {
-            "PREPARED": {"DISPATCHED"},
-            "DISPATCHED": {"UNKNOWN", "FAILED_CONFIRMED", "REJECTED", "RESULT"},
-            "RESULT": {"COMMITTING", "APPLIED"},
-            "COMMITTING": {"COMMITTED"},
-            "COMMITTED": {"CHECKING"},
-            "CHECKING": {"CHECKED", "REJECTED"},
-            "CHECKED": {"APPLIED", "REJECTED"},
-        }
-        if state not in allowed.get(expected, set()):
+        if state not in TRANSITIONS.get(expected, ()):
             raise TransitionError("Invalid invocation transition")
         self.guard(conn)
         row = conn.execute("SELECT m.state,m.checkpoint,r.owner_epoch FROM model_invocations m JOIN runs r "

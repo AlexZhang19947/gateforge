@@ -489,3 +489,43 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(facts["status"], "AMBIGUOUS")
         self.assertEqual(facts["claim"], "PRESENT")
         self.assertEqual(facts["wakes"], 1)
+
+    def test_closed_probe_requires_complete_ordered_events(self):
+        from gateforge.core.fsm import TransitionError
+        from gateforge.ops.inspection import probe_index, inspect_invocation
+        from gateforge.ops.orchestrator import resume_run_pipeline
+        from gateforge.ops.usage import usage_report
+        from gateforge.routing.quota import check_capacity, check_unscoped_launch
+        for mutation in ("valid", "repeat", "missing", "swap"):
+            with self.subTest(mutation=mutation):
+                root = self.root / mutation
+                attempt = seed_ledger(root, "RESULT")
+                rid = attempt.run_id
+                attempt.store.update_run_cas(
+                    rid, attempt.epoch, expected_phase="IMPLEMENT", status="COMPLETED",
+                    pre_commit_check=lambda conn: attempt.advance_tx(conn, "RESULT", "APPLIED"),
+                    require_no_blocking_wal=True)
+                with attempt.store.transaction() as db:
+                    if mutation == "repeat":
+                        db.execute("UPDATE events SET event_type='MODEL_DISPATCHED' WHERE event_type='MODEL_RESULT'")
+                    elif mutation == "missing":
+                        db.execute("DELETE FROM events WHERE event_type='MODEL_DISPATCHED'")
+                    elif mutation == "swap":
+                        db.execute("UPDATE events SET event_type=CASE WHEN event_type='MODEL_RESULT' THEN "
+                                   "'MODEL_DISPATCHED' ELSE 'MODEL_RESULT' END WHERE event_type IN "
+                                   "('MODEL_DISPATCHED','MODEL_RESULT')")
+                valid = mutation == "valid"
+                expected = "CLOSED" if valid else "MANUAL_REQUIRED"
+                view = inspect_invocation(root, attempt.attempt_id)
+                self.assertEqual(view["ledger"]["history_matches"], valid)
+                self.assertEqual(view["action"], expected)
+                self.assertEqual(probe_index(root)[0][rid]["action"], expected)
+                self.assertEqual(usage_report(root,rid)["attempts"][0]["action"], expected)
+                self.assertEqual(resume_run_pipeline(run_id=rid, state_root=root)["blocked_by_manual_wal"], not valid)
+                for call in (lambda: check_unscoped_launch(root), lambda: check_capacity(
+                        root, {"workspace_ref":"a"*64, "runtime_id":"synthetic", "max_in_flight":1})):
+                    if valid:
+                        call()
+                    else:
+                        with self.assertRaisesRegex(TransitionError, "GO_SCOPE_UNVERIFIED"):
+                            call()

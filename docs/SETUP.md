@@ -316,3 +316,9 @@ work, unscoped delivery callbacks and external verifiers may also be blocked.
 External Crossproof processes receive a temporary clean home and isolated
 database path. Host credentials and configuration are not inherited. A locally
 configured verifier may therefore need explicit isolated provisioning.
+
+The no-write guarantee is for offline inspection. Live admission reads the
+current SQLite ledger and can update SQLite shared-memory bookkeeping. A
+contradictory history or missing allowance blocks even a different scope when
+the application cannot prove separation. Resolve neither case by resetting
+state or retrying a previous attempt.
