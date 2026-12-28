@@ -145,10 +145,10 @@ class Admission(unittest.TestCase):
         _, cfg, state, _, profile = _setup_workspace(self.root)
         project = profile["project_id"]
         repo = profile["repos"]["main"]["repo_id"]
-        doc = build_rfc_with_verifier(topic="offline", tier="S", risk="high")
+        doc = build_rfc_with_verifier(topic="offline", tier="S", risk="high", must=["Additional check"])
         item = doc["proposed_items"][0]
         self.assertEqual(item["status"], "draft")
-        item["acceptance_criteria"].append(dict(id="AC-2", desc="Additional check", verify_type="automated"))
+        self.assertEqual(doc["constraints"]["must"], ["Additional check"])
         write_rfc_artifact(artifact=doc, state_root=state)
         args = dict(rfc_id=doc["rfc_id"], state_root=state, project_id=project, repo_id=repo)
         self.assertEqual(promote_rfc_to_task_contracts(**args), [])

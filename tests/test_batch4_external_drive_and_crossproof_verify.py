@@ -47,11 +47,31 @@ def _init_git_repo(repo_dir: Path, *, default_branch: str = "develop") -> None:
     subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
 
 
-def _check_evidence(candidate):
-    return {"base_sha": candidate["base_sha"], "required_apps": {"test": 102},
+def _check_evidence(store, rid):
+    run = store.get_run(rid)
+    candidate = store.get_contracts(rid, "execution_handoff.v1")[-1]["candidate"]
+    return {**candidate, "repo_id": run["repo_id"], "pr_number": run["external_pr_number"],
+            "head_branch": run["branch_name"], "atomic_merge": True, "approval_id": 107,
+            "base_branch": "develop", "approved_commit_id": candidate["head_sha"], "approved": True,
+            "required_ci_passed": True, "approval_state": "APPROVED", "approver": "alice",
+            "approver_type": "User", "pr_author": "bob", "required_apps": {"test": 102},
             "required_checks": ["test"], "check_runs": [
                 {"name": "test", "id": 101, "app_id": 102, "status": "completed",
                  "conclusion": "success", "head_sha": candidate["head_sha"]}]}
+
+
+def _merge(req):
+    return {**req, "merged": True, "merge_sha": "d" * 40, "status": "MERGED",
+            "actual_tree_sha": req["merge_tree_sha"], "preconditions_enforced": True}
+
+
+def _deploy(merge):
+    digest = "sha256:" + "e" * 64
+    probe = {"runtime_artifact_digest": digest, "deployed_sha": merge["merge_sha"]}
+    return {"merge_sha": merge["merge_sha"], "smoke_passed": True, "expected_artifact_digest": digest,
+            "probe_before": probe.copy(), "probe_after": probe.copy(),
+            "artifact": {"repo_id": merge["repo_id"], "candidate_id": merge["candidate_id"], "build_id": 5,
+                         "digest": digest, "source_sha": merge["merge_sha"]}}
 
 
 def _setup_workspace(
@@ -163,6 +183,8 @@ class _StubCoderAdapter:
         timeout_seconds: float = 600.0,
     ) -> EngineInvocationResult:
         self.calls += 1
+        if self.filename == ".github/workflows/ci.yml":
+            (Path(cwd) / "app.py").write_text("VALUE = 2\n")
         target = Path(cwd) / self.filename
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(self.content.replace("{n}", str(self.calls)), encoding="utf-8")
@@ -261,7 +283,28 @@ def _crossproof_verify_json(
     return json.dumps(payload)
 
 
+def _rehearse(case, rid, until="pr", environments=None):
+    from offline_release import enable_rehearsal
+    enable_rehearsal(case)
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    _, cfg, state, models, profile = _setup_workspace(Path(tmp.name), environments=environments)
+    _seed_scout_run(state_root=state, models_cfg=models, profile=profile, run_id=rid)
+    store = ControlPlaneStore(state / "state.db")
+    result = drive_run_pipeline(
+        run_id=rid, until=until, state_root=state, config_root=cfg, ci_exit_code=0,
+        coder_adapter_override=_StubCoderAdapter(), reviewer_adapter_override=_StubReviewerAdapter([]),
+        pr_dispatch_fn=lambda req: {**req, "pr_number": 77}, remote_state_fn=lambda: _check_evidence(store, rid),
+        merge_dispatch_fn=_merge)
+    case.assertTrue(result["ok"], result)
+    return store, profile, state, cfg
+
+
 class Batch4ExternalDriveTests(unittest.TestCase):
+    def setUp(self):
+        from offline_release import enable_rehearsal
+        enable_rehearsal(self)
+
     def test_until_targets_include_external_stages_and_forbid_closed(self) -> None:
         self.assertEqual(
             ALLOWED_DRIVE_UNTIL,
@@ -290,7 +333,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
 
             def pr_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                 pr_calls.append(dict(req))
-                return {"pr_number": 77, "url": "https://github.com/demo/proj-b4/pull/77"}
+                return {**req, "pr_number": 77, "url": "https://github.com/demo/proj-b4/pull/77"}
 
             def remote_state() -> dict[str, Any]:
                 remote_calls.append(1)
@@ -299,7 +342,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 return {
                     "head_sha": head_sha,
                     "approved_commit_id": head_sha,
-                    **_check_evidence(handoffs[-1]["candidate"]),
+                    **_check_evidence(store, "run_e2e"),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -311,14 +354,14 @@ class Batch4ExternalDriveTests(unittest.TestCase):
 
             def merge_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                 merge_calls.append(dict(req))
-                return {"merged": True, "merge_sha": "deadbeef1234", "status": "MERGED"}
+                return _merge(req)
 
             def staging_verify(*, run: dict[str, Any], store: ControlPlaneStore, merge_receipt: Any) -> StagingVerifyOutcome:
                 staging_calls.append(str(run["run_id"]))
                 return StagingVerifyOutcome(
                     status="PASSED",
                     reason="staging smoke ok",
-                    deployment_receipt={"merge_sha": "deadbeef1234", "smoke_passed": True},
+                    deployment_receipt=_deploy(merge_receipt["payload"]),
                 )
 
             res = drive_run_pipeline(
@@ -383,14 +426,14 @@ class Batch4ExternalDriveTests(unittest.TestCase):
             def pr_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                 nonlocal pr_calls
                 pr_calls += 1
-                return {"pr_number": 88}
+                return {**req, "pr_number": 88}
 
             def remote_state() -> dict[str, Any]:
                 head_sha = store.get_contracts("run_pr_merge", "execution_handoff.v1")[-1]["candidate"]["head_sha"]
                 return {
                     "head_sha": head_sha,
                     "approved_commit_id": head_sha,
-                    **_check_evidence(store.get_contracts("run_pr_merge", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_pr_merge"),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -403,7 +446,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
             def merge_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                 nonlocal merge_calls
                 merge_calls += 1
-                return {"merged": True, "merge_sha": "abc999"}
+                return _merge(req)
 
             # 1) Drive until PR: stops right after open-pr, zero merge calls.
             res_pr = drive_run_pipeline(
@@ -455,7 +498,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
             def pr_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                 nonlocal pr_called
                 pr_called = True
-                return {"pr_number": 99}
+                return {**req, "pr_number": 99}
 
             res_hr = drive_run_pipeline(
                 run_id="run_hr",
@@ -489,7 +532,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
             def pr_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                 nonlocal pr_called
                 pr_called = True
-                return {"pr_number": 100}
+                return {**req, "pr_number": 100}
 
             res_pg = drive_run_pipeline(
                 run_id="run_prod_gate",
@@ -515,7 +558,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
             merge_called = False
 
             def pr_dispatch(req: dict[str, Any]) -> dict[str, Any]:
-                return {"pr_number": 101}
+                return {**req, "pr_number": 101}
 
             def remote_bot_approved() -> dict[str, Any]:
                 head_sha = store.get_contracts("run_bot_appr", "execution_handoff.v1")[-1]["candidate"]["head_sha"]
@@ -526,7 +569,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 return {
                     "head_sha": head_sha,
                     "approved_commit_id": head_sha,
-                    **_check_evidence(store.get_contracts("run_bot_appr", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_bot_appr"),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -573,7 +616,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 return {
                     "head_sha": head_sha,
                     "approved_commit_id": head_sha,
-                    **_check_evidence(store.get_contracts("run_wait_ci", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_wait_ci"),
                     "base_branch": "develop",
                     "required_ci_passed": False,
                     "approved": True,
@@ -596,7 +639,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 ci_exit_code=0,
                 coder_adapter_override=_StubCoderAdapter(),
                 reviewer_adapter_override=_StubReviewerAdapter([]),
-                pr_dispatch_fn=lambda req: {"pr_number": 102},
+                pr_dispatch_fn=lambda req: {**req, "pr_number": 102},
                 remote_state_fn=remote_ci_pending,
                 merge_dispatch_fn=merge_dispatch,
             )
@@ -621,9 +664,9 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 head_sha = store.get_contracts("run_drift", "execution_handoff.v1")[-1]["candidate"]["head_sha"]
                 # First call (lock-free precheck) matches; second call (inside merge lock) sees drifted head_sha!
                 return {
-                    "head_sha": head_sha if calls == 1 else "drifted_sha_999999",
                     "approved_commit_id": head_sha,
-                    **_check_evidence(store.get_contracts("run_drift", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_drift"),
+                    "head_sha": head_sha if calls == 1 else "drifted_sha_999999",
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -646,7 +689,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 ci_exit_code=0,
                 coder_adapter_override=_StubCoderAdapter(),
                 reviewer_adapter_override=_StubReviewerAdapter([]),
-                pr_dispatch_fn=lambda req: {"pr_number": 103},
+                pr_dispatch_fn=lambda req: {**req, "pr_number": 103},
                 remote_state_fn=remote_drifts_in_lock,
                 merge_dispatch_fn=merge_dispatch,
             )
@@ -702,7 +745,7 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 def pr_dispatch(req: dict[str, Any]) -> dict[str, Any]:
                     nonlocal pr_called
                     pr_called = True
-                    return {"pr_number": 999}
+                    return {**req, "pr_number": 999}
 
                 res_m = drive_run_pipeline(
                     run_id="run_wal",
@@ -718,6 +761,8 @@ class Batch4ExternalDriveTests(unittest.TestCase):
 
 class Batch4CrossproofPostVerifyTests(unittest.TestCase):
     def setUp(self):
+        from offline_release import enable_rehearsal
+        enable_rehearsal(self)
         from offline_adapters import allow_recorded_crossproof
         allow_recorded_crossproof(self)
 
@@ -763,6 +808,8 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wt, _, state_root = self._seed_verify_ready_run(Path(tmp), run_id="run_cp_pass")
             tdir = _create_fake_trace_dir(wt, run_id="cp_pass_01")
+            from offline_adapters import bind_trace_fixture
+            bind_trace_fixture(tdir, state_root, "run_cp_pass")
             secret = "sk" + "-proj-" + "supersecretvalue1234567890abcd"
 
             def fake_runner(cmd: list[str], **kwargs: Any) -> ProcessResult:
@@ -1014,7 +1061,7 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                 return {
                     "head_sha": head_sha,
                     "approved_commit_id": head_sha,
-                    **_check_evidence(store.get_contracts("run_ttl", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_ttl"),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -1037,7 +1084,7 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                 ci_exit_code=0,
                 coder_adapter_override=_StubCoderAdapter(),
                 reviewer_adapter_override=_StubReviewerAdapter([]),
-                pr_dispatch_fn=lambda req: {"pr_number": 105},
+                pr_dispatch_fn=lambda req: {**req, "pr_number": 105},
                 remote_state_fn=remote_state,
                 merge_dispatch_fn=merge_dispatch,
                 merge_lock_ttl_seconds=10.0,
@@ -1067,7 +1114,7 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                 return {
                     "head_sha": head_sha,
                     "approved_commit_id": head_sha,
-                    **_check_evidence(store.get_contracts("run_abort_race", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_abort_race"),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -1090,7 +1137,7 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                 ci_exit_code=0,
                 coder_adapter_override=_StubCoderAdapter(),
                 reviewer_adapter_override=_StubReviewerAdapter([]),
-                pr_dispatch_fn=lambda req: {"pr_number": 106},
+                pr_dispatch_fn=lambda req: {**req, "pr_number": 106},
                 remote_state_fn=remote_then_abort,
                 merge_dispatch_fn=merge_dispatch,
             )
@@ -1120,24 +1167,16 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
             epoch = int(run["owner_epoch"])
             active_cid = str(run["active_candidate_id"])
 
-            # Simulate crash after pr_create CONFIRMED (before runs.external_pr_number written)
-            # AND after pr_merge CONFIRMED (before merge_receipt/phase transition).
-            wal.execute_with_wal(
-                run_id="run_wal_rec",
-                owner_epoch=epoch,
-                op_type="pr_create",
-                idempotency_key=f"pr_create:{run['repo_id']}:{run['branch_name']}",
-                request={"run_id": "run_wal_rec"},
-                dispatch_fn=lambda req: {"pr_number": 202},
-            )
-            wal.execute_with_wal(
-                run_id="run_wal_rec",
-                owner_epoch=epoch,
-                op_type="pr_merge",
-                idempotency_key=f"merge:{run['repo_id']}:run_wal_rec:{active_cid}",
-                request={"run_id": "run_wal_rec"},
-                dispatch_fn=lambda req: {"merged": True, "merge_sha": "recovered_sha"},
-            )
+            # Crash after real WAL confirmations, before the merge receipt and phase write.
+            from unittest.mock import patch
+            with patch("gateforge.ops.merge_gate.confirmed_merge", side_effect=OSError("crash")):
+                with self.assertRaisesRegex(OSError, "crash"):
+                    drive_run_pipeline(run_id="run_wal_rec", until="merge", state_root=state_root,
+                                       config_root=config_root, pr_dispatch_fn=lambda req: {**req, "pr_number": 202},
+                                       remote_state_fn=lambda: _check_evidence(store, "run_wal_rec"),
+                                       merge_dispatch_fn=_merge)
+            store.update_run_cas("run_wal_rec", epoch, external_pr_number=None)
+            self.assertEqual(wal.list_ops("run_wal_rec")[-1]["state"], "CONFIRMED")
 
             # Resuming drive until merge must recover external_pr_number + merge_receipt and advance without calling remote_state_fn or dispatchers.
             res_rec = drive_run_pipeline(
@@ -1166,11 +1205,11 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                 ci_exit_code=0,
                 coder_adapter_override=_StubCoderAdapter(),
                 reviewer_adapter_override=_StubReviewerAdapter([]),
-                pr_dispatch_fn=lambda req: {"pr_number": 203},
+                pr_dispatch_fn=lambda req: {**req, "pr_number": 203},
                 remote_state_fn=lambda: {
                     "head_sha": store.get_contracts("run_st_prof", "execution_handoff.v1")[-1]["candidate"]["head_sha"],
                     "approved_commit_id": store.get_contracts("run_st_prof", "execution_handoff.v1")[-1]["candidate"]["head_sha"],
-                    **_check_evidence(store.get_contracts("run_st_prof", "execution_handoff.v1")[-1]["candidate"]),
+                    **_check_evidence(store, "run_st_prof"),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -1179,7 +1218,7 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                     "approver_type": "User",
                     "pr_author": "bob",
                 },
-                merge_dispatch_fn=lambda req: {"merged": True, "merge_sha": "sha203"},
+                merge_dispatch_fn=lambda req: _merge(req),
             )
             self.assertTrue(res_m["ok"])
             self.assertEqual(res_m["phase"], "STAGING_VERIFY")
@@ -1199,6 +1238,8 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wt, _, state_root = self._seed_verify_ready_run(Path(tmp), run_id="run_cp_rel")
             tdir = _create_fake_trace_dir(wt, run_id="cp_rel_01")
+            from offline_adapters import bind_trace_fixture
+            bind_trace_fixture(tdir, state_root, "run_cp_rel")
             seen_cmds: list[list[str]] = []
 
             def fake_runner(cmd: list[str], **kwargs: Any) -> ProcessResult:

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,8 @@ class RecordingRunner:
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
+        if response.cleanup_receipt is None:
+            return replace(response, cleanup_receipt={"reaped": True, "process_group_terminated": True})
         return response
 
 

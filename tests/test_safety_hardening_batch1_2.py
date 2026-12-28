@@ -673,38 +673,17 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             oscillation_detected=False,
         )
         self.fsm.submit_verdict(run["run_id"], ep, v)
-        self.fsm.mark_staging_not_applicable(run["run_id"], ep)
-
-        with self.assertRaises(CloseoutPreconditionError):
-            confirm_done(
-                store=self.store,
-                wal=self.wal,
-                run_id=run["run_id"],
-                owner_epoch=ep,
-                closes_issue=True,
-                human_confirmed=True,
-            )
-
-        # Once candidate-bound successful merge_receipt is present, confirm_done succeeds and closes cleanly.
-        self.store.add_receipt(
-            run["run_id"],
-            ep,
-            "merge_receipt",
-            {"merged": True, "merge_sha": "e" * 40},
-            candidate_id=h["candidate"]["candidate_id"],
-        )
-        res = confirm_done(
-            store=self.store,
-            wal=self.wal,
-            run_id=run["run_id"],
-            owner_epoch=ep,
-            closes_issue=True,
-            human_confirmed=True,
-        )
-        self.assertTrue(res["closes_issue"])
-        final_run = self.store.get_run(run["run_id"])
-        self.assertEqual(final_run["phase"], "CLOSED")
-        self.assertEqual(final_run["status"], "COMPLETED")
+        self.store.update_run_cas(run["run_id"], ep, phase="GATE_DONE", status="WAITING_HUMAN",
+                                  phase_results={"STAGING_VERIFY": "NOT_APPLICABLE"})
+        # A hand-written successful receipt still lacks a verified PR and merge.
+        for fake in (None, {"merged": True, "merge_sha": "e" * 40}):
+            if fake:
+                self.store.add_receipt(run["run_id"], ep, "merge_receipt", fake,
+                                       candidate_id=h["candidate"]["candidate_id"])
+            with self.assertRaises(CloseoutPreconditionError):
+                confirm_done(store=self.store, wal=self.wal, run_id=run["run_id"], owner_epoch=ep,
+                             closes_issue=True, human_confirmed=True)
+        self.assertEqual(self.store.get_run(run["run_id"])["phase"], "GATE_DONE")
 
     def test_verify_fail_closed_on_blank_or_unparseable_output_and_missing_ci_exit_code(self) -> None:
         with self.assertRaises(ReviewerOutputParseError):
@@ -783,21 +762,20 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                     bind_execution(self.store, run, h, invalid, "a"*40, "fixture")
         self.assertEqual(self.store.list_receipts(rid, "execution_binding"), [])
         self.store.add_receipt(rid, ep, "model_verification", evidence)
-        bind_execution(self.store, run, h, evidence, "a"*40, "fixture")
         with self.assertRaises(TransitionError):
             bind_execution(self.store, run, h, evidence, "a"*40, "fixture")
-        self.fsm.submit_handoff(rid, ep, h)
-        verdict = build_verdict(verdict_id="review", run_id=rid, round_num=1, bound_candidate_id=cand_id,
-                                ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
-                                findings=[], oscillation_detected=False, total_files=1, reviewed_files=1)
-        authority = {"source": "NATIVE_MODEL_REVIEW", "verdict_digest": digest(verdict),
-                     "files_digest": digest(["a"]), "candidate_id": cand_id, "verdict_id": "review",
-                     "routing_digest": digest(run["routing_snapshot"]), "verification": dict(evidence, slot="slot:auditor",
-                         declared_model="gpt-6.3-astra", actual_model="gpt-6.3-astra")}
-        receipt = self.store.add_receipt(rid, ep, "review_authority", authority, candidate_id=cand_id)
-        verdict["review_evidence"] = {"id": receipt, "digest": digest(authority), "source": authority["source"]}
-        self.fsm.submit_verdict(rid, ep, verdict)
-        approval = {"candidate_id": cand_id, "commit_id": head_sha, "approver": "alice", "approver_type": "human"}
+
+        from test_batch4_external_drive_and_crossproof_verify import _check_evidence, _merge, _rehearse
+        self.store, self.profile, _, _ = _rehearse(self, rid)
+        self.wal = ExternalWAL(self.store)
+        self.locks = OrderedLockManager(self.store, clock_fn=self.clock)
+        self.claims = DomainClaimRegistry(self.store)
+        run = self.store.get_run(rid)
+        cand_id = run["active_candidate_id"]
+        remote = _check_evidence(self.store, rid)
+        head_sha = remote["head_sha"]
+        approval = {"candidate_id": cand_id, "commit_id": head_sha, "approver": "alice",
+                    "approver_type": "User", "approval_id": 107, "repo_id": run["repo_id"], "pr_number": 77}
         dispatched: list[dict[str, Any]] = []
 
         def _base_kwargs(**overrides: Any) -> dict[str, Any]:
@@ -809,29 +787,16 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 profile=self.profile,
                 run_id=run["run_id"],
                 owner_epoch=ep,
-                repo_id="github:org/demo",
+                repo_id=run["repo_id"],
                 domain_ids=["core"],
                 base_branch="develop",
-                head_branch=f"gateforge/{run['run_id']}",
+                head_branch=run["branch_name"],
                 task_kind="feature",
                 active_candidate_id=cand_id,
                 head_sha=head_sha,
                 approval_receipt=approval,
-                merge_dispatch_fn=lambda req: (dispatched.append(req) or {"merged": True, "merge_sha": "e" * 40}),
-                remote_state_fn=lambda: {
-                    "head_sha": head_sha,
-                    "approved": True,
-                    "approved_commit_id": head_sha,
-                    "base_sha": "a" * 40, "required_apps": {"test": 102},
-                    "required_checks": ["test"], "check_runs": [
-                        {"name": "test", "id": 101, "app_id": 102, "status": "completed",
-                         "conclusion": "success", "head_sha": head_sha}],
-                    "base_branch": "develop",
-                    "approver": "alice",
-                    "approver_type": "human",
-                    "pr_author": "bob",
-                    "required_ci_passed": True,
-                },
+                merge_dispatch_fn=lambda req: (dispatched.append(req) or _merge(req)),
+                remote_state_fn=lambda: dict(remote),
                 lock_ttl_seconds=30.0,
             )
             kw.update(overrides)
@@ -962,7 +927,7 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             oscillation_detected=False,
         )
         self.fsm.submit_verdict(run_b1["run_id"], ep1, v1)
-        self.fsm.transition(
+        self.store.update_run_cas(
             run_b1["run_id"],
             ep1,
             phase="GATE_DONE",
@@ -1060,9 +1025,9 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             self.fsm.submit_verdict(run_b4["run_id"], ep4, v4)
         self.fsm.approve_high_risk_gate(run_b4["run_id"], ep4, human_approved=True, approver="alex")
         u4_after = self.fsm.submit_verdict(run_b4["run_id"], ep4, v4)
-        self.assertEqual(u4_after["phase"], "MERGE")
+        self.assertEqual(u4_after["phase"], "VERIFY")
         # Direct transition to CLOSED without confirm_done must fail.
-        self.fsm.mark_staging_not_applicable(run_b4["run_id"], ep4)
+        self.store.update_run_cas(run_b4["run_id"], ep4, phase="GATE_DONE", status="WAITING_HUMAN")
         with self.assertRaises(TransitionError):
             self.fsm.transition(run_b4["run_id"], ep4, phase="CLOSED", status="COMPLETED")
 

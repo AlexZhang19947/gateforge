@@ -9,7 +9,7 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
 
 ## Development build
 
-Use `init --original-route` only when initializing the original collaboration profile. Keep existing roles. Check `delivery_readiness` and project doctor before starting. OpenCode, Go and external Crossproof remain blocked without trusted execution boundaries. A static plan cannot authorize a model request. A zero-participant RFC starts as a draft. Use `--approve-draft` only after explicit confirmation. Pass a single task with `run --contract <file>` in place of `--goal`.
+Use `init --original-route` only when initializing the original collaboration profile. Keep existing roles. Check `delivery_readiness` and project doctor before starting. OpenCode, Go and external Crossproof remain blocked without trusted execution boundaries. A static plan cannot authorize a model request. Every RFC starts as a draft. Model suggestions never grant approval. Use `--approve-draft` only after explicit confirmation. Pass a single task with `run --contract <file>` in place of `--goal`.
 
 ## Core Verbs
 
@@ -25,6 +25,7 @@ Use `init --original-route` only when initializing the original collaboration pr
   `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
 - **Independent verification, continuous drive & WAL PR creation**:
   `gateforge verify <run_id> --ci-exit-code <code> [--verifier none|auto|crossproof] [--dry-run]`
+  After changes are requested, obtain explicit approval for the exact verdict before using `--approve-rework VERDICT_ID`. Supply fresh candidate-bound `--ci-evidence` JSON on subsequent rounds. Keep legacy manual checkpoints sealed.
   `gateforge drive <run_id> [--until scout|route_pre_review|implement|verify|pr|merge|staging|done] [--ci-exit-code <code>] [--verifier none|auto|crossproof] [--dry-run]` (`--until done` halts at `GATE_DONE` awaiting explicit human confirmation)
   `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to `--dry-run` and profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)
 - **Inspect / reconcile / recover / stop runs**:

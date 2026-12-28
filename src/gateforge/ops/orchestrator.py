@@ -18,7 +18,7 @@ from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
 from gateforge.adapters.go_runtime import GoRuntime
 from gateforge.routing.quota import check_capacity
 from gateforge.adapters.orca_host import OrcaHostAdapter
-from gateforge.contracts.schemas import make_task_contract
+from gateforge.contracts.schemas import ContractValidationError, make_task_contract
 from gateforge.core import model_invocation as models
 from gateforge.core.metering import diagnostic, tokens
 from gateforge.core.cas import RedactedCAS
@@ -44,6 +44,7 @@ from gateforge.routing.policy import (
     select_fallback,
 )
 from gateforge.verification.pre_handoff import (
+    check_repro_options, prepare_repro, finish_repro, validate_scope,
     LocalCheckResult,
     build_control_plane_handoff,
     run_local_checks,
@@ -146,7 +147,8 @@ DEFAULT_TRACK_TIMEOUT_SECONDS: dict[str, float] = {
 def resolve_executor_timeout_seconds(track: str, timeout_override: float | None = None) -> float:
     """Resolve executor timeout in seconds by track, with optional explicit override."""
     if timeout_override is not None:
-        if timeout_override <= 0:
+        import math
+        if type(timeout_override) not in (float, int) or not math.isfinite(timeout_override) or timeout_override <= 0:
             raise ValueError("timeout_seconds must be positive")
         return float(timeout_override)
     return float(DEFAULT_TRACK_TIMEOUT_SECONDS.get(str(track).strip().lower(), 1200.0))
@@ -263,6 +265,7 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
     check()
     with attempt.store.transaction(run_id=attempt.run_id) as conn:
         attempt.guard(conn)
+        check_local_git(worktree_path)
         _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
                                  "commit", "-m", f"gateforge: deliver {run_id}", "-m",
                                  f"GateForge-Attempt: {attempt.attempt_id}"])
@@ -295,13 +298,15 @@ def _coder_prompt(run, goal, contract=None):
             "Modify files only inside the current working directory. Do NOT push, open PRs, or call external APIs.")
 
 
-def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, check=None, *, saved_binding=None):
+def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, check=None, *, saved_binding=None, repro=None):
     def guard(conn):
         execution.guard_tx(conn, run, "IMPLEMENT")
         if check:
             check(conn)
-    inputs = {"runtime_binding": saved_binding if adapter is None else runtime_evidence(adapter).get("binding"), "prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
+    inputs = {"format_version": 2, "runtime_binding": saved_binding if adapter is None else runtime_evidence(adapter).get("binding"), "prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
               "checks": execution.digest(commands), "profile": execution.digest(profile)}
+    if repro is not None:
+        inputs["repro"] = repro
     return models.Attempt.prepare(store, run, "slot:coder", inputs, guard)
 
 
@@ -494,12 +499,15 @@ def _check_new_route(options):
     """No run row exists yet. Select the coder before creating a lock file."""
     from gateforge.adapters.go_runtime import require_route_custody
     from gateforge.core.probe_guard import reserved, refuse
+    check_repro_options(options.get("task_kind", "feature"), options.get("causal_repro"), options.get("waiver_reason"))
     config = options.get("config_root") or default_config_root()
     profile = load_project_profile(options["project_id"], config_root=config)
     repos = profile.get("repos") or {}
     repo = repos.get(options.get("repo_key") or next(iter(repos), None)) or {}
     if options.get("assignment") is not None:
+        from gateforge.ops.discuss import require_approved_assignment
         validate_assignment(options["assignment"], options["project_id"], repo.get("repo_id"))
+        require_approved_assignment(options["assignment"], options.get("state_root") or default_state_root())
     if reserved(options["run_id"], repo.get("repo_id")):
         refuse()
     track = determine_initial_track(tier=options.get("tier","M"), risk=options.get("risk","normal"),
@@ -516,16 +524,18 @@ def _check_new_route(options):
     auditor = routing["frozen_slots"].get("slot:auditor") or {}
     if auditor.get("adapter") == "opencode_cli" and not auditor.get("subscription_policy"):
         raise RoutingPolicyError("OPENCODE_ISOLATION_REQUIRED")
-    from gateforge.routing.readiness import check_codex_route
     from gateforge.routing.config import resolve_crossproof_policy
     from gateforge.adapters.crossproof import check_verifier
     # Offline adapters have their own protocol. Never inspect an unrelated
     # installed CLI for a recorded execution.
-    if options.get("adapter_override") is None:
-        check_codex_route(routing)
+    from gateforge.routing.readiness import require_roles
+    resolve_executor_timeout_seconds(track, options.get("timeout_seconds"))
+    require_roles(routing, rehearsal=options.get("adapter_override") is not None)
     selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=options.get("tier", "M"),
-                                         risk="high" if track == "heavy" else options.get("risk", "normal"))
+                                         risk=options.get("risk", "normal"), heavy=track == "heavy")
     check_verifier(selected["verifier"], selected["bin"])
+    if repo.get("local_path") and Path(repo["local_path"]).is_dir():
+        check_local_git(Path(repo["local_path"]))
 
 
 @models.serialize_run(role="slot:coder", before_lock=_check_new_route)
@@ -580,8 +590,6 @@ def run_delivery_pipeline(
     expected = list(expected_paths or [])
     high_risk_paths = list(profile.get("high_risk_paths") or [])
 
-    if task_kind == "bugfix" and not causal_repro and not (waiver_reason or "").strip():
-        raise ValueError("Bugfix requires causal reproduction or explicit waiver")
     profile_verification = profile.get("verification") or {}
     repo_verification = repo_cfg.get("verification") or {}
     protected_test_paths = []
@@ -680,6 +688,16 @@ def run_delivery_pipeline(
     )
     epoch = int(run["owner_epoch"])
 
+    repro = None
+    if task_kind == "bugfix":
+        _check_tree(worktree_path, branch_name, base_sha)
+        try:
+            repro = prepare_repro(causal_repro=causal_repro, waiver_reason=waiver_reason,
+                                  cwd=worktree_path, state_root=st_root, run_id=resolved_run_id, base_sha=base_sha,
+                                  guard=lambda: execution.guard(store, run, "IMPLEMENT"))
+        except ContractValidationError as exc:
+            fsm.record_pre_handoff_failure(resolved_run_id, epoch, str(exc), has_continuing_executor=False)
+            raise
     issue_claim_receipt: dict[str, Any] | None = None
     if gh_issue is not None:
         execution.guard(store, run, "IMPLEMENT")
@@ -728,7 +746,7 @@ def run_delivery_pipeline(
 
     while True:
         _check_tree(worktree_path, branch_name, base_sha)
-        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter)
+        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter, repro=repro)
         invocation_id = attempt.attempt_id
         execution.guard(store, run, "IMPLEMENT")
         failure_code = None
@@ -773,6 +791,7 @@ def run_delivery_pipeline(
             }
 
         verification_payload.update(
+            origin="rehearsal" if adapter_override is not None or fallback_adapter_override is not None else "native",
             runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
             owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
             input_head=base_sha, round=int(run["round"]) + 1,
@@ -948,6 +967,18 @@ def run_delivery_pipeline(
 
     cas = RedactedCAS(st_root / "cas")
     attempt.advance("COMMITTED", "CHECKING")
+    try:
+        validate_scope(changed_files, expected, task_contract.get("must_change_paths", []))
+        if not diff_text.strip() or base_sha == head_sha:
+            raise ContractValidationError("EMPTY_CANDIDATE")
+        effective_causal_repro = finish_repro(repro, cwd=worktree_path, cas=cas, run_id=resolved_run_id,
+                                              head_sha=head_sha, guard=lambda: execution.guard(store, run, "IMPLEMENT"))
+    except ContractValidationError as exc:
+        attempt.advance("CHECKING", "REJECTED")
+        run = fsm.record_pre_handoff_failure(resolved_run_id, epoch, str(exc), has_continuing_executor=False)
+        return _summary(run=run, worktree_path=worktree_path, branch_name=branch_name,
+                        candidate_id=None, model_verified=model_verified, handoff_accepted=False,
+                        failure_reason=str(exc), base_sha=base_sha, head_sha=head_sha, changed_files=changed_files)
     local_checks: list[LocalCheckResult] = run_local_checks(
         commands=commands,
         cwd=worktree_path,
@@ -957,12 +988,6 @@ def run_delivery_pipeline(
     )
 
     round_num = max(1, int(run.get("round") or 0) + 1)
-    effective_causal_repro = causal_repro
-    if task_kind == "bugfix" and effective_causal_repro is None:
-        effective_causal_repro = {
-            "waiver_reason": waiver_reason.strip()
-        }
-
     handoff = build_control_plane_handoff(
         run_id=resolved_run_id,
         round_num=round_num,

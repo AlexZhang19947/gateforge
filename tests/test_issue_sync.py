@@ -180,13 +180,15 @@ class TestIssueSync(unittest.TestCase):
                 encoding="utf-8",
             )
             gh = FakeGitHubClient(login="dev-a", assignees=["colleague-b"])
-            plan = compute_dry_run_plan(
-                project_id="demo",
-                goal="Fix #42",
-                gh_issue=42,
-                config_root=cfg,
-                github_client=gh, state_root=self.state_root,
-            )
+            from unittest.mock import patch
+            with patch("gateforge.routing.readiness.shutil.which", return_value="recording"):
+                plan = compute_dry_run_plan(
+                    project_id="demo",
+                    goal="Fix #42",
+                    gh_issue=42,
+                    config_root=cfg,
+                    github_client=gh, state_root=self.state_root,
+                )
             self.assertEqual(plan["target_base_branch"], "develop")
             self.assertEqual(plan["gh_issue"], 42)
             self.assertEqual(plan["issue_claim_check"]["status"], "ISSUE_ALREADY_CLAIMED")

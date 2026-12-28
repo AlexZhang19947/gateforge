@@ -1,0 +1,113 @@
+"""B03. Simulated external operations only. No credentials or hosted service."""
+import json
+import unittest
+from copy import deepcopy
+from unittest.mock import Mock
+
+from gateforge.core.locks import DomainClaimRegistry
+from gateforge.core.wal import ExternalWAL, ReconcileOutcome, WALReconcileRequiredError, pr_number
+from gateforge.ops.closeout import CloseoutPreconditionError, confirm_done
+from gateforge.ops.drive import drive_run_pipeline
+from gateforge.ops.merge_gate import MergeGateError, check_revision_evidence
+from test_batch4_external_drive_and_crossproof_verify import _check_evidence, _deploy, _merge, _rehearse
+
+
+class RemoteDeliveryTests(unittest.TestCase):
+    def test_number_aliases(self):
+        for bad in (False, 0, -2, "01", "١", 1.0, {"id": 55}, {"number": 77, "pr_number": -1},
+                    {"number": 77, "pr": {"number": 78}}, {"number": 1, "pr_number": True}):
+            with self.subTest(bad=bad), self.assertRaises(WALReconcileRequiredError):
+                pr_number(bad)
+        self.assertEqual(pr_number({"number": "77", "pr_number": 77, "id": 201}), 77)
+
+    def prepare(self, until="pr"):
+        self.rid = "remote"
+        self.store, _, self.state, self.cfg = _rehearse(self, self.rid, until, [{"name": "staging"}])
+        self.wal = ExternalWAL(self.store)
+
+    def drive(self, **kwargs):
+        return drive_run_pipeline(run_id=self.rid, state_root=self.state, config_root=self.cfg, **kwargs)
+
+    def test_in_lock_drift_and_precondition_denial(self):
+        self.prepare()
+        good = _check_evidence(self.store, self.rid)
+        duplicate = deepcopy(good)
+        duplicate["required_checks"].append("deploy")
+        duplicate["required_apps"]["deploy"] = 102
+        duplicate["check_runs"].append(dict(good["check_runs"][0], name="deploy"))
+        with self.assertRaises(MergeGateError):
+            check_revision_evidence(duplicate, good)
+        for field, value in (("repo_id", "github:other/repo"), ("pr_number", 78), ("head_branch", "other"),
+                             ("merge_tree_sha", "a"*40), ("approval_id", 999), ("atomic_merge", False),
+                             ("check_runs", [dict(good["check_runs"][0], id=109)])):
+            with self.subTest(field=field):
+                dispatch = Mock()
+                result = self.drive(until="merge", remote_state_fn=Mock(side_effect=[good, {**good, field: value}]),
+                                    merge_dispatch_fn=dispatch)
+                self.assertFalse(result["ok"])
+                dispatch.assert_not_called()
+                self.assertEqual(self.store.get_run(self.rid)["phase"], "MERGE")
+
+    def test_wrong_result_and_reconcile_keep_claims(self):
+        self.prepare()
+        remote = _check_evidence(self.store, self.rid)
+        claims = DomainClaimRegistry(self.store)
+        claims.claim(repo_id=remote["repo_id"], domain_id="core", run_id=self.rid)
+        dispatch = Mock(side_effect=lambda req: dict(_merge(req), candidate_id="other"))
+        result = self.drive(until="merge", remote_state_fn=lambda: remote, merge_dispatch_fn=dispatch)
+        self.assertEqual(result["stop_reason"], "PENDING_WAL_RECONCILE", result)
+        op, = self.wal.list_pending_reconcile(self.rid)
+        self.assertEqual(op["state"], "UNKNOWN")
+        request = op["request"]
+        self.assertEqual(request["pr_number"], 77)
+        for update in ({"pr_number": 78}, {"approval_id": 999}, {"actual_tree_sha": "e"*40},
+                       {"sha": "f"*40}, {"preconditions_enforced": False}):
+            def probe(operation):
+                operation["request"].update(update)
+                return ReconcileOutcome("CONFIRMED", {**_merge(request), **update})
+            with self.assertRaises(WALReconcileRequiredError):
+                self.wal.reconcile_pending(run_id=self.rid, owner_epoch=1, probe_fn=probe)
+        self.assertFalse(self.drive(until="merge", remote_state_fn=lambda: remote, merge_dispatch_fn=dispatch)["ok"])
+        dispatch.assert_called_once()
+        self.assertFalse(self.store.list_receipts(self.rid, "merge_receipt"))
+        self.assertEqual(claims.list_claims(remote["repo_id"], "core"), [self.rid])
+        self.wal.reconcile_pending(run_id=self.rid, owner_epoch=1,
+                                   probe_fn=lambda _: ReconcileOutcome("CONFIRMED", _merge(request)))
+        self.assertTrue(self.drive(until="merge")["ok"])
+        self.assertEqual(claims.list_claims(remote["repo_id"], "core"), [])
+        dispatch.assert_called_once()
+
+    def test_confirmed_history_drift_does_not_restore_a_pr_number(self):
+        self.prepare()
+        self.store.update_run_cas(self.rid, 1, external_pr_number=None)
+        op, = self.wal.list_ops(self.rid)
+        for update in ({"repo_id": "github:wrong/repo"}, {"head_branch": "wrong"},
+                       {"candidate_id": "stale"}, {"base_sha": "e"*40}):
+            with self.store.transaction(run_id=self.rid) as conn:
+                conn.execute("UPDATE wal_ops SET request_json=?,result_json=? WHERE op_id=?",
+                             (json.dumps({**op["request"], **update}), json.dumps({**op["result"], **update}),
+                              op["op_id"]))
+            dispatch = Mock()
+            result = self.drive(until="pr", pr_dispatch_fn=dispatch)
+            self.assertFalse(result["ok"], result)
+            dispatch.assert_not_called()
+            self.assertIsNone(self.store.get_run(self.rid)["external_pr_number"])
+
+    def test_staging_is_candidate_bound_and_requires_build_and_both_probes(self):
+        self.prepare("merge")
+        merge, = self.store.list_receipts(self.rid, "merge_receipt")
+        self.store.add_receipt(self.rid, 1, "merge_receipt", {"merged": True}, candidate_id="other")
+        good = {**_deploy(merge["payload"]), "status": "PASSED"}
+        for field in ("artifact", "probe_before", "probe_after", "expected_artifact_digest"):
+            def verify(*, merge_receipt, **kwargs):
+                self.assertEqual(merge_receipt["candidate_id"], merge["candidate_id"])
+                return {**good, field: None}
+            result = self.drive(until="staging", staging_verify_fn=verify)
+            self.assertEqual(result["stop_reason"], "STAGING_VERIFY_INVALID_OUTCOME", result)
+        result = self.drive(until="staging", staging_verify_fn=lambda **kwargs: good)
+        self.assertTrue(result["ok"], result)
+        self.store.add_receipt(self.rid, 1, "staging_verify_receipt",
+                               {**good, "probe_after": {}}, candidate_id=merge["candidate_id"])
+        with self.assertRaises(CloseoutPreconditionError):
+            confirm_done(store=self.store, wal=self.wal, run_id=self.rid, owner_epoch=1,
+                         closes_issue=False, human_confirmed=True)

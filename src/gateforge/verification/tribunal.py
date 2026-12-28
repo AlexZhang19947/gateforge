@@ -54,7 +54,7 @@ def build_verdict(
     crossproof_failed = isinstance(crossproof_evidence, dict) and crossproof_evidence.get("ok") is False
 
     incomplete = (type(total_files) is not int or type(reviewed_files) is not int
-                  or total_files < 0 or reviewed_files != total_files)
+                  or total_files <= 0 or reviewed_files != total_files)
     if any("rebuttal_ruling" in f for f in findings):
         decision = "ARBITRATION_REQUIRED"
     elif incomplete or ci_cat == "INFRA_FLAKY":

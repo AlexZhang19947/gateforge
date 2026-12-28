@@ -313,6 +313,11 @@ class RunStateMachine:
     ) -> dict[str, Any]:
         run = self.store.business_run(run_id)
         validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
+        from gateforge.verification.pre_handoff import validate_handoff_scope
+        tasks = self.store.get_contracts(run_id, "task_contract.v1")
+        if len(tasks) != 1 or tasks[0]["task_kind"] != run["task_kind"]:
+            raise TransitionError("Missing or ambiguous task contract")
+        validate_handoff_scope(handoff, tasks[0], self.store.db_path.parent)
         cid = handoff["candidate"]["candidate_id"]
         facts = handoff["control_plane_facts"]
         changed = facts["changed_files"]
@@ -352,6 +357,16 @@ class RunStateMachine:
                 raise TransitionError(
                     f"HIGH_RISK_GATE_REQUIRED: run {run_id} is WAITING_HUMAN; cannot submit handoff"
                 )
+            if run["task_kind"] == "bugfix":
+                check = conn.execute(
+                    "SELECT checkpoint FROM model_invocations WHERE run_id=? AND owner_epoch=? "
+                    "AND round=? AND role='slot:coder' AND state='CHECKED'",
+                    (run_id, expected_epoch, handoff["round"]),
+                ).fetchone()
+                if not check or json.loads(check[0]).get("handoff") != {
+                    key: value for key, value in handoff.items() if key != "execution_binding"
+                }:
+                    raise TransitionError("Bugfix requires original control-plane checks")
             if extra_pre_commit_check is not None:
                 extra_pre_commit_check(conn)
             self.store._save_contract_tx(

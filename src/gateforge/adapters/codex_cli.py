@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import shutil
+import sys
+import tempfile
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
+from gateforge.adapters.isolation import clean_env, sandbox
 from gateforge.core.metering import unique_fields
 from gateforge.adapters.process_utils import call_runner
 
@@ -77,7 +81,7 @@ class CodexCliAdapter:
             "-c",
             f"model_reasoning_effort={effort}",
         ]
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd
 
     def invoke(
@@ -95,7 +99,17 @@ class CodexCliAdapter:
             if reason := codex_incompatibility(self._binary):
                 raise RuntimeError(reason)
         cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
-        raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=None)
+        with tempfile.TemporaryDirectory(prefix="gf-codex-") as root:
+            home = Path(root).resolve()
+            env = {**clean_env(home), "CODEX_HOME": str(home)}
+            if self._runner is None:
+                executable = shutil.which(self._binary)
+                if not executable:
+                    raise RuntimeError("CODEX_NOT_INSTALLED")
+                cmd[0] = str(Path(executable).resolve(strict=True))
+                if sys.platform == "darwin":
+                    cmd = sandbox(cmd, home=home, work=Path(cwd), mode="review" if read_only else "implement")
+            raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
         # The assistant can print JSON or "model: ...". Never interpret its payload as metadata.
         try:
             session_id, turn, answer = _one_turn(raw.stdout)

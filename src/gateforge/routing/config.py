@@ -95,6 +95,7 @@ def resolve_crossproof_policy(
     stage: str,
     tier: str | None = None,
     risk: str | None = None,
+    heavy: bool = False,
     cli_verifier: str | None = None,
     cli_bin: str | None = None,
 ) -> dict[str, Any]:
@@ -123,9 +124,14 @@ def resolve_crossproof_policy(
 
     auto_trace_dir = bool(cp_cfg["auto_trace_dir"]) if cp_cfg is not None else True
 
-    if (cp_cfg and cp_cfg["required"] and cp_cfg[norm_stage + "_verifier"] == "crossproof"
-            and (str(tier or "").upper() in cp_cfg["enabled_tiers"]
-                 or str(risk or "").lower() in cp_cfg["enabled_risks"])):
+    # Escalation adds obligations. It never discards the original risk.
+    level = str(tier or "").strip().upper()
+    risks = {str(risk or "").strip().lower()}
+    if heavy or level == "L":
+        risks.add("high")
+    matched = bool(cp_cfg and (level in cp_cfg["enabled_tiers"]
+                               or risks.intersection(cp_cfg["enabled_risks"])))
+    if matched and cp_cfg["required"] and cp_cfg[norm_stage + "_verifier"] == "crossproof":
         if cli_verifier is not None and str(cli_verifier).strip().lower() != "crossproof":
             raise ConfigError("CROSSPROOF_REQUIRED: verifier downgrade denied")
         if cli_bin is not None and str(cli_bin).strip() != cp_cfg["bin"]:
@@ -153,9 +159,6 @@ def resolve_crossproof_policy(
             "matched": False,
         }
 
-    norm_tier = str(tier or "").strip().upper()
-    norm_risk = str(risk or "").strip().lower()
-    matched = (norm_tier in set(cp_cfg["enabled_tiers"])) or (norm_risk in set(cp_cfg["enabled_risks"]))
     if matched:
         stage_verifier = cp_cfg["discuss_verifier"] if norm_stage == "discuss" else cp_cfg["verify_verifier"]
         return {

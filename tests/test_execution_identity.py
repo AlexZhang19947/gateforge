@@ -28,16 +28,21 @@ def history():
         rows.append({"id": mid, "type": "assistant", "sessionID": "ses_original", "finish": reason,
                      "content": [{"type": "text", "text": f"reply-{index}"}],
                      "model": {"providerID": "opencode-go", "id": NAME, "variant": "high"}})
+    def observed():
+        return {"status": "completed", "input": {"filePath": "app.py"}, "output": "VALUE = 1\n"}
+
     stream[1] = {"sessionID": "ses_original", "type": "tool_use",
                  "part": {"messageID": "msg_0", "sessionID": "ses_original",
-                          "id": "call_read", "tool": "read", "state": {"status": "completed"}}}
-    rows[0]["content"] = [{"type": "tool", "name": "read", "id": "call_read", "state": {"status": "completed"}}]
+                          "id": "call_read", "tool": "read", "state": observed()}}
+    rows[0]["content"] = [{"type": "tool", "name": "read", "id": "call_read", "state": observed()}]
     return stream, {"data": rows, "cursor": {}}
 
 
 def replay(stream, page):
-    run = Mock(side_effect=[(0, "\n".join(map(json.dumps, stream)), ""),
-                            (0, json.dumps(page), "")])
+    from gateforge.adapters.process_utils import ProcessResult
+    cleanup = {"reaped": True, "process_group_terminated": True}
+    run = Mock(side_effect=[ProcessResult(0, "\n".join(map(json.dumps, stream)), "", cleanup_receipt=cleanup),
+                            ProcessResult(0, json.dumps(page), "", cleanup_receipt=cleanup)])
     from offline_adapters import replay_recording
     result = replay_recording(OpenCodeCliAdapter(), run, prompt="test", cwd=".", model=MODEL, effort="high")
     return result, run

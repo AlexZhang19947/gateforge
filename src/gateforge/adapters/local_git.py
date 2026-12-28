@@ -24,7 +24,11 @@ def check_local_git(repo: Path):
                               stdin=subprocess.DEVNULL, env=local_git_env(), check=True).stdout
 
     keys = read("config", "--name-only", "--list", "--null", "--includes").lower().split(b"\0")
+    if b"commit.gpgsign" in keys and read("config", "--bool", "commit.gpgsign").strip() != b"false":
+        raise TransitionError("GIT_SIGNING_REVIEW_REQUIRED")
     for key in keys:
+        if key.startswith(b"gpg.") and key.endswith(b".program"):
+            raise TransitionError("GIT_SIGNING_REVIEW_REQUIRED")
         if (key in (b"core.hookspath", b"core.fsmonitor", b"diff.external", b"core.sshcommand")
                 or key.startswith(b"filter.") or
                 (key.startswith(b"diff.") and key.endswith((b".command", b".textconv")))):

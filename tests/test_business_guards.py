@@ -219,7 +219,8 @@ class BusinessGuards(unittest.TestCase):
         self.assertFalse(wal.list_ops("business"))
         self.assertEqual(self.resources(store),(0,0))
 
-    def test_cli_issue_lookup_static_rejection_and_ordinary_control(self):
+    @patch("gateforge.routing.readiness.shutil.which", return_value="recording")
+    def test_cli_issue_lookup_static_rejection_and_ordinary_control(self, _which):
         from test_batch3_drive_and_crossproof import _setup_workspace
         _,cfg,state,_,profile=_setup_workspace(self.root.parent)
         profile["integrations"]={"github":{"enabled":True}}
@@ -608,9 +609,11 @@ class BusinessGuards(unittest.TestCase):
                 store.create_run(run_id="business",project_id="demo",repo_id="github:org/sample",
                                  branch_name="topic",phase="MERGE",status="RUNNING",track="standard")
                 client=Mock()
-                client.branch_sha.return_value="a"*40
+                client.branch_sha.side_effect=lambda owner,repo,branch: ("a" if branch=="topic" else "b")*40
                 client.create_pull_request.return_value={"state":"open","number":7,
-                    "head":{"sha":"a"*40},"base":{"ref":"main"}}
+                    "head":{"sha":"a"*40,"ref":"topic","repo":{"full_name":"org/sample"}},
+                    "base":{"sha":"b"*40,"ref":"main","repo":{"full_name":"org/sample"}}}
+                store.update_run_cas("business",1,active_candidate_id="fixture")
                 def change_owner(*args):
                     fsm=RunStateMachine(store)
                     if outcome=="cancel":
@@ -624,7 +627,9 @@ class BusinessGuards(unittest.TestCase):
                 def send():
                     return wal.execute_with_wal(run_id="business",owner_epoch=1,op_type="pr_create",
                         idempotency_key="topic",request={"run_id":"business","repo_id":"github:org/sample",
-                            "branch_name":"topic","base_branch":"main","head_sha":"a"*40},
+                            "branch_name":"topic","base_branch":"main","head_sha":"a"*40,
+                            "head_branch":"topic","base_sha":"b"*40,"merge_tree_sha":"c"*40,
+                            "candidate_id":"fixture"},
                         dispatch_fn=lambda r:fn({**r,"owner_epoch":1}))
                 with patch("gateforge.cli.resolve_github_token",return_value="synthetic"), \
                      patch("gateforge.cli.GitHubClient",return_value=client):

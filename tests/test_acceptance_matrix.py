@@ -133,22 +133,10 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         return run
 
     def _advance_to_gate_done(self, run_id: str) -> dict:
-        run = self._start_sample_run(run_id, enter_implement=True)
-        ep = run["owner_epoch"]
-        h = self._make_handoff(run_id, 1, ep)
-        self.fsm.submit_handoff(run_id, ep, h, high_risk_paths=[])
-        v = build_verdict(
-            verdict_id=f"v_{run_id}",
-            run_id=run_id,
-            round_num=1,
-            bound_candidate_id=h["candidate"]["candidate_id"],
-            ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
-            findings=[],
-            oscillation_detected=False,
-        )
-        self.fsm.submit_verdict(run_id, ep, v)
-        self.store.add_receipt(run_id, ep, "merge_receipt", {"merged": True, "merge_sha": "e" * 40}, candidate_id=h["candidate"]["candidate_id"])
-        return self.fsm.mark_staging_not_applicable(run_id, ep)
+        from test_batch4_external_drive_and_crossproof_verify import _rehearse
+        self.store, _, _, _ = _rehearse(self, run_id, until="merge")
+        self.wal = ExternalWAL(self.store)
+        return self.store.get_run(run_id)
 
     def _make_handoff(self, run_id: str, round_num: int, epoch: int, **kw) -> dict:
         defaults = dict(
@@ -169,19 +157,22 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
 
     def test_A01_pr_create_crash_reconciles_without_duplicate(self) -> None:
         run = self._start_sample_run("run_a01")
+        request = {"repo_id": run["repo_id"], "head_branch": run["branch_name"],
+                   "base_branch": "develop", "head_sha": "a"*40, "base_sha": "b"*40,
+                   "merge_tree_sha": "c"*40, "candidate_id": "fixture"}
         with self.assertRaises(RuntimeError):
             self.wal.execute_with_wal(
                 run_id=run["run_id"],
                 owner_epoch=run["owner_epoch"],
                 op_type="pr_create",
                 idempotency_key="pr_create:run_a01",
-                request={"branch": "gateforge/run_a01"},
+                request=request,
                 dispatch_fn=lambda _: (_ for _ in ()).throw(RuntimeError("crash after remote PR created")),
             )
         reconciled = self.wal.reconcile_pending(
             run_id=run["run_id"],
             owner_epoch=run["owner_epoch"],
-            probe_fn=lambda op: ReconcileOutcome("CONFIRMED", {"pr_number": 42}),
+            probe_fn=lambda op: ReconcileOutcome("CONFIRMED", {**request, "pr_number": 42}),
         )
         self.assertEqual(reconciled[0]["state"], "CONFIRMED")
         self.assertEqual(reconciled[0]["result"]["pr_number"], 42)
@@ -196,25 +187,30 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             owner_epoch=run["owner_epoch"],
             op_type="pr_create",
             idempotency_key="pr_create:run_a01",
-            request={"branch": "gateforge/run_a01"},
+            request=request,
             dispatch_fn=_should_not_run,
         )
         self.assertEqual(calls, 0)
         self.assertEqual(again["state"], "CONFIRMED")
 
     def test_A02_merge_timeout_reconciles_without_duplicate_merge(self) -> None:
-        run = self._start_sample_run("run_a02")
+        from test_batch4_external_drive_and_crossproof_verify import _check_evidence, _merge, _rehearse
+        self.store, profile, _, _ = _rehearse(self, "run_a02")
+        self.wal = ExternalWAL(self.store)
+        run = self.store.get_run("run_a02")
+        request = {**_check_evidence(self.store, "run_a02"), "staging_required": False,
+                   "approval_policy": profile["approval_policy"]}
         with self.assertRaises(TimeoutError):
             self.wal.execute_with_wal(
                 run_id=run["run_id"],
                 owner_epoch=run["owner_epoch"],
                 op_type="pr_merge",
                 idempotency_key="merge:run_a02:cand1",
-                request={"pr_number": 7},
+                request=request,
                 dispatch_fn=lambda _: (_ for _ in ()).throw(TimeoutError("network timeout")),
             )
         # Simulate crash mid-RECONCILE as well: resume must still pick up RECONCILE state.
-        op = self.wal.list_ops(run["run_id"])[0]
+        op = self.wal.list_ops(run["run_id"])[-1]
         self.wal._transition_state(op["op_id"], run["run_id"], run["owner_epoch"], "RECONCILE")
         pending = self.wal.list_pending_reconcile(run["run_id"])
         self.assertEqual(len(pending), 1)
@@ -222,7 +218,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         done = self.wal.reconcile_pending(
             run_id=run["run_id"],
             owner_epoch=run["owner_epoch"],
-            probe_fn=lambda _: ReconcileOutcome("CONFIRMED", {"merged": True, "merge_sha": "d" * 40}),
+            probe_fn=lambda _: ReconcileOutcome("CONFIRMED", _merge(request)),
         )
         self.assertEqual(done[0]["state"], "CONFIRMED")
         self.assertEqual(self.wal.list_pending_reconcile(run["run_id"]), [])
@@ -390,7 +386,9 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
     def test_A15_fast_track_hitting_high_risk_path_auto_upgrades_to_heavy(self) -> None:
         run = self._start_sample_run("run_a15", track="fast", enter_implement=True)
         self.assertEqual(run["track"], "fast")
-        h = self._make_handoff("run_a15", 1, run["owner_epoch"], changed_files=["alembic/versions/001.py"])
+        h = self._make_handoff("run_a15", 1, run["owner_epoch"],
+                               changed_files=["app/service.py", "alembic/versions/001.py"])
+        self.assertTrue(h["control_plane_facts"]["scope_expanded"])
         updated = self.fsm.submit_handoff("run_a15", run["owner_epoch"], h, high_risk_paths=["alembic/"])
         self.assertEqual(updated["track"], "heavy")
         self.assertEqual(updated["status"], "WAITING_HUMAN")
@@ -516,20 +514,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             validate_verification_verdict(bad_verdict)
 
     def test_A23_no_staging_project_marks_phase_not_applicable(self) -> None:
-        run = self._start_sample_run("run_a23", enter_implement=True)
-        h = self._make_handoff("run_a23", 1, run["owner_epoch"])
-        self.fsm.submit_handoff("run_a23", run["owner_epoch"], h, high_risk_paths=[])
-        v = build_verdict(
-            verdict_id="v_a23",
-            run_id="run_a23",
-            round_num=1,
-            bound_candidate_id=h["candidate"]["candidate_id"],
-            ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
-            findings=[],
-            oscillation_detected=False,
-        )
-        self.fsm.submit_verdict("run_a23", run["owner_epoch"], v)
-        updated = self.fsm.mark_staging_not_applicable("run_a23", run["owner_epoch"])
+        updated = self._advance_to_gate_done("run_a23")
         self.assertEqual(updated["phase"], "GATE_DONE")
         self.assertEqual(updated["phase_results"]["STAGING_VERIFY"], "NOT_APPLICABLE")
 

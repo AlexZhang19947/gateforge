@@ -36,16 +36,16 @@ def _write_configs(cfg_root: Path, repo_dir: Path) -> None:
                 "allowed_data_tiers": ["public", "private"],
             },
             "auditor_pool": {
-                "provider": "anthropic",
-                "engine": "claude_cli",
-                "family": "anthropic",
+                "provider": "openai",
+                "engine": "codex_cli",
+                "family": "openai",
                 "allowed_data_tiers": ["public", "private"],
             },
         },
         "slots": {
             "slot:coordinator": {"pool": "primary_coder", "model": "gpt-6.2-sol", "effort": "medium"},
             "slot:coder": {"pool": "primary_coder", "model": "gpt-6.2-sol", "effort": "high"},
-            "slot:auditor": {"pool": "auditor_pool", "model": "claude-opus-4-6", "effort": "high"},
+            "slot:auditor": {"pool": "auditor_pool", "model": "auditor-fixture", "effort": "high"},
         },
     }
     profile = {

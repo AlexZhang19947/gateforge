@@ -422,9 +422,13 @@ class TestVerifyAndPr(unittest.TestCase):
             ],
             allow_findings_override=True,
         )
-        self.assertEqual(result["verdict"]["review_evidence"]["source"], "AUTHORIZED_OVERRIDE")
-        self.assertEqual(result["tribunal_decision"], "UPHELD")
-        self.assertEqual(result["phase"], "MERGE")
+        self.assertEqual(result["stop_reason"], "INDEPENDENT_REVIEW_REQUIRED")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["phase"], "VERIFY")
+        self.assertFalse(self._store().get_contracts(run_id, "verification_verdict.v1"))
+        second = run_independent_verify(run_id=run_id, state_root=self.state_root, repo_path=self.repo,
+                                        ci_exit_code=0, reviewer_adapter_override=MockReviewerAdapter(findings=[]))
+        self.assertEqual(second["phase"], "MERGE")
 
     def test_open_pr_with_wal_is_idempotent_and_records_pr_number(self) -> None:
         run_id = "run_pr_idempotent"
@@ -434,9 +438,12 @@ class TestVerifyAndPr(unittest.TestCase):
                                ci_exit_code=0, reviewer_adapter_override=MockReviewerAdapter(findings=[]))
         calls: list[dict[str, Any]] = []
 
+        from offline_release import enable_rehearsal
+        enable_rehearsal(self)
+
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             calls.append(request)
-            return {"pr_number": 321}
+            return {**request, "pr_number": 321}
 
         first = open_pr_with_wal(
             run_id=run_id,
@@ -487,9 +494,12 @@ class TestVerifyAndPr(unittest.TestCase):
         }
         calls: list[dict[str, Any]] = []
 
+        from offline_release import enable_rehearsal
+        enable_rehearsal(self)
+
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             calls.append(request)
-            return {"pr_number": 55}
+            return {**request, "pr_number": 55}
 
         with self.assertRaises(PolicyGateError):
             open_pr_with_wal(
@@ -613,6 +623,7 @@ class TestVerifyAndPr(unittest.TestCase):
             reviewer.invoke.return_value = EngineInvocationResult(
                 exit_code=0, stdout='{"findings":[]}', stderr="", declared_model="opencode-go/" + name,
                 actual_model=channel + "/" + name, session_id="ses_fixture", evidence_source="native_assistant_message",
+                cleanup_receipt={"reaped": True, "process_group_terminated": True},
                 native_steps=({"message_id": "msg_1", "provider": channel, "model": name,
                                "variant": variant, "finish": "stop"},))
             with self.assertRaises(RoutingPolicyError):

@@ -125,6 +125,9 @@ class _StubCoderAdapter:
 
     def invoke(self, *, prompt: str, cwd: str, model: str, effort: str, read_only: bool = False, timeout_seconds: float = 600.0) -> EngineInvocationResult:
         self.calls += 1
+        if self.filename == ".github/workflows/ci.yml":
+            (Path(cwd) / "app.py").write_text("VALUE = 2\n")
+        self.last_prompt = prompt
         target = Path(cwd) / self.filename
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(self.content.replace("{n}", str(self.calls)), encoding="utf-8")
@@ -329,6 +332,7 @@ class TestBatch3Drive(unittest.TestCase):
                 until="verify",
                 state_root=state_root,
                 config_root=config_root,
+                coder_adapter_override=_StubCoderAdapter(),
                 pre_review_fn=_hijack_epoch,
             )
             self.assertFalse(result["ok"])
@@ -484,6 +488,7 @@ class TestBatch3Drive(unittest.TestCase):
                 until="verify",
                 state_root=state_root,
                 config_root=config_root,
+                coder_adapter_override=_StubCoderAdapter(),
                 pre_review_fn=_external_wait,
             )
             self.assertFalse(res2["ok"])
@@ -534,7 +539,18 @@ class TestBatch3Drive(unittest.TestCase):
                 reviewer_adapter_override=reviewer,
             )
             self.assertFalse(res["ok"])
-            self.assertEqual(res["stop_reason"], "CI_EVIDENCE_STALE")
+            self.assertEqual(res["stop_reason"], "REWORK_APPROVAL_REQUIRED")
+            self.assertEqual(coder.calls, 1)
+            store = ControlPlaneStore(state_root / "state.db")
+            verdict = store.get_contracts("run_stale_ci", "verification_verdict.v1")[-1]
+            for _ in range(2):
+                res = drive_run_pipeline(
+                    run_id="run_stale_ci", until="verify", state_root=state_root, config_root=config_root,
+                    ci_exit_code=0, coder_adapter_override=coder, reviewer_adapter_override=reviewer,
+                    approve_rework=verdict["verdict_id"])
+                self.assertEqual(res["stop_reason"], "CI_EVIDENCE_STALE", res)
+            self.assertEqual(coder.calls, 2)
+            self.assertIn("Need second iteration", coder.last_prompt)
             self.assertEqual(reviewer.calls, 1)
 
             # Forbidden external write command in local checks must be blocked before execution.
@@ -820,6 +836,7 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
             # Persist and promote -> task_contract.v1 carries mapped ACs, expected_paths, and decision_evidence.
             write_rfc_artifact(artifact=artifact, state_root=state_root)
             contracts = promote_rfc_to_task_contracts(
+                approve_draft=True,
                 rfc_id=artifact["rfc_id"],
                 state_root=state_root,
                 project_id="proj-1",

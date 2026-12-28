@@ -67,6 +67,8 @@ def classify_ci_failure(
         return TriageDecision("FAILED", "BASELINE_BROKEN", False, "same failing check reproduces on base_sha")
 
     lower = log_text.lower()
+    if any(sig in lower for sig in _PRODUCT_SIGNATURES) and any(sig in lower for sig in _INFRA_SIGNATURES):
+        return TriageDecision("UNKNOWN", "UNKNOWN", False, "conflicting product and infrastructure signals")
     if any(sig in lower for sig in _PRODUCT_SIGNATURES):
         return TriageDecision("FAILED", "PRODUCT_DEFECT", False, "deterministic compile/test assertion failure")
     if any(sig in lower for sig in _INFRA_SIGNATURES):

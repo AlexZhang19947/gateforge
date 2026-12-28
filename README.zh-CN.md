@@ -46,7 +46,7 @@
 
 | 常见故障模式 | 纯 Prompt / 群聊多 Agent | GateForge 确定性控制面 |
 | :--- | :--- | :--- |
-| 自审放水 / 群聊互相附和 | 模型顺着前面话术点头，或自行驳回缺陷 | **三层多模型对抗**：跨家族盲审 `discuss`、剥离话术 `VERIFY`、容器反例一票否决 |
+| 自审放水 / 群聊互相附和 | 模型顺着前面话术点头，或自行驳回缺陷 | **三层多模型对抗**：草案审批、剥离话术 `VERIFY`、容器反例一票否决 |
 | 建 PR / 合入中途崩溃 | 重复开 PR 或盲目重试 | **外部副作用 WAL** + 幂等键 + `resume` 远端回读对账 |
 | 多控制器并发 / 人工手改 | 竞态覆写、状态错乱 | **SQLite `owner_epoch` CAS 栅栏**、`takeover`/`handback` 与全序短租约锁 |
 | Rebase 后旧审批失效 | 误用过期绿灯直接合入 | **统一 `candidate_id`** 自动作废过期审查与审批 |
@@ -57,7 +57,7 @@
 
 ## 三层多模型对抗验证
 
-1. **第一层 — 跨家族盲审（`gateforge discuss` / `promote`）**：写代码前，多个不同家族模型彼此隔离盲审同一方案（互不可见回复），提前暴露真实分歧与盲点，再将拍板项一键转为 `task_contract.v1`。
+1. **方案草稿**。命令行 `discuss` 保存用户约束，参与者讨论由独立的 Python 接口提供。只有经用户批准的草稿才能用 `promote --approve-draft` 生成合同。
 2. **第二层 — 剥离话术的纯证据裁判（`gateforge verify`）**：独立审查器**只看** `base..head` diff 与验收标准，绝不接收执行器自述草稿；所有缺陷锚定至 `HEAD`（无证据阻塞项升人工裁决、绝不静默丢弃），执行器无权自行驳回阻塞项。
 3. **第三层 — 加固容器反例一票否决沙箱**：不可信 PoC 运行在 `--network=none --read-only --cap-drop=ALL --user 65534:65534` 无凭据容器中，**仅当**无超时证明 `base PASS → head FAIL` 时才获得一票否决权。
 
@@ -85,7 +85,7 @@ flowchart LR
 ### 方式 A：智能体驱动（推荐）
 将 [`skills/gateforge/SKILL.md`](skills/gateforge/SKILL.md) 装入你的智能体，先用 **[`docs/SETUP.zh-CN.md`](docs/SETUP.zh-CN.md)** 顶部的填空模板一键配好，之后直接用自然语言推进真实任务：
 - **接手真实 GitHub Issue**：*“用 GateForge 接 Issue #42：先 `--dry-run` 给我看轨道和模型分配，我确认后再 `--execute` 到独立 `verify` 通过。”*
-- **模糊想法先盲审（Stage 0）**：*“先用 `gateforge discuss` 跨模型盲审「给导出接口加异步队列」的方案，定稿后再 `promote` 成交付单。”*
+- **模糊想法先起草（Stage 0）**：*“先用 `gateforge discuss` 跨模型起草「给导出接口加异步队列」的方案，定稿后再 `promote` 成交付单。”*
 - **随时人工介入**：*“暂停当前 run 让我手改几行（`takeover`）”* → *“我改完了，`handback` 交还给 GateForge 继续跑。”*
 
 ### 方式 B：终端 CLI（macOS / Linux / Windows）
@@ -103,12 +103,13 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 
 > **外置 Profile 分层默认 Crossproof 策略（v2.0.0）**：在 `~/.config/gateforge/profiles/<project>.json` 中可选配置 `crossproof` 块（`enabled_tiers: ["M", "L"]`、`enabled_risks: ["high"]`、`discuss_verifier`、`verify_verifier`、`bin`、`auto_trace_dir: true`），实现 S 级常规单保持轻量（`none`）、M/L 或 `high` 风险任务在 `discuss --project <p>` / `verify` / `drive` 自动启用 Crossproof 与 `.trace/<run_id>/` 自动绑定；开发版禁止用 CLI 降低强制验证要求，详见[配置说明](docs/SETUP.zh-CN.md)。
 
+开发版的返工批准、检查证据、历史恢复和真实执行边界见[交付验收约定](docs/DELIVERY.md)。
 ### CLI 核心命令速查（对齐 `cli.py`）
 
 | 命令 | 用途与安全边界 |
 | :--- | :--- |
 | `gateforge init --project <id>` / `doctor [--project <id>]` | 自动探测本机智能体，在外置 `~/.config/gateforge/` 生成配置（业务仓零污染），并自检 Python / CLI / 配置合法性。 |
-| `gateforge discuss --topic "<q>" [--project <id>] [--tier S\|M\|L] [--risk normal\|high] [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...]` | Stage 0 跨家族盲审。支持可选 Crossproof `decide` 预审（传 `--project` 且未显式指定 `--verifier` 时按 Profile 分层策略自动匹配，否则默认 `none`；CLI 显式 `--verifier` 始终优先；`crossproof` 模式下 fail-closed）。 |
+| `gateforge discuss --topic "<q>" [--project <id>] [--tier S\|M\|L] [--risk normal\|high] [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...] [--must-change ...]` | 建立待批准的草稿。显式参数不能取消强制验证。真实外部验证仍受隔离门禁限制。 |
 | `gateforge promote <rfc_id> [--approve-draft] --project <id> --repo <repo>` | 将拍板的 RFC 项转为 `task_contract.v1` JSON。 |
 | `gateforge run --project <id> --goal "<g>" [--repo <k>] [--gh-issue <N>] [--tier S\|M\|L] [--risk normal\|high] [--timeout <sec>] (--dry-run \| --execute)` | 零副作用预演（`--dry-run`）或在隔离 worktree 启动真实交付（`--execute`），支持 WAL 保护的 Issue 认领与幂等 linkback。 |
 | `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | 连续驱动已有 run 推进本地与外部阶段（默认 `--until verify`）。**`--until done` 仅推进至 `GATE_DONE` 并强制停在 `WAITING_HUMAN` / `PENDING_DONE`**，绝不自动置 `human_confirmed=True` 或直接进入 `CLOSED`。通过 SQLite 独占 lease（`drive:<run_id>`）防并发双驱动；等 CI/人工审批绝不持有 merge 锁；入锁前重新核验远端 live `head_sha`、`base_branch`、approver、Required CI 与锁 TTL。 |

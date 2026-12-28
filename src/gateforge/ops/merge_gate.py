@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from gateforge.core.fsm import HALTING_STATUSES, PolicyGateError, check_branch_and_production_gate
 from gateforge.core.locks import DomainClaimRegistry, OrderedLockManager
-from gateforge.core.store import ControlPlaneStore
-from gateforge.core.wal import ExternalWAL
+from gateforge.core.store import ControlPlaneStore, utc_now_iso
+from gateforge.core.wal import (
+    APPROVAL_FIELDS, PR_FIELDS, ExternalWAL, WALReconcileRequiredError, pr_number,
+    same_record, validate_external_result, validate_pr_identity,
+)
 from gateforge.ops.execution import guard_tx, require_release
 
 
@@ -213,29 +218,99 @@ def evaluate_remote_merge_readiness(
 
 
 def check_revision_evidence(remote, candidate):
-    """The remote reader must supply evidence for the protected, tested revision."""
-    if remote.get("base_sha") != candidate["base_sha"] or remote.get("head_sha") != candidate["head_sha"]:
-        raise MergeGateError("Remote base or head revision changed")
-    required = remote.get("required_checks")
-    reported = remote.get("check_runs")
-    if (not isinstance(required, list) or not required or not isinstance(reported, list)
-            or not isinstance(remote.get("required_apps"), dict)):
-        raise MergeGateError("Missing required check evidence")
-    if (any(not isinstance(name, str) or not name.strip() for name in required)
-            or len(required) != len(set(required))):
-        raise MergeGateError("Ambiguous required checks")
-    accepted = set()
-    for row in reported:
-        if (not isinstance(row, dict) or row.get("name") not in required
-                or row["name"] in accepted or row.get("head_sha") != candidate["head_sha"]
-                or row.get("conclusion") != "success" or row.get("status") != "completed"
-                or type(row.get("id")) is not int or row["id"] < 1
-                or type(row.get("app_id")) is not int or row["app_id"] < 1
-                or row.get("app_id") != (remote.get("required_apps") or {}).get(row["name"])):
-            raise MergeGateError("Stale or untrusted check evidence")
-        accepted.add(row["name"])
-    if accepted != set(required):
-        raise MergeGateError("Incomplete required checks")
+    from gateforge.core.wal import validate_check_evidence
+    try:
+        validate_check_evidence(remote, candidate)
+    except WALReconcileRequiredError as exc:
+        raise MergeGateError(str(exc)) from exc
+
+
+def _confirmed(conn, run, key, kind):
+    row = conn.execute("SELECT * FROM wal_ops WHERE run_id=? AND idempotency_key=? AND op_type=? "
+                       "AND state='CONFIRMED'", (run["run_id"], key, kind)).fetchone()
+    if not row:
+        raise MergeGateError("Missing confirmed " + kind)
+    op = ExternalWAL._row_to_dict(row)
+    validate_external_result(kind, op["result"], op["request"])
+    return op
+
+
+def confirmed_pr(conn, run, base_branch=None):
+    live = conn.execute("SELECT external_pr_number,active_candidate_id,track FROM runs WHERE run_id=?",
+                        (run["run_id"],)).fetchone()
+    if not live or any(live[key] != run[key] for key in live.keys()):
+        raise MergeGateError("PR or candidate changed")
+    candidate = require_release(conn, run)
+    op = _confirmed(conn, run, f"pr_create:{run['repo_id']}:{run['branch_name']}", "pr_create")
+    request = op["request"]
+    number = pr_number(op["result"])
+    expected = {**candidate, "repo_id": run["repo_id"], "head_branch": run["branch_name"],
+                "candidate_id": run["active_candidate_id"], "base_branch": base_branch or request["base_branch"]}
+    validate_pr_identity(request, expected)
+    if (request.get("run_id") != run["run_id"] or request.get("task_kind") != run["task_kind"]
+            or run["external_pr_number"] not in (None, number)):
+        raise MergeGateError("PR operation drift")
+    return {**{field: request[field] for field in PR_FIELDS}, "pr_number": number}
+
+
+def validate_remote(remote, identity):
+    from gateforge.core.wal import validate_merge_evidence
+    try:
+        validate_merge_evidence(remote, identity)
+    except WALReconcileRequiredError as exc:
+        raise MergeGateError(str(exc)) from exc
+
+
+def confirmed_merge(conn, run, base_branch=None, profile=None, *, record=False):
+    """Rebuild the same PR and merge chain on dispatch, resume, staging and closeout."""
+    rid, cid = run["run_id"], run["active_candidate_id"]
+    identity = confirmed_pr(conn, run, base_branch)
+    op = _confirmed(conn, run, f"merge:{run['repo_id']}:{rid}:{cid}", "pr_merge")
+    request = op["request"]
+    validate_remote(request, identity)
+    if (run["external_pr_number"] != identity["pr_number"] or request.get("run_id") != rid
+            or type(request.get("staging_required")) is not bool or not isinstance(request.get("approval_policy"), dict)
+            or (profile is not None and (request["approval_policy"] != (profile.get("approval_policy") or {})
+                                        or request["staging_required"] != bool(profile.get("environments"))))):
+        raise MergeGateError("Merge operation drift")
+    _validate_approval_policy(profile=request, approval_receipt={}, remote_state=request,
+                              is_high_risk=run["track"] == "heavy" or "HIGH_RISK_GATE" in run["phase_results"])
+    rows = conn.execute("SELECT * FROM receipts WHERE run_id=? AND candidate_id=? AND receipt_type='merge_receipt' "
+                        "ORDER BY receipt_id DESC", (rid, cid)).fetchall()
+    if len(rows) > 1 or (rows and not same_record(json.loads(rows[0]["payload_json"]), op["result"])):
+        raise MergeGateError("Conflicting merge receipt")
+    if record:
+        guard_tx(conn, run, "MERGE")
+        if not rows:
+            conn.execute("INSERT INTO receipts(run_id,candidate_id,receipt_type,payload_json,created_at) "
+                         "VALUES(?,?,'merge_receipt',?,?)",
+                         (rid, cid, json.dumps(op["result"], sort_keys=True), utc_now_iso()))
+        conn.execute("DELETE FROM domain_claims WHERE run_id=?", (rid,))
+    elif not rows:
+        raise MergeGateError("Missing merge receipt")
+    return {"candidate_id": cid, "payload": op["result"]}
+
+
+def validate_deployment(evidence, merge):
+    target = merge["payload"]
+    if not isinstance(evidence, dict):
+        raise DeploymentMismatchError("Missing deployment")
+    digest = evidence.get("expected_artifact_digest")
+    revision = target["merge_sha"]
+    if (evidence.get("status", "PASSED") != "PASSED" or evidence.get("merge_sha") != revision
+            or evidence.get("smoke_passed") is not True or not isinstance(digest, str)
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)):
+        raise DeploymentMismatchError("Missing staging digest, revision or smoke")
+    build = evidence.get("artifact")
+    if (not isinstance(build, dict) or build.get("digest") != digest or build.get("source_sha") != revision
+            or build.get("repo_id") != target["repo_id"] or build.get("candidate_id") != merge["candidate_id"]
+            or type(build.get("build_id")) is not int or build["build_id"] < 1):
+        raise DeploymentMismatchError("Missing build provenance")
+    for name in ("probe_before", "probe_after"):
+        probe = evidence.get(name)
+        if (not isinstance(probe, dict) or probe.get("deployed_sha") != revision
+                or probe.get("runtime_artifact_digest") != digest):
+            raise DeploymentMismatchError("Deployment changed or missing " + name)
 
 
 def execute_serial_merge(
@@ -257,6 +332,7 @@ def execute_serial_merge(
     approval_receipt: dict[str, Any],
     merge_dispatch_fn: Callable[[dict[str, Any]], dict[str, Any]],
     remote_state_fn: Callable[[], dict[str, Any]] | None = None,
+    expected_remote: dict | None = None,
     is_high_risk: bool | None = None,
     human_prod_approved: bool = False,
     human_hotfix_approved: bool = False,
@@ -319,7 +395,7 @@ def execute_serial_merge(
         # In-lock re-verification of lock validity, remote head/base, approval policy, and required CI.
         locks.assert_locks_valid(lock_keys=acquired, run_id=run_id, owner_epoch=owner_epoch)
         check_store_launch(store)
-        remote = remote_state_fn()
+        remote = deepcopy(remote_state_fn())
         if not isinstance(remote, dict):
             raise MergeGateError("remote_state_fn must return a dict of live remote PR/branch facts")
 
@@ -361,6 +437,8 @@ def execute_serial_merge(
         if (remote.get("approved_commit_id") != head_sha or remote.get("approved") is not True
                 or remote.get("approver") != approval_receipt.get("approver")):
             raise ApprovalStaleError("Approval is missing, withdrawn or bound to another revision")
+
+        request = {}
 
         def _verify_merge_invariants_in_tx(conn: Any) -> None:
             locks.assert_locks_valid_in_tx(
@@ -406,8 +484,21 @@ def execute_serial_merge(
             guard_tx(conn, run, "MERGE", own_operation=f"merge:{repo_id}:{run_id}:{active_candidate_id}")
             from gateforge.routing.readiness import check_frozen_policy
             check_frozen_policy(run, profile)
-            candidate = require_release(conn, run, head=head_sha)
-            check_revision_evidence(remote, candidate)
+            identity = confirmed_pr(conn, run, base_branch)
+            if (run["repo_id"] != repo_id or run["branch_name"] != head_branch or run["task_kind"] != task_kind
+                    or run["external_pr_number"] != identity["pr_number"] or head_sha != identity["head_sha"]):
+                raise MergeGateError("Merge target drift")
+            validate_remote(remote, identity)
+            for key in ("approval_id", "pr_number", "repo_id"):
+                if not same_record(approval_receipt.get(key), remote.get(key)):
+                    raise ApprovalStaleError("Approval identity drift")
+            if expected_remote is not None:
+                validate_remote(expected_remote, identity)
+                if any(not same_record(remote[k], expected_remote[k]) for k in APPROVAL_FIELDS):
+                    raise MergeGateError("Remote approval or CI changed inside merge lock")
+            request.update(identity, run_id=run_id, staging_required=bool(profile.get("environments")),
+                           approval_policy=deepcopy(profile.get("approval_policy") or {}))
+            request.update({key: remote[key] for key in APPROVAL_FIELDS})
             if extra_pre_dispatch_check is not None:
                 extra_pre_dispatch_check(conn)
 
@@ -423,19 +514,14 @@ def execute_serial_merge(
             owner_epoch=owner_epoch,
             op_type="pr_merge",
             idempotency_key=f"merge:{repo_id}:{run_id}:{active_candidate_id}",
-            request={
-                "repo_id": repo_id,
-                "base_branch": base_branch,
-                "head_branch": head_branch,
-                "head_sha": head_sha,
-                "base_sha": remote.get("base_sha"),
-                "candidate_id": active_candidate_id,
-            },
+            request=request,
             dispatch_fn=merge_dispatch_fn,
             pre_dispatch_tx_check=_verify_merge_invariants_in_tx,
         )
-        store.add_receipt(run_id, owner_epoch, "merge_receipt", op["result"] or {}, candidate_id=active_candidate_id)
-        claims.release_all(run_id, owner_epoch=owner_epoch)
+        with store.transaction(run_id=run_id) as conn:
+            if extra_pre_dispatch_check is not None:
+                extra_pre_dispatch_check(conn)
+            confirmed_merge(conn, run, base_branch, profile, record=True)
         return op
     finally:
         for key in reversed(acquired):
@@ -450,6 +536,7 @@ def verify_staging_deployment(
     probe_after: dict[str, Any],
     is_ancestor_fn: Callable[[str, str], bool],
     smoke_passed: bool,
+    artifact: dict[str, Any] | None = None,
 ) -> StagingVerifyOutcome:
     """Verify staging deployment via ancestry + immutable artifact digest + pre/post double probe."""
     before_sha = str(probe_before.get("deployed_sha", ""))
@@ -472,12 +559,17 @@ def verify_staging_deployment(
         "probe_before": probe_before,
         "probe_after": probe_after,
         "smoke_passed": smoke_passed,
+        "artifact": artifact,
     }
 
     # If another deployment landed mid-verification, mark SUPERSEDED rather than product failure.
     if after_sha != before_sha or after_digest != before_digest:
         return StagingVerifyOutcome("SUPERSEDED", "staging overwritten by newer deployment mid-verification", receipt)
 
-    if not smoke_passed:
+    if smoke_passed is not True:
         return StagingVerifyOutcome("FAILED", "staging smoke verification failed", receipt)
+    if not isinstance(artifact, dict) or not artifact.get("repo_id") or not artifact.get("candidate_id"):
+        raise DeploymentMismatchError("Missing build identity")
+    validate_deployment(receipt, {"payload": {"merge_sha": merge_sha, "repo_id": artifact["repo_id"]},
+                                  "candidate_id": artifact["candidate_id"]})
     return StagingVerifyOutcome("PASSED", "staging ancestry, digest, and smoke verified", receipt)

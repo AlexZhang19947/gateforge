@@ -82,7 +82,7 @@ def _build_reviewer_prompt(*, diff_text: str, acceptance_criteria: list[dict[str
         "You are an independent read-only code reviewer.\n"
         "Review the change strictly against the acceptance criteria below.\n"
         "Return ONLY a JSON object of the form "
-        '{"findings": [{"finding_id": "...", "severity": "blocking|warning|info", '
+        '{"reviewed_files":["..."],"resolved_ids":[],"findings": [{"finding_id": "...", "severity": "blocking|warning|info", '
         '"summary": "...", "evidence_refs": [{"path": "...", "lines": "start-end", '
         '"snippet_sha256": "..."}]}]}. Do not modify any files.\n\n'
         "## Acceptance Criteria\n"
@@ -168,6 +168,29 @@ def _parse_findings_from_stdout(stdout: str, *, strict=False) -> list[dict[str, 
     raise ReviewerOutputParseError("Expected a single findings object")
 
 
+def _review_response(stdout, paths, prior, rehearsal):
+    from gateforge.core.metering import unique_fields
+    try:
+        data = json.loads(stdout, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ReviewerOutputParseError("Malformed review") from exc
+    if rehearsal and isinstance(data, dict) and set(data) == {"findings"} and not prior:
+        return _checked_findings(data["findings"])
+    if not isinstance(data, dict) or set(data) != {"findings", "reviewed_files", "resolved_ids"}:
+        raise ReviewerOutputParseError("Missing review coverage")
+    for key in ("reviewed_files", "resolved_ids"):
+        items = data[key]
+        if (not isinstance(items, list) or not all(isinstance(x, str) for x in items)
+                or len(set(items)) != len(items)):
+            raise ReviewerOutputParseError("Invalid review coverage")
+    findings = _checked_findings(data["findings"])
+    remaining = {f["finding_id"] for f in findings if f["severity"] == "blocking"} & set(prior)
+    if (not paths or sorted(data["reviewed_files"]) != sorted(paths)
+            or set(data["resolved_ids"]) != set(prior) - remaining):
+        raise ReviewerOutputParseError("Incomplete review coverage or unresolved issues")
+    return findings
+
+
 def _latest_contract(store: ControlPlaneStore, run_id: str, schema_version: str) -> dict[str, Any]:
     contracts = store.get_contracts(run_id, schema_version)
     if not contracts:
@@ -184,12 +207,33 @@ def _normalize_verify_verifier(verifier: str | None) -> str:
     return mode
 
 
+def _bind_trace(directory, result, run_id, candidate):
+    import hashlib
+    from gateforge.core.metering import unique_fields
+    try:
+        raw = (directory / "manifest.json").read_bytes()
+        manifest = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, OSError, RecursionError) as exc:
+        raise CrossproofAdapterError("CROSSPROOF_TRACE_UNBOUND") from exc
+    summary = result.trace_summary
+    if (not candidate or not run_id or not isinstance(manifest, dict)
+            or manifest.get("run_id") != result.run_id or summary.get("run_id_dir_match") is not True
+            or hashlib.sha256(raw).hexdigest() != summary.get("manifest_sha256")
+            or not summary.get("events_count") or manifest.get("kind") != "verify"
+            or manifest.get("log_sha256") != result.log_sha256
+            or manifest.get("gateforge") != {"run_id": run_id, "stage": "VERIFY",
+                                             "candidate_id": candidate["candidate_id"],
+                                             "input_digest": digest(candidate)}):
+        raise CrossproofAdapterError("CROSSPROOF_TRACE_UNBOUND")
+
+
 def _run_post_verify_crossproof(
     *,
     verifier: str,
     repo_root: Path,
     task_contract: dict[str, Any],
     run_id: str | None = None,
+    candidate: dict | None = None,
     auto_trace_dir: bool = True,
     crossproof_trace_dir: Path | None = None,
     crossproof_xray_targets: Sequence[str] = (),
@@ -291,6 +335,8 @@ def _run_post_verify_crossproof(
             runner=crossproof_runner,
         )
 
+    if verify_result and verify_result.ok:
+        _bind_trace(resolved_trace, verify_result, run_id, candidate)
     overall_ok = mode != "crossproof" or verify_result is not None
     if xray_result is not None and not xray_result.ok:
         overall_ok = False
@@ -343,6 +389,7 @@ def run_independent_verify(
     repo_path: Path,
     ci_exit_code: int | None = None,
     ci_log_text: str = "",
+    ci_evidence: dict | None = None,
     reviewer_adapter_override: Any = None,
     findings_override: list[dict[str, Any]] | None = None,
     allow_findings_override: bool = False,
@@ -364,7 +411,7 @@ def run_independent_verify(
     """Run the independent read-only VERIFY reviewer loop and submit the verdict."""
     if verifier is not None:
         _normalize_verify_verifier(verifier)
-    if ci_exit_code is None or isinstance(ci_exit_code, bool):
+    if type(ci_exit_code) is not int:
         raise ValueError(
             "ci_exit_code must be explicitly provided from observed CI execution; optimistic default=0 is forbidden"
         )
@@ -407,7 +454,7 @@ def run_independent_verify(
         profile=eff_profile,
         stage="verify",
         tier=str(task_contract.get("tier") or ""),
-        risk="high" if run["track"] == "heavy" else str(task_contract.get("risk") or ""),
+        risk=str(task_contract.get("risk") or ""), heavy=run["track"] == "heavy",
         cli_verifier=verifier,
         cli_bin=crossproof_bin,
     )
@@ -449,8 +496,16 @@ def run_independent_verify(
             raise VerifyGitError("Review input drift")
 
     check_input()
-    triage = classify_ci_failure(exit_code=ci_exit_code, log_text=ci_log_text)
+    from gateforge.verification.observation import bind_ci
+    if ci_evidence is None and run["round"] > 1:
+        return {"ok": False, "passed": False, "stop_reason": "CI_EVIDENCE_STALE", "phase": "VERIFY"}
+    ci_digest, flags = bind_ci(store, run, head_sha, ci_exit_code, ci_log_text, ci_evidence, review_guard)
+    triage = classify_ci_failure(exit_code=ci_exit_code, log_text=ci_log_text, **flags)
     ci_triage = triage.to_contract_dict()
+    if ci_evidence is None and triage.category == "PRODUCT_DEFECT" and reviewer_adapter_override is None:
+        # Require an observed base comparison before ordering real product rework.
+        return {"ok": False, "passed": False, "stop_reason": "CI_EVIDENCE_REQUIRED",
+                "phase": "VERIFY", "ci_triage": ci_triage, "tribunal_decision": "BLOCKED"}
     if triage.category not in ("NONE", "PRODUCT_DEFECT"):
         # A runner failure is not a new review round. Only a fresh result on
         # the same candidate may unblock verification.
@@ -475,6 +530,12 @@ def run_independent_verify(
         raise VerifyGitError("Incomplete review coverage")
     acceptance_criteria = list(task_contract.get("acceptance_criteria") or [])
     prompt = _build_reviewer_prompt(diff_text=diff_text, acceptance_criteria=acceptance_criteria)
+    previous = store.get_contracts(run_id, "verification_verdict.v1")
+    prior_blockers = [f for f in previous[-1]["findings"] if f["severity"] == "blocking"] if previous else []
+    prior_ids = [f["finding_id"] for f in prior_blockers]
+    prompt += ("\nAlso include reviewed_files listing every reviewed path and resolved_ids listing "
+               "previous blockers verified resolved. Report remaining blockers under their original IDs.\n"
+               + json.dumps({"paths": sorted(covered_paths), "prior_blockers": prior_blockers}, sort_keys=True))
 
     verification_payload: dict[str, Any] | None = None
     invocation: EngineInvocationResult | None = None
@@ -489,7 +550,13 @@ def run_independent_verify(
                 or not all(isinstance(override_authority.get(k), str) and override_authority[k].strip()
                            for k in ("actor", "reason", "authorization_ref"))):
             raise PermissionError("Explicit candidate-bound override authority required")
-        raw_findings = [dict(f) for f in findings_override]
+        manual = _checked_findings(findings_override)
+        store.add_receipt(run_id, epoch, "manual_advice", redact_obj({
+            "authorization": {key: override_authority[key] for key in ("actor", "reason", "authorization_ref")},
+            "findings": manual, "round": run["round"],
+        }), candidate_id=bound_candidate_id)
+        return {"ok": True, "passed": False, "phase": "VERIFY", "run_id": run_id,
+                "stop_reason": "INDEPENDENT_REVIEW_REQUIRED", "findings": redact_obj(manual)}
     else:
         frozen_slots = (run.get("routing_snapshot") or {}).get("frozen_slots") or {}
         slot_cfg = frozen_slots.get("slot:auditor")
@@ -501,7 +568,10 @@ def run_independent_verify(
         if saved_review and saved_review["state"] != "PREPARED":
             if saved_review["state"] != "RESULT" or saved_review["role"] != "slot:auditor":
                 raise RoutingPolicyError("Unresolved review attempt")
-            binding = json.loads(saved_review["checkpoint"])["input"].get("runtime_binding")
+            recovered = json.loads(saved_review["checkpoint"])["input"]
+            if "ci" not in recovered:
+                raise VerifyGitError("LEGACY_REVIEW_MANUAL_REQUIRED: preserve original result")
+            binding = recovered.get("runtime_binding")
         else:
             adapter = delivery_adapter(slot_cfg, config_root or default_config_root(), st_root, run["project_id"],
                                        "slot:auditor", reviewer_adapter_override)
@@ -511,7 +581,7 @@ def run_independent_verify(
         if isinstance(adapter, OpenCodeCliAdapter):
             adapter.build_command(prompt=prompt, model=declared_model, effort=effort, read_only=True)
         attempt = Attempt.prepare(store, run, "slot:auditor",
-                                  {"prompt": digest(prompt), "head": head_sha,
+                                  {"prompt": digest(prompt), "head": head_sha, "ci": ci_digest,
                                    "runtime_binding": binding}, review_guard)
         state, checkpoint = attempt.read()
         if state == "PREPARED":
@@ -532,7 +602,10 @@ def run_independent_verify(
                     raise RoutingPolicyError(verification_payload["reason"])
                 raise RuntimeError("Independent reviewer did not complete")
             try:
-                raw_findings = _parse_findings_from_stdout(invocation.stdout, strict=True)
+                rehearsal = reviewer_adapter_override is not None or crossproof_runner is not None
+                raw_findings = _review_response(invocation.stdout, covered_paths, prior_ids, rehearsal)
+                verification_payload["origin"] = "rehearsal" if rehearsal else "native"
+                verification_payload["coverage_digest"] = digest(sorted(covered_paths))
             except ReviewerOutputParseError:
                 attempt.advance("DISPATCHED", "REJECTED", verification=verification_payload)
                 raise
@@ -572,7 +645,7 @@ def run_independent_verify(
         verifier=verifier_mode,
         repo_root=repo_root,
         task_contract=task_contract,
-        run_id=run_id,
+        run_id=run_id, candidate=candidate,
         auto_trace_dir=eff_auto_trace_dir,
         crossproof_trace_dir=crossproof_trace_dir,
         crossproof_xray_targets=crossproof_xray_targets,
@@ -599,22 +672,20 @@ def run_independent_verify(
     )
 
     check_input()
-    source = "AUTHORIZED_OVERRIDE" if findings_override is not None else "NATIVE_MODEL_REVIEW"
+    source = "NATIVE_MODEL_REVIEW" if verification_payload.get("origin") == "native" else "REHEARSAL"
     proof = {
         "source": source, "verdict_id": verdict["verdict_id"], "candidate_id": bound_candidate_id,
         "verdict_digest": digest(redact_obj(verdict)), "files_digest": digest(changed_files),
         "routing_digest": digest(run["routing_snapshot"]),
         "verification": verification_payload,
-        "authorization": ({key: override_authority[key] for key in ("actor", "reason", "authorization_ref")}
-                          if findings_override is not None else None),
+        "ci_digest": ci_digest,
     }
     proof = redact_obj(proof)
     receipt_id = store.add_receipt(run_id, epoch, "review_authority", proof, candidate_id=bound_candidate_id)
     verdict["review_evidence"] = {"id": receipt_id, "digest": digest(proof), "source": source}
     def finish_review(conn):
         review_guard(conn)
-        if findings_override is None:
-            attempt.advance_tx(conn, "RESULT", "APPLIED", verdict_id=verdict["verdict_id"])
+        attempt.advance_tx(conn, "RESULT", "APPLIED", verdict_id=verdict["verdict_id"])
 
     fsm = RunStateMachine(store)
     updated_run = fsm.submit_verdict(
@@ -667,26 +738,9 @@ def _resolve_base_branch(
     return str(topo.get("integration_branch") or topo.get("production_branch") or "main")
 
 
-def _extract_pr_number(result: Any) -> int | None:
-    if isinstance(result, bool):
-        return None
-    if isinstance(result, int):
-        return result
-    if isinstance(result, str) and result.strip().isdigit():
-        return int(result.strip())
-    if isinstance(result, dict):
-        for key in ("pr_number", "number", "id"):
-            value = result.get(key)
-            if isinstance(value, bool):
-                continue
-            if isinstance(value, int):
-                return value
-            if isinstance(value, str) and value.strip().isdigit():
-                return int(value.strip())
-        nested = result.get("pr")
-        if isinstance(nested, dict):
-            return _extract_pr_number(nested)
-    return None
+def _extract_pr_number(result: Any) -> int:
+    from gateforge.core.wal import pr_number
+    return pr_number(result)
 
 
 def open_pr_with_wal(
@@ -752,17 +806,26 @@ def open_pr_with_wal(
         "candidate_id": run.get("active_candidate_id"),
     }
     key = f"pr_create:{repo_id}:{branch_name}"
+    prior = wal.get_op_by_key(key)
+    if run.get("external_pr_number") is not None and (not prior or prior["state"] != "CONFIRMED"):
+        raise VerifyGitError("Missing original PR operation")
 
     def before_write(conn: Any) -> None:
         from gateforge.routing.quota import require_capacity
         require_capacity(conn, None)
         guard_tx(conn, run, "MERGE", own_operation=key)
+        if conn.execute("SELECT external_pr_number FROM runs WHERE run_id=?", (run_id,)).fetchone()[0] != run["external_pr_number"]:
+            raise VerifyGitError("PR number changed")
         verified = require_release(conn, run, head=request.get("head_sha"))
         if pre_dispatch_tx_check:
             pre_dispatch_tx_check(conn)
             require_capacity(conn, None)
         for field in ("base_sha", "head_sha", "merge_tree_sha"):
-            request[field] = verified[field]
+            if request.setdefault(field, verified[field]) != verified[field]:
+                raise VerifyGitError("PR candidate drift")
+        from gateforge.core.wal import validate_pr_identity
+        validate_pr_identity(request, verified | {"head_branch": branch_name, "base_branch": resolved_base_branch,
+                                                  "repo_id": repo_id, "candidate_id": run["active_candidate_id"]})
 
     with store.transaction(run_id=run_id) as conn:
         before_write(conn)
@@ -785,7 +848,9 @@ def open_pr_with_wal(
 
     pr_number = _extract_pr_number(op.get("result"))
     updated_run = run
-    if pr_number is not None:
+    if run.get("external_pr_number") not in (None, pr_number):
+        raise VerifyGitError("PR number drift")
+    if run.get("external_pr_number") is None:
         updated_run = store.update_run_cas(
             run_id,
             epoch,

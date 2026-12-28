@@ -144,15 +144,7 @@ class TestDiscussAndPromote(unittest.TestCase):
                 state_root=state_root,
                 project_id="proj-1",
                 repo_id="repo-1",
-                items=[
-                    {
-                        "id": "item-approved",
-                        "title": "Add sandbox",
-                        "status": "approved",
-                        "acceptance_criteria": ["sandbox blocks network"],
-                    },
-                    {"id": "item-draft", "title": "Draft idea", "status": "draft"},
-                ],
+                approve_draft=True,
             )
             self.assertEqual(len(contracts), 1)
             contract = validate_task_contract(contracts[0])

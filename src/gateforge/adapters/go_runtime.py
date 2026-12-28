@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from gateforge.adapters.isolation import clean_env, sandbox
+from gateforge.adapters.isolation import IsolationError, clean_env, sandbox
 from gateforge.adapters.opencode_cli import GO_TITLE, OpenCodeCliAdapter
 from gateforge.adapters.process_utils import run_in_process_group
 from gateforge.core.metering import HOOK_DENIALS
@@ -68,7 +68,7 @@ def _access(slot, auth, usage, attestation, now):
     workspace = reference((current.get("workspace") or {}).get("id"))
     require(workspace == policy["workspace_ref"], "WORKSPACE_MISMATCH")
     go = current.get("go")
-    require(isinstance(go, dict) and go.get("active", True) is True, "GO_UNAVAILABLE")
+    require(isinstance(go, dict) and go.get("active") is True, "GO_UNAVAILABLE")
     windows = {}
     for name in ("rolling", "weekly", "monthly"):
         window = go.get(name) or {}
@@ -83,10 +83,14 @@ def _access(slot, auth, usage, attestation, now):
             and attestation.get("use_balance") is False, "BILLING_UNVERIFIED")
     for settings in (current, go):
         for key in ("useBalance", "allowPaidFallback", "autoPurchase"):
-            require(settings.get(key, False) is False, "PAID_FALLBACK_ENABLED")
+            require(key in settings, "BILLING_UNVERIFIED")
+            require(settings[key] is False, "PAID_FALLBACK_ENABLED")
+    budget = zero_budget(current, now)
+    reset = next(b["resetsAt"] for b in current["budgets"] if reference(b["id"]) == budget)
     return {"account_ref": account, "workspace_ref": workspace, "used_pct": windows,
-            "zero_budget_ref": zero_budget(current, now),
-            "billing_source": "operator_attestation", "checked_at": start, "expires_at": end}
+            "zero_budget_ref": budget, "budget_reset_ms": reset,
+            "billing_source": "provider_controls_and_attestation", "settlement": "UNKNOWN",
+            "checked_at": start, "expires_at": end}
 
 
 def evaluate(slot, auth, usage, catalog, attestation, now):
@@ -152,18 +156,18 @@ export default {
             connections[0].method !== 'oauth' ||
             sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT) deny('ACCOUNT_MISMATCH')
         if (sha(current.workspace.id) !== env.GF_WORKSPACE) deny('WORKSPACE_MISMATCH')
-        if (!current.go || ('active' in current.go && current.go.active !== true)) deny('GO_UNAVAILABLE')
+        if (current.go?.active !== true) deny('GO_UNAVAILABLE')
         const budgets = current.budgets
         if (!Array.isArray(budgets) || new Set(budgets.map(b => b.id)).size !== budgets.length ||
             !budgets.every(b => typeof b.id === 'string' && b.id.trim()) ||
             !budgets.some(b => b.coverage === 'all' && b.per === 'set' && b.scope === 'each' &&
               b.shared === false && b.limit === 0 && b.picked === false && !('inputPriceAtLeast' in b) &&
               Array.isArray(b.models) && b.models.length === 0 && Array.isArray(b.vendors) && !b.vendors.length &&
-              Number.isSafeInteger(b.resetsAt) && b.resetsAt > Date.now() &&
+              Number.isSafeInteger(b.resetsAt) && b.resetsAt > Date.now() && b.resetsAt === Number(env.GF_RESET) &&
               sha(b.id) === env.GF_BUDGET)) deny('ZERO_BUDGET_UNVERIFIED')
         for (const settings of [current,current.go]) {
           for (const key of ['useBalance','allowPaidFallback','autoPurchase'])
-            if (key in settings && settings[key] !== false) deny('PAID_FALLBACK_ENABLED')
+            if (settings[key] !== false) deny('BILLING_UNVERIFIED')
         }
         for (const key of ['rolling','weekly','monthly']) {
           const w = current.go[key]
@@ -403,14 +407,15 @@ class GoRuntime:
                 and (home / "guard" / "index.js").read_text() == _PLUGIN, "NATIVE_CONTEXT_REQUIRED")
         executable, proof, _, proof_hash = self._binding()
         require(args[0] == str(executable), "UNAPPROVED_EXECUTABLE")
-        dynamic = {"GF_BUDGET", "GF_EXPIRY", "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
+        dynamic = {"GF_BUDGET", "GF_RESET", "GF_EXPIRY", "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
                    "GF_MIN_REMAINING", "GF_PRIMARY", "GF_HTTP", "GF_CATALOG"}
         require({k: v for k, v in env.items() if k not in dynamic} == base, "NATIVE_CONTEXT_REQUIRED")
         metadata = (["auth", "list", "--format", "json"], ["api", "experimental.usage.limits"], ["models"])
         tail = ["--standalone", "--log-level", "none"]
         prompt = None
         if args[1] == "run":
-            require(env.get("GF_BUDGET") == self.report.get("zero_budget_ref") and env.get("GF_BUDGET"),
+            require(env.get("GF_BUDGET") == self.report.get("zero_budget_ref") and env.get("GF_BUDGET")
+                    and env.get("GF_RESET") == str(self.report["budget_reset_ms"]),
                     "ZERO_BUDGET_UNVERIFIED")
             require(active_dispatch() is not None and self.identity and env.get("GF_PRIMARY")
                     and env.get("GF_HTTP") and not env.get("GF_CATALOG"), "GO_DISPATCH_NOT_BOUND")
@@ -501,8 +506,11 @@ class GoRuntime:
         usage = metadata("api", "experimental.usage.limits")
         access = _access(self.slot, auth, usage, proof, time.time())
         budget = access["zero_budget_ref"]
-        require(self.report.get("zero_budget_ref", budget) == budget, "ZERO_BUDGET_UNVERIFIED")
+        reset = access["budget_reset_ms"]
+        require(self.report.get("zero_budget_ref", budget) == budget
+                and self.report.get("budget_reset_ms", reset) == reset, "ZERO_BUDGET_UNVERIFIED")
         env["GF_BUDGET"] = budget
+        env["GF_RESET"] = str(reset)
         policy = self.slot["subscription_policy"]
         env.update(GF_EXPIRY=str(proof["expires_at"]), GF_PROOF=str(self.approval), GF_PROOF_HASH=proof_hash,
                    GF_ACCOUNT=policy["account_ref"], GF_WORKSPACE=policy["workspace_ref"],

@@ -15,6 +15,27 @@ from gateforge.routing.policy import build_frozen_routing_snapshot, RoutingPolic
 from test_batch3_drive_and_crossproof import _setup_workspace
 
 
+_HOOK_SETUP = """
+import plugin from './guard/index.js'
+import cp from 'node:child_process'
+import {syncBuiltinESMExports} from 'node:module'
+cp.execFileSync = (bin, args, opts) => {
+  if (bin !== process.execPath || args.join(' ') !== 'api experimental.usage.limits --standalone --log-level none'
+      || opts.env.GF_CATALOG || opts.env.GF_PRIMARY || opts.env.GF_HTTP || opts.shell || opts.env.OPENCODE_DB !== process.env.OPENCODE_DB) process.exit(77)
+  return process.env.USAGE_FIXTURE
+}
+syncBuiltinESMExports()
+const hooks = {}
+const ctx = {
+  session:{hook:(k,fn)=>{hooks[k]=fn}},
+  integration:{list:()=>({data:JSON.parse(process.env.AUTH_FIXTURE)})},
+  model:{list:()=>JSON.parse(process.env.MODEL_FIXTURE)}
+}
+await plugin.setup(ctx)
+const e = {sessionID:'ses_original',kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+"""
+
+
 def _finished(*args):
     from gateforge.adapters.process_utils import ProcessResult
     return ProcessResult(*args, cleanup_receipt={"reaped": True, "process_group_terminated": True})
@@ -71,6 +92,16 @@ class PolicyTests(unittest.TestCase):
             custody = patch("gateforge.adapters.go_runtime.require_host_custody", return_value=None)
             custody.start()
             self.addCleanup(custody.stop)
+            from gateforge.routing.readiness import route_readiness
+            def recorded_route(*args, **kwargs):
+                report = route_readiness(*args, **kwargs)
+                for role in report["roles"].values():
+                    if "reasons" in role:
+                        role["reasons"] = [r for r in role["reasons"] if r != "GO_HOST_CUSTODY_UNAVAILABLE"]
+                return report
+            readiness = patch("gateforge.routing.readiness.route_readiness", side_effect=recorded_route)
+            readiness.start()
+            self.addCleanup(readiness.stop)
         from gateforge.adapters.go_runtime import reference, GoRuntime
         import time
         self.slot["subscription_policy"] = dict(account_ref=reference("private-credential"),
@@ -80,6 +111,9 @@ class PolicyTests(unittest.TestCase):
                                                          "id": "private-credential"}]}]
         self.usage = {"data": {"workspace": {"id": "private-workspace"}, "go": {
             k: {"limited": False, "percent": 23} for k in ("rolling", "weekly", "monthly")}}}
+        settings = dict(useBalance=False, allowPaidFallback=False, autoPurchase=False)
+        self.usage["data"].update(settings)
+        self.usage["data"]["go"].update(settings, active=True)
         self.usage["data"]["budgets"] = [
             dict(id="offline-budget", scope="each", coverage="all", per="set", limit=0, picked=False,
                  models=[], vendors=[], shared=False, resetsAt=int(time.time() + 3600) * 1000)
@@ -118,6 +152,8 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("--auto", args)
         self.assertNotIn("GF_PRIVATE_MARKER", env)
         if args[1] == "run":
+            if runtime.mode == "implement" and (Path(cwd) / "app.py").is_file():
+                (Path(cwd) / "app.py").write_text("VALUE = 2\n")
             options = args[:-2] if args[-2] == "--" else args
             self.assertEqual(options.count("--title"), 1)
             self.assertEqual(options[-2:], ["--title", "GateForge"])
@@ -165,6 +201,30 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(case=n), self.assertRaises(RoutingPolicyError):
                 self.runtime.preflight()
         self.assertFalse(any(a[1] == "run" for a, _, _ in self.calls))
+
+    def test_payment_switches_cannot_be_inferred_from_attestation(self):
+        from copy import deepcopy
+        import time
+        from gateforge.adapters.go_runtime import _access
+        self.configure()
+        def inspect(usage):
+            return _access(self.policy, self.auth, usage, self.proof, time.time())
+        self.assertEqual(inspect(self.usage)["settlement"], "UNKNOWN")
+        for scope in ("data", "go"):
+            for key in ("allowPaidFallback", "autoPurchase", "useBalance"):
+                for value in (None, 0, True):
+                    usage = deepcopy(self.usage)
+                    settings = usage["data"] if scope == "data" else usage["data"]["go"]
+                    if value is None:
+                        del settings[key]
+                    else:
+                        settings[key] = value
+                    with self.subTest(scope=scope, key=key, value=value), self.assertRaises(RoutingPolicyError):
+                        inspect(usage)
+        self.runtime.preflight()
+        self.usage["data"]["budgets"][0]["resetsAt"] += 1
+        with self.assertRaisesRegex(RoutingPolicyError, "ZERO_BUDGET_UNVERIFIED"):
+            self.runtime.preflight()
 
     def test_ac17_static_doctor_and_preview_no_dynamic_calls(self):
         from gateforge.ops.doctor import run_doctor
@@ -216,7 +276,8 @@ class PolicyTests(unittest.TestCase):
             forbidden.assert_not_called()
 
     @patch("gateforge.routing.readiness.codex_incompatibility", return_value=None)
-    def test_ordinary_id_is_reserved_before_worktree_creation(self, _compatible_cli):
+    @patch("gateforge.routing.readiness.shutil.which", return_value="/synthetic/codex")
+    def test_ordinary_id_is_reserved_before_worktree_creation(self, _binary, _compatible_cli):
         import sqlite3
         from gateforge.core.store import ControlPlaneStore
         self.models["slots"]["slot:coder"] = dict(pool="primary_coder",model="gpt-coder",effort="high")
@@ -755,7 +816,8 @@ class PolicyTests(unittest.TestCase):
                             if failure=="quota":
                                 self.usage["data"]["go"]["weekly"]["limited"] = True
                         if entry=="verify" and (args[1]=="run" or "session.message.list" in args):
-                            return _finished(0,raw.stdout.replace('"OK"',json.dumps('{"findings":[]}')),"")
+                            answer = json.dumps(dict(findings=[], reviewed_files=["app/service.py"], resolved_ids=[]))
+                            return _finished(0,raw.stdout.replace('"OK"',json.dumps(answer)),"")
                         return raw
                     GoRuntime._run.side_effect = recorded
                     try:
@@ -900,12 +962,18 @@ class PolicyTests(unittest.TestCase):
         from gateforge.core.store import ControlPlaneStore
         from test_batch3_drive_and_crossproof import _StubReviewerAdapter
         from test_execution_identity import history
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("offline implementation hook exercise requires Node")
         self.configure()
         original = self.respond
         stream, page = history()
         edit_id = "msg_edit"
         common = dict(sessionID="ses_original", messageID=edit_id)
-        done = {"status": "completed"}
+        done = {"status": "completed", "input": {"filePath": "app.py", "oldString": "1", "newString": "3"},
+                "output": "VALUE = 3\n"}
         stream[3:3] = [
             dict(sessionID="ses_original", type="step_start", part=common),
             dict(sessionID="ses_original", type="tool_use", part=dict(common, id="call_edit", tool="edit", state=done)),
@@ -918,13 +986,49 @@ class PolicyTests(unittest.TestCase):
         def provider(runtime, args, home, env, cwd, timeout):
             if args[1] == "run":
                 self.assertEqual(runtime.mode, "implement")
-                _mark_request(env)
-                for key in ("GF_PRIMARY", "GF_HTTP"):
-                    for index in (2, 3):
-                        Path(env[key]).with_suffix(f".{index}").touch(mode=0o600)
+                (home / "package.json").write_text('{"type":"module"}')
+                code = _HOOK_SETUP + """
+import fs from 'node:fs'
+const file = process.env.WORK_FILE
+const observed = []
+for (let step = 1; step <= 3; step++) {
+  const tools = {read:{},edit:{},bash:{},task:{}}
+  await hooks.context({...e, tools, system:[], options:{}})
+  if (!tools.read || !tools.edit || tools.bash || tools.task) process.exit(77)
+  await hooks['model.request'](e)
+  if (step === 2 && process.env.REVOKE) {
+    const usage = JSON.parse(process.env.USAGE_FIXTURE)
+    delete usage.data.go.autoPurchase
+    process.env.USAGE_FIXTURE = JSON.stringify(usage)
+  }
+  await hooks['http.request'](e)
+  if (step === 1) observed.push(fs.readFileSync(file, 'utf8'))
+  if (step === 2) {
+    fs.writeFileSync(file, observed[0].replace('VALUE = 1', 'VALUE = 3'))
+    observed.push(fs.readFileSync(file, 'utf8'))
+  }
+}
+console.log(JSON.stringify(observed))
+"""
                 file = Path(cwd) / "app.py"
-                self.assertIn("VALUE = 1", file.read_text())
-                file.write_text("VALUE = 3\n")
+                fixture = {**env, "WORK_FILE": str(file), "AUTH_FIXTURE": json.dumps(self.auth),
+                           "USAGE_FIXTURE": json.dumps(self.usage)}
+                def exercise(**overrides):
+                    return subprocess.run([node, "--input-type=module", "-e", code], cwd=home,
+                                          env={**fixture, **overrides}, timeout=10, capture_output=True)
+                before = file.read_text()
+                denied = exercise(REVOKE="1", GF_PRIMARY=str(home / "blocked"), GF_HTTP=str(home / "transfer"))
+                self.assertEqual(denied.returncode, 76, denied.stderr[:160])
+                self.assertEqual((home / "blocked.denied").read_text(), "BILLING_UNVERIFIED")
+                self.assertTrue((home / "blocked.2").exists())
+                self.assertFalse((home / "transfer.2").exists())
+                self.assertEqual(file.read_text(), before)
+                passed = exercise()
+                self.assertEqual(passed.returncode, 0, passed.stderr[:160])
+                self.assertEqual(json.loads(passed.stdout), [before, file.read_text()])
+                for i, output in enumerate(json.loads(passed.stdout)):
+                    stream[1 + 3*i]["part"]["state"]["output"] = output
+                    page["data"][i]["content"][0]["state"]["output"] = output
                 return _finished(0, "\n".join(map(json.dumps, stream)), "")
             if "session.message.list" in args:
                 return _finished(0, json.dumps(page), "")
@@ -1074,24 +1178,7 @@ class PolicyTests(unittest.TestCase):
         home.mkdir()
         env = self.runtime._environment(home, home)
         self.runtime._inspect(home, env, home)
-        code = """
-import plugin from './guard/index.js'
-import cp from 'node:child_process'
-import {syncBuiltinESMExports} from 'node:module'
-cp.execFileSync = (bin, args, opts) => {
-  if (bin !== process.execPath || args.join(' ') !== 'api experimental.usage.limits --standalone --log-level none'
-      || opts.env.GF_CATALOG || opts.env.GF_PRIMARY || opts.env.GF_HTTP || opts.shell || opts.env.OPENCODE_DB !== process.env.OPENCODE_DB) process.exit(77)
-  return process.env.USAGE_FIXTURE
-}
-syncBuiltinESMExports()
-const hooks = {}
-const ctx = {
-  session:{hook:(k,fn)=>{hooks[k]=fn}},
-  integration:{list:()=>({data:JSON.parse(process.env.AUTH_FIXTURE)})},
-  model:{list:()=>JSON.parse(process.env.MODEL_FIXTURE)}
-}
-await plugin.setup(ctx)
-const e = {sessionID:'session',kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+        code = _HOOK_SETUP + """
 // OpenCode 2.6.7 prepares the title provider before it consumes the fixed result.
 const ordering = process.env.TEST_ORDER
 const title = async () => {

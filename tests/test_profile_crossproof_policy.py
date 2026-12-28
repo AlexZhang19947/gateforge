@@ -367,6 +367,8 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
             )
             _make_fake_trace_dir(repo, "run_other_newer")
             run_trace = _make_fake_trace_dir(repo, "run_m_normal")
+            from offline_adapters import bind_trace_fixture
+            bind_trace_fixture(run_trace, state_root, "run_m_normal")
             cmds_m: list[list[str]] = []
             res_m = run_independent_verify(
                 run_id="run_m_normal",
@@ -522,6 +524,8 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
                 head_sha=head_sha,
             )
             run_trace = _make_fake_trace_dir(repo, "run_drv_high")
+            from offline_adapters import bind_trace_fixture
+            bind_trace_fixture(run_trace, state_root, "run_drv_high")
             dry_h = drive_run_pipeline(
                 run_id="run_drv_high",
                 until="verify",

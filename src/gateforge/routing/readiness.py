@@ -33,13 +33,17 @@ def codex_incompatibility(binary="codex"):
     return None
 
 
-def route_readiness(route, profile, tier, risk):
+def route_readiness(route, profile, tier, risk, *, heavy=False):
     """Report all known blockers without implying runtime or billing authorization."""
     roles = {}
     blockers = []
     for role in ("slot:coordinator", "slot:coder", "slot:auditor"):
         slot = route["frozen_slots"].get(role, {})
-        adapter = slot.get("adapter")
+        from gateforge.routing.identity import resolve_adapter
+        try:
+            adapter = resolve_adapter(slot) if slot else None
+        except ValueError:
+            adapter = None
         problems = []
         if role == "slot:coordinator":
             roles[role] = {"adapter": adapter, "state": "COORDINATION_ONLY"}
@@ -54,10 +58,10 @@ def route_readiness(route, profile, tier, risk):
             else:
                 problems.append("OPENCODE_ISOLATION_REQUIRED")
         elif adapter == "codex_cli":
-            if not shutil.which("codex"):
-                problems.append("CODEX_NOT_INSTALLED")
-            elif problem := codex_incompatibility():
+            if problem := codex_incompatibility():
                 problems.append(problem)
+            elif not shutil.which("codex"):
+                problems.append("CODEX_NOT_INSTALLED")
         elif adapter == "orca_host":
             if not shutil.which("orca"):
                 problems.append("ORCA_NOT_INSTALLED")
@@ -66,18 +70,25 @@ def route_readiness(route, profile, tier, risk):
         roles[role] = {"adapter": adapter, "state": "BLOCKED" if problems else "NOT_CHECKED",
                        "reasons": problems}
         blockers.extend(problems)
-    check = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier, risk=risk)
+    check = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier, risk=risk, heavy=heavy)
     if check["verifier"] == "crossproof" or (check["verifier"] == "auto" and shutil.which(check["bin"])):
         blockers.append("CROSSPROOF_ISOLATION_REQUIRED")
     return {"roles": roles, "status": "BLOCKED" if blockers else "NOT_CHECKED",
             "blockers": list(dict.fromkeys(blockers)), "authorized": False}
 
 
+def require_roles(route, *, rehearsal=False, roles=("slot:coder", "slot:auditor")):
+    report = route_readiness(route, {}, "S", "normal")
+    for role in roles:
+        for problem in report["roles"][role]["reasons"]:
+            if rehearsal and problem in {"CODEX_NOT_INSTALLED", "CODEX_TURN_MODEL_UNAVAILABLE",
+                                         "ORCA_NOT_INSTALLED"}:
+                continue
+            raise RoutingPolicyError(problem)
+
+
 def check_codex_route(route):
-    if any(route["frozen_slots"].get(role, {}).get("adapter") == "codex_cli"
-           for role in ("slot:coder", "slot:auditor")):
-        if reason := codex_incompatibility():
-            raise RoutingPolicyError(reason)
+    require_roles(route, roles=tuple(route["frozen_slots"]))
 
 
 def check_frozen_policy(run, profile):

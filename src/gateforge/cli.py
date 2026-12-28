@@ -84,7 +84,7 @@ def compute_dry_run_plan(
         track = max((track, minimum_track), key=("fast", "standard", "heavy").index)
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
     from gateforge.routing.readiness import route_readiness
-    readiness = route_readiness(routing, profile, tier, "high" if track == "heavy" else risk)
+    readiness = route_readiness(routing, profile, tier, risk, heavy=track == "heavy")
     staging_applicable = len(profile.get("environments", [])) > 0
     resolved_base_branch = str(repo_cfg.get("default_base_branch") or "main")
     release_topology = profile.get("release_topology", {})
@@ -108,7 +108,7 @@ def compute_dry_run_plan(
     if gh_issue is not None:
         plan["gh_issue"] = gh_issue
         gh_enabled = bool((profile.get("integrations") or {}).get("github", {}).get("enabled", False))
-        if gh_enabled:
+        if gh_enabled and not readiness["blockers"]:
             plan["issue_claim_check"] = check_issue_claim_status(
                 repo_id=repo_cfg["repo_id"],
                 issue_number=gh_issue,
@@ -239,11 +239,21 @@ def _build_pr_dispatch_fn(
         if not expected or client.branch_sha(owner, repo, branch) != expected:
             raise RuntimeError("Remote head differs from verified candidate")
 
+        require_current()
+        if not request.get("base_sha") or client.branch_sha(owner, repo, base) != request["base_sha"]:
+            raise RuntimeError("Remote base differs from verified candidate")
+
         def validate_pr(pr):
-            if (pr.get("state") != "open" or pr.get("head", {}).get("sha") != expected
-                    or pr.get("base", {}).get("ref") != base):
-                raise RuntimeError("PR head, base or state drift")
-            return pr
+            from gateforge.core.wal import pr_number
+            require_current()
+            if pr.get("state") != "open":
+                raise RuntimeError("PR is not open")
+            for side, branch_name in (("head", branch), ("base", base)):
+                ref = pr.get(side) or {}
+                if (ref.get("sha") != request[side + "_sha"] or ref.get("ref") != branch_name
+                        or (ref.get("repo") or {}).get("full_name") != slug):
+                    raise RuntimeError("PR repository, head or base drift")
+            return {**request, "pr_number": pr_number(pr), "state": "open", "url": pr.get("html_url")}
 
         require_current()
         existing = client.find_pr_by_head(owner, repo, branch)
@@ -411,6 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_discuss.add_argument("--risk", default="normal", choices=["normal", "high"])
     p_discuss.add_argument("--must", action="append", default=[], help="Hard MUST requirement for verifier (repeatable)")
     p_discuss.add_argument("--forbid", action="append", default=[], help="Hard FORBID boundary for verifier (repeatable)")
+    p_discuss.add_argument("--must-change", action="append", default=[], help="Required changed file or directory ending in /")
     p_discuss.add_argument("--anchor", action="append", default=[], help="Workspace path anchor for verifier (repeatable)")
     p_discuss.add_argument("--repo-path", type=Path, default=None, help="Optional read-only repository path for verifier")
     p_discuss.add_argument("--crossproof-bin", default=None, help="Path or name of crossproof executable (default: profile or 'crossproof')")
@@ -420,6 +431,10 @@ def build_parser() -> argparse.ArgumentParser:
         "drive",
         help="Continuously drive an existing run across local and external phases up to --until (halts before human Done)",
     )
+    for command_parser in (p_run, p_drive):
+        repro = command_parser.add_mutually_exclusive_group()
+        repro.add_argument("--repro-command", help="Sandboxed bugfix check, exit 1 on base and 0 on head")
+        repro.add_argument("--waiver-reason", help="Explicit audited bugfix reproduction waiver")
     p_drive.add_argument("run_id")
     p_drive.add_argument(
         "--until",
@@ -434,6 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Observed CI command exit code for VERIFY triage (required when driving through VERIFY)",
     )
+    p_drive.add_argument("--approve-rework", metavar="VERDICT_ID", help="Approve rework for one exact verdict")
+    p_drive.add_argument("--ci-evidence", type=json.loads, help="Candidate-bound CI observation (JSON)")
     p_drive.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
     p_drive.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_drive.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS, help="Safety cap on drive loop steps")
@@ -469,6 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Observed CI command exit code for triage (required for live verify; no optimistic default)",
     )
+    p_verify.add_argument("--ci-evidence", type=json.loads, help="Candidate-bound CI observation (JSON)")
     p_verify.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
     p_verify.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_verify.add_argument(
@@ -629,12 +647,17 @@ def _main(argv: list[str] | None = None) -> int:
             repos = profile["repos"]
             repo_key = args.repo or next(iter(repos), None)
             validate_assignment(contract, args.project, repos.get(repo_key, {}).get("repo_id"))
+            from gateforge.ops.discuss import require_approved_assignment
+            require_approved_assignment(contract, args.state_root or default_state_root())
             args.goal = contract["objective"]
             args.tier, args.risk = contract["tier"], contract["risk"]
             args.task_kind = contract["task_kind"]
         args.tier = args.tier or "M"
         args.risk = args.risk or "normal"
         args.task_kind = args.task_kind or "feature"
+        from gateforge.verification.pre_handoff import check_repro_options
+        repro = {"command": args.repro_command} if args.repro_command is not None else None
+        check_repro_options(args.task_kind, repro, args.waiver_reason)
         paths = contract.get("expected_paths", []) if contract else []
         if args.dry_run:
             plan = compute_dry_run_plan(
@@ -660,6 +683,7 @@ def _main(argv: list[str] | None = None) -> int:
             state_root = args.state_root or default_state_root()
             summary = run_delivery_pipeline(
                 assignment=contract,
+                causal_repro=repro, waiver_reason=args.waiver_reason,
                 expected_paths=paths,
                 run_id=contract["run_id"] if contract else None,
                 project_id=args.project,
@@ -788,6 +812,7 @@ def _main(argv: list[str] | None = None) -> int:
                 must=tuple(args.must or ()),
                 forbid=tuple(args.forbid or ()),
                 anchors=tuple(args.anchor or ()),
+                must_change=tuple(args.must_change),
                 crossproof_bin=cp_policy["bin"],
                 crossproof_timeout=args.crossproof_timeout,
             )
@@ -816,12 +841,15 @@ def _main(argv: list[str] | None = None) -> int:
                 else None
             )
             result = drive_run_pipeline(
+                approve_rework=args.approve_rework,
+                causal_repro={"command": args.repro_command} if args.repro_command is not None else None,
+                waiver_reason=args.waiver_reason,
                 run_id=args.run_id,
                 until=args.until,
                 state_root=state_root,
                 config_root=config_root,
                 repo_path=args.repo,
-                ci_exit_code=args.ci_exit_code,
+                ci_exit_code=args.ci_exit_code, ci_evidence=args.ci_evidence,
                 ci_log_text=ci_log_text,
                 max_steps=args.max_steps,
                 dry_run=bool(args.dry_run),
@@ -902,7 +930,7 @@ def _main(argv: list[str] | None = None) -> int:
                 profile=profile,
                 stage="verify",
                 tier=run_tier,
-                risk=run_risk,
+                risk=run_risk, heavy=(run or {}).get("track") == "heavy",
                 cli_verifier=args.verifier,
                 cli_bin=args.crossproof_bin,
             )
@@ -958,7 +986,7 @@ def _main(argv: list[str] | None = None) -> int:
                 run_id=args.run_id,
                 state_root=state_root,
                 repo_path=repo_path,
-                ci_exit_code=args.ci_exit_code,
+                ci_exit_code=args.ci_exit_code, ci_evidence=args.ci_evidence,
                 ci_log_text=ci_log_text,
                 verifier=args.verifier,
                 crossproof_trace_dir=args.crossproof_trace_dir,
