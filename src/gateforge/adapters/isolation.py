@@ -55,7 +55,7 @@ def sandbox(command: list[str], *, home: Path, work: Path, mode: str, db: Path |
             rules.append(f"(deny file-read* file-write* (subpath {path(work / name)}))")
     if mode == "check":
         rules.extend(["(allow process-fork process-exec)",
-                      f"(allow file-read* (subpath {path(Path(sys.base_prefix))})"
+                      f"(allow file-read* (subpath {path(Path(sys.base_prefix).resolve(strict=True))})"
                       f" (subpath {path(Path(sys.prefix).resolve())}) (subpath {path(Path(sys.executable).parent.resolve())}))"])
     else:
         rules.extend([f"(allow process-exec (literal {path(binary)}))", "(allow network-outbound)"])

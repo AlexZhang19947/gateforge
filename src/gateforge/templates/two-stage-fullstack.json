@@ -1,0 +1,60 @@
+{
+  "schema_version": "profile.v1",
+  "project_id": "example-fullstack",
+  "data_tier": "private",
+  "allowed_providers": ["openai", "opencode", "host_runtime"],
+  "repos": {
+    "backend": {
+      "repo_id": "github:example-org/example-backend",
+      "local_path": "/path/to/example-backend",
+      "default_base_branch": "develop"
+    },
+    "frontend": {
+      "repo_id": "github:example-org/example-frontend",
+      "local_path": "/path/to/example-frontend",
+      "default_base_branch": "develop"
+    }
+  },
+  "release_topology": {
+    "mode": "two_stage_promotion",
+    "integration_branch": "develop",
+    "production_branch": "main",
+    "production_gate": "mandatory_human"
+  },
+  "environments": [
+    {
+      "name": "staging",
+      "branch": "develop",
+      "version_url": "https://staging.example.com/api/version"
+    }
+  ],
+  "high_risk_paths": [
+    ".github/",
+    "alembic/",
+    "docker/",
+    "scripts/deploy/"
+  ],
+  "shared_domains": {
+    "db_migrations": ["alembic/versions/"],
+    "lockfiles": ["package-lock.json", "uv.lock"]
+  },
+  "approval_policy": {
+    "default": "bot_auto_approve",
+    "high_risk": "human_peer_review",
+    "bot_label": "no-review-ping",
+    "peer_review_channel": "#review"
+  },
+  "closeout_policy": {
+    "auto_done_on_green": false
+  },
+  "integrations": {
+    "github": {"enabled": true},
+    "linear": {"enabled": true},
+    "slack": {"enabled": true}
+  },
+  "verification": {
+    "l1_commands": ["pytest -q"],
+    "l2_commands": ["alembic heads"],
+    "protected_test_paths": ["tests/"]
+  }
+}

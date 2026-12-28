@@ -109,7 +109,7 @@ class TestCliVerifyOpenPr(unittest.TestCase):
 
     def test_verify_execute_invokes_run_independent_verify(self) -> None:
         out = io.StringIO()
-        fake = {"ok": True, "run_id": self.run_id, "tribunal_decision": "UPHELD"}
+        fake = {"ok": True, "passed": True, "run_id": self.run_id, "tribunal_decision": "UPHELD"}
         with mock.patch("gateforge.cli.run_independent_verify", return_value=fake) as verify_mock:
             with redirect_stdout(out):
                 code = main(

@@ -147,7 +147,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             oscillation_detected=False,
         )
         self.fsm.submit_verdict(run_id, ep, v)
-        self.store.add_receipt(run_id, ep, "merge_receipt", {"merged": True}, candidate_id=h["candidate"]["candidate_id"])
+        self.store.add_receipt(run_id, ep, "merge_receipt", {"merged": True, "merge_sha": "e" * 40}, candidate_id=h["candidate"]["candidate_id"])
         return self.fsm.mark_staging_not_applicable(run_id, ep)
 
     def _make_handoff(self, run_id: str, round_num: int, epoch: int, **kw) -> dict:

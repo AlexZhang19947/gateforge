@@ -80,6 +80,10 @@ class PolicyTests(unittest.TestCase):
                                                          "id": "private-credential"}]}]
         self.usage = {"data": {"workspace": {"id": "private-workspace"}, "go": {
             k: {"limited": False, "percent": 23} for k in ("rolling", "weekly", "monthly")}}}
+        self.usage["data"]["budgets"] = [
+            dict(id="offline-budget", scope="each", coverage="all", per="set", limit=0, picked=False,
+                 models=[], vendors=[], shared=False, resetsAt=int(time.time() + 3600) * 1000)
+        ]
         self.catalog = {"data": [dict(providerID="opencode-go", id="deepseek-v4.1-flash", variants={"high": {}})]}
         self.route = self.freeze()
         self.policy = self.route["frozen_slots"]["slot:coder"]
@@ -87,7 +91,7 @@ class PolicyTests(unittest.TestCase):
         self.runtime.directory.mkdir(mode=0o700, parents=True)
         from test_invocation_inspection import native
         native(self.runtime.db, empty=True)
-        self.proof = dict(self.slot["subscription_policy"], project_id="proj-drive", use_balance=False,
+        self.proof = dict(self.slot["subscription_policy"], project_id="proj-drive", use_balance=False, max_model_requests=4,
                           allow_paid_fallback=False, auto_purchase=False, binary_sha256=hashlib.sha256(b"offline").hexdigest(),
                           checked_at=int(time.time()) - 5, expires_at=int(time.time()) + 600)
         self.runtime.approval.touch(mode=0o600)
@@ -211,7 +215,8 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(store.get_run(rid)["pre_handoff_retries"],0)
             forbidden.assert_not_called()
 
-    def test_ordinary_id_is_reserved_before_worktree_creation(self):
+    @patch("gateforge.routing.readiness.codex_incompatibility", return_value=None)
+    def test_ordinary_id_is_reserved_before_worktree_creation(self, _compatible_cli):
         import sqlite3
         from gateforge.core.store import ControlPlaneStore
         self.models["slots"]["slot:coder"] = dict(pool="primary_coder",model="gpt-coder",effort="high")
@@ -887,6 +892,59 @@ class PolicyTests(unittest.TestCase):
             build_rfc_with_verifier(state_root=self.state, topic="test", verifier="crossproof", crossproof_runner=runner)
         runner.assert_not_called()
 
+    def test_multistep_go_changes_candidate_then_separate_codex_review(self):
+        # Only the provider boundaries are recorded. Git, state, routing, and
+        # the review handoff are the real implementations in a temporary root.
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.ops.verify_and_pr import run_independent_verify
+        from gateforge.core.store import ControlPlaneStore
+        from test_batch3_drive_and_crossproof import _StubReviewerAdapter
+        from test_execution_identity import history
+        self.configure()
+        original = self.respond
+        stream, page = history()
+        edit_id = "msg_edit"
+        common = dict(sessionID="ses_original", messageID=edit_id)
+        done = {"status": "completed"}
+        stream[3:3] = [
+            dict(sessionID="ses_original", type="step_start", part=common),
+            dict(sessionID="ses_original", type="tool_use", part=dict(common, id="call_edit", tool="edit", state=done)),
+            dict(sessionID="ses_original", type="step_finish", part=dict(common, reason="tool-calls")),
+        ]
+        page["data"].insert(1, dict(page["data"][0], id=edit_id,
+            content=[dict(type="tool", id="call_edit", name="edit", state=done)]))
+        for row in page["data"]:
+            row["credentialID"] = "private-credential"
+        def provider(runtime, args, home, env, cwd, timeout):
+            if args[1] == "run":
+                self.assertEqual(runtime.mode, "implement")
+                _mark_request(env)
+                for key in ("GF_PRIMARY", "GF_HTTP"):
+                    for index in (2, 3):
+                        Path(env[key]).with_suffix(f".{index}").touch(mode=0o600)
+                file = Path(cwd) / "app.py"
+                self.assertIn("VALUE = 1", file.read_text())
+                file.write_text("VALUE = 3\n")
+                return _finished(0, "\n".join(map(json.dumps, stream)), "")
+            if "session.message.list" in args:
+                return _finished(0, json.dumps(page), "")
+            return original(runtime, args, home, env, cwd, timeout)
+        GoRuntime._run.side_effect = provider
+        result = run_delivery_pipeline(project_id="proj-drive", repo_key="main", goal="three steps",
+                                       config_root=self.cfg, state_root=self.state)
+        self.assertTrue(result["handoff_accepted"])
+        self.assertEqual(result["changed_files"], ["app.py"])
+        review = _StubReviewerAdapter()
+        verdict = run_independent_verify(run_id=result["run_id"], state_root=self.state, config_root=self.cfg,
+                                         ci_exit_code=0, repo_path=Path(result["worktree_path"]),
+                                         reviewer_adapter_override=review)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(review.calls, 1)
+        run = ControlPlaneStore(self.state / "state.db").get_run(result["run_id"])
+        slots = run["routing_snapshot"]["frozen_slots"]
+        self.assertEqual(slots["slot:coder"]["provider_id"], "opencode-go")
+        self.assertEqual(slots["slot:auditor"]["adapter"], "codex_cli")
+
     def test_bound_coder_through_real_ledger(self):
         from gateforge.core.store import ControlPlaneStore
         self.configure()
@@ -1058,6 +1116,7 @@ if (process.env.SECOND_HTTP) await hooks['http.request'](e)
 """
         (home / "package.json").write_text('{"type":"module"}')
         env.update(GF_PRIMARY=str(home / "primary"), GF_HTTP=str(home / "http"),
+                   GF_BUDGET=hashlib.sha256(b"offline-budget").hexdigest(),
                    AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage),
                    MODEL_FIXTURE=json.dumps(self.catalog))
         orders = ("first", "after_context", "parallel", "after_primary", "after_http")

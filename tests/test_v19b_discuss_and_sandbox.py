@@ -270,6 +270,7 @@ class TestCliDiscussPromote(unittest.TestCase):
                         tmp,
                         "promote",
                         rfc_id,
+                        "--approve-draft",
                         "--project",
                         "proj-cli",
                         "--repo",

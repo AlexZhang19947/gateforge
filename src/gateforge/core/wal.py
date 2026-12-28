@@ -40,6 +40,31 @@ WAL_ALLOWED_OP_TYPES = frozenset(
 )
 
 
+def validate_external_result(op_type: str, result: Any) -> None:
+    """A normal return can still be a negative acknowledgement or an unknown outcome."""
+    if isinstance(result, dict) and any(result.get(key, True) is not True for key in ("ok", "success")):
+        raise WALReconcileRequiredError("Negative acknowledgement: " + op_type)
+    if isinstance(result, dict) and (result.get("error") or str(result.get("status", "")).lower() in
+                                     {"failed", "error", "cancelled", "pending", "rejected"}):
+        raise WALReconcileRequiredError("Unconfirmed remote operation: " + op_type)
+    if op_type == "pr_merge":
+        if not isinstance(result, dict) or result.get("merged") is not True:
+            raise WALReconcileRequiredError("Missing positive merge receipt")
+        sha = result.get("merge_sha") or result.get("merge_commit_sha") or result.get("sha")
+        if not isinstance(sha, str) or not sha.strip():
+            raise WALReconcileRequiredError("Missing merged revision")
+    if op_type == "pr_create":
+        number = result
+        if isinstance(result, dict):
+            number = result.get("number", result.get("pr_number"))
+        if isinstance(number, str) and number.isascii() and number.isdecimal():
+            number = int(number)
+        if type(number) is not int or number < 1:
+            raise WALReconcileRequiredError("Missing PR number")
+    if result is None or result is False or result == {}:
+        raise WALReconcileRequiredError("Empty remote acknowledgement")
+
+
 class WALIdempotencyConflictError(RuntimeError):
     """Raised when an idempotency_key is reused with a different request fingerprint."""
 
@@ -166,6 +191,7 @@ class ExternalWAL:
         )
         state = str(op["state"])
         if state == "CONFIRMED":
+            validate_external_result(op_type, op.get("result"))
             return op
         if state == "MANUAL_REQUIRED":
             raise WALManualRequiredError(
@@ -195,6 +221,7 @@ class ExternalWAL:
             check_store_launch(self.store)
             self._handoff(op, owner_epoch, "DISPATCHED", check_dispatch)
             result = dispatch_fn(request)
+            validate_external_result(op_type, result)
         except Exception as exc:
             self._transition_state(
                 op["op_id"],
@@ -318,6 +345,8 @@ class ExternalWAL:
                 check_store_launch(self.store)
                 self._handoff(op, owner_epoch, "RECONCILE", _verify_reconcile_lock)
                 outcome = probe_fn(op)
+                if outcome.terminal_state == "CONFIRMED":
+                    validate_external_result(op["op_type"], outcome.result)
                 updated = self._transition_state(
                     op_id,
                     run_id,

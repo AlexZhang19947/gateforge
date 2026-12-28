@@ -494,7 +494,7 @@ class TestBatch3Drive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _, config_root, state_root, models_cfg, profile = _setup_workspace(Path(tmp))
             _seed_scout_run(state_root=state_root, models_cfg=models_cfg, profile=profile, run_id="run_stale_ci")
-            coder = _StubCoderAdapter(content="VALUE = {n}\n")
+            coder = _StubCoderAdapter(content="VALUE = 1{n}\n")
 
             class _GroundedBlockingThenCleanReviewer:
                 def __init__(self) -> None:

@@ -28,6 +28,7 @@ def _one_turn(stdout: str) -> tuple[str, dict[str, Any], str]:
                 or event.get("model", model) != model):
             raise ValueError("Inconsistent thread or model")
     answer = ""
+    final_seen = False
     for event in events[2:-1]:
         if event["type"] not in ("item.started", "item.updated", "item.completed"):
             raise ValueError("Unknown or incomplete turn")
@@ -35,6 +36,11 @@ def _one_turn(stdout: str) -> tuple[str, dict[str, Any], str]:
         if not isinstance(item, dict) or item["type"] == "error":
             raise ValueError("Invalid item")
         if event["type"] == "item.completed" and item["type"] == "agent_message":
+            if item.get("phase") == "commentary":
+                continue
+            if final_seen or item.get("phase") not in (None, "final_answer"):
+                raise ValueError("Ambiguous final message")
+            final_seen = True
             answer = item["text"]
             if not isinstance(answer, str):
                 raise ValueError("Invalid answer")
@@ -65,13 +71,12 @@ class CodexCliAdapter:
             "exec",
             "--ephemeral",
             "--json",
+            "-s", "read-only" if read_only else "workspace-write",
             "-m",
             model,
             "-c",
             f"model_reasoning_effort={effort}",
         ]
-        if read_only:
-            cmd.extend(["-s", "read-only"])
         cmd.append(prompt)
         return cmd
 
@@ -85,6 +90,10 @@ class CodexCliAdapter:
         read_only: bool = False,
         timeout_seconds: float = 600.0,
     ) -> EngineInvocationResult:
+        if self._runner is None:
+            from gateforge.routing.readiness import codex_incompatibility
+            if reason := codex_incompatibility(self._binary):
+                raise RuntimeError(reason)
         cmd = self.build_command(prompt=prompt, model=model, effort=effort, read_only=read_only)
         raw = call_runner(self._runner, cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=None)
         # The assistant can print JSON or "model: ...". Never interpret its payload as metadata.

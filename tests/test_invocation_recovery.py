@@ -41,14 +41,16 @@ class RecoveryTests(unittest.TestCase):
         with patch("gateforge.ops.verify_and_pr._run_post_verify_crossproof", side_effect=LostProcess):
             with self.assertRaises(LostProcess):
                 self.verify()
-        self.assertEqual(self.verify()["phase"], "MERGE")
+        with patch("gateforge.ops.verify_and_pr.delivery_adapter", side_effect=AssertionError("reopened")):
+            self.assertEqual(self.verify()["phase"], "MERGE")
         self.assertEqual(self.reviewer.calls, 1)
 
     def test_recover_committed_output(self):
         with patch("gateforge.ops.drive._collect_git_facts", side_effect=LostProcess):
             with self.assertRaises(LostProcess):
                 self.drive()
-        self.assertEqual(self.drive()["phase"], "VERIFY")
+        with patch("gateforge.ops.drive.delivery_adapter", side_effect=AssertionError("reopened")):
+            self.assertEqual(self.drive()["phase"], "VERIFY")
         self.assertEqual(self.coder.calls, 1)
 
     def test_ac77_prepared_but_not_dispatched(self):

@@ -61,6 +61,7 @@ def compute_dry_run_plan(
     repo_root: Path | None = None,
     github_client: Any = None,
     state_root: Path | None = None,
+    minimum_track: str | None = None,
 ) -> dict[str, Any]:
     """Plan locally, with an optional guarded read of issue ownership."""
     models_cfg = load_models_config(config_root=config_root)
@@ -79,12 +80,17 @@ def compute_dry_run_plan(
         expected_paths=expected_paths or [],
         high_risk_paths=profile.get("high_risk_paths", []),
     )
+    if minimum_track:
+        track = max((track, minimum_track), key=("fast", "standard", "heavy").index)
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
+    from gateforge.routing.readiness import route_readiness
+    readiness = route_readiness(routing, profile, tier, "high" if track == "heavy" else risk)
     staging_applicable = len(profile.get("environments", [])) > 0
     resolved_base_branch = str(repo_cfg.get("default_base_branch") or "main")
     release_topology = profile.get("release_topology", {})
     plan: dict[str, Any] = {
         "dry_run": True,
+        "delivery_readiness": readiness,
         "side_effects": "none",
         "project_id": project_id,
         "repo_id": repo_cfg["repo_id"],
@@ -309,6 +315,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Initialize without overwriting models.json. Live OpenCode is blocked in this build.")
     p_init.add_argument("--project", required=True)
+    p_init.add_argument("--original-route", action="store_true",
+                        help="Use the bundled Orca/Go/Codex template for NEW configurations only")
 
     invocation = sub.add_parser("invocation", help="Read invocation evidence offline")
     operations = invocation.add_subparsers(dest="operation", required=True)
@@ -339,9 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Plan or start a delivery run")
     p_run.add_argument("--project", required=True)
-    p_run.add_argument("--goal", required=True)
-    p_run.add_argument("--tier", default="M", choices=["S", "M", "L"])
-    p_run.add_argument("--risk", default="normal", choices=["normal", "high"])
+    assignment = p_run.add_mutually_exclusive_group(required=True)
+    assignment.add_argument("--goal")
+    assignment.add_argument("--contract", type=Path, help="One promoted task_contract.v1 JSON object or single-item array")
+    p_run.add_argument("--tier", default=None, choices=["S", "M", "L"])
+    p_run.add_argument("--risk", default=None, choices=["normal", "high"])
     p_run.add_argument("--repo", default=None)
     p_run.add_argument("--gh-issue", type=int, default=None, help="Linked GitHub issue number for pre-check and WAL claim/linkback")
     p_run.add_argument(
@@ -352,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--task-kind",
-        default="feature",
+        default=None,
         choices=["feature", "bugfix", "refactor", "chore", "hotfix"],
     )
     run_mode = p_run.add_mutually_exclusive_group()
@@ -446,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_promote = sub.add_parser("promote", help="Promote approved RFC items into task_contract.v1 JSON")
     p_promote.add_argument("rfc_id")
+    p_promote.add_argument("--approve-draft", action="store_true", help="Explicitly accept a local draft for planning only")
     p_promote.add_argument("--project", required=True)
     p_promote.add_argument("--repo", required=True)
 
@@ -508,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     from gateforge.core.fsm import TransitionError
     try:
         return _main(argv)
-    except (RoutingPolicyError, IsolationError, TransitionError) as exc:
+    except (RoutingPolicyError, IsolationError, TransitionError, ConfigError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
         return 1
 
@@ -525,9 +536,12 @@ def _main(argv: list[str] | None = None) -> int:
         check_unscoped_launch(args.state_root or default_state_root())
 
     if args.command == "init":
-        examples_dir = Path(__file__).resolve().parents[2] / "profiles.example"
+        from importlib.resources import files
+        examples_dir = files("gateforge").joinpath("templates")
         fallback_models = json.loads((examples_dir / "models.example.json").read_text(encoding="utf-8"))
         models_tpl, detected_tools = detect_local_models_config(fallback_template=fallback_models)
+        if args.original_route:
+            models_tpl = fallback_models
         prof_tpl = json.loads((examples_dir / "open-source-lib.json").read_text(encoding="utf-8"))
         prof_tpl["allowed_providers"] = sorted(
             {str(p.get("provider")) for p in models_tpl.get("pools", {}).values() if p.get("provider")}
@@ -598,10 +612,36 @@ def _main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "run":
+        contract = None
+        if args.contract:
+            from gateforge.contracts.schemas import validate_task_contract
+            from gateforge.core.metering import unique_fields
+            from gateforge.ops.orchestrator import validate_assignment
+            if args.tier or args.risk or args.task_kind:
+                raise ValueError("Task metadata cannot override a promoted contract")
+            if args.contract.is_symlink() or not args.contract.is_file() or args.contract.stat().st_size > 1048576:
+                raise ValueError("Invalid contract input")
+            raw = json.loads(args.contract.read_bytes(), object_pairs_hook=unique_fields)
+            if isinstance(raw, list) and len(raw) == 1:
+                raw = raw[0]
+            contract = validate_task_contract(raw)
+            profile = load_project_profile(args.project, config_root=config_root)
+            repos = profile["repos"]
+            repo_key = args.repo or next(iter(repos), None)
+            validate_assignment(contract, args.project, repos.get(repo_key, {}).get("repo_id"))
+            args.goal = contract["objective"]
+            args.tier, args.risk = contract["tier"], contract["risk"]
+            args.task_kind = contract["task_kind"]
+        args.tier = args.tier or "M"
+        args.risk = args.risk or "normal"
+        args.task_kind = args.task_kind or "feature"
+        paths = contract.get("expected_paths", []) if contract else []
         if args.dry_run:
             plan = compute_dry_run_plan(
+                minimum_track=contract["track"] if contract else None,
                 project_id=args.project,
                 goal=args.goal,
+                expected_paths=paths,
                 tier=args.tier,
                 risk=args.risk,
                 repo_key=args.repo,
@@ -610,11 +650,18 @@ def _main(argv: list[str] | None = None) -> int:
                 config_root=config_root,
                 state_root=args.state_root,
             )
+            if contract:
+                from gateforge.core.model_invocation import digest
+                plan["contract_digest"] = digest(contract)
+                plan["acceptance_count"] = len(contract["acceptance_criteria"])
             print(json.dumps(plan, indent=2))
             return 0
         if args.execute:
             state_root = args.state_root or default_state_root()
             summary = run_delivery_pipeline(
+                assignment=contract,
+                expected_paths=paths,
+                run_id=contract["run_id"] if contract else None,
                 project_id=args.project,
                 repo_key=args.repo,
                 goal=args.goal,
@@ -734,6 +781,7 @@ def _main(argv: list[str] | None = None) -> int:
                 state_root=state_root,
                 external_authorization=args.external_authorization,
                 topic=args.topic,
+                risk=args.risk,
                 verifier=cp_policy["verifier"],
                 tier=args.tier,
                 repo_path=args.repo_path,
@@ -800,6 +848,7 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             contracts = promote_rfc_to_task_contracts(
                 rfc_id=args.rfc_id,
+                approve_draft=args.approve_draft,
                 state_root=state_root,
                 project_id=args.project,
                 repo_id=args.repo,
@@ -924,7 +973,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 1
         print(json.dumps(redact_obj(result), indent=2, sort_keys=True))
-        return 0
+        return 0 if result.get("passed") else 1
 
     if args.command == "open-pr":
         state_root = args.state_root or default_state_root()

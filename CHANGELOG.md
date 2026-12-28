@@ -4,6 +4,11 @@ All notable changes to GateForge are documented in this file.
 
 ## Unreleased
 
+- Preserve the original roles with a packaged template, expose static readiness per risk and tier, and carry a promoted task into planning and execution.
+- Reject unverifiable budget windows, mismatched native tools and duplicate transfers in Go protocol checks. Keep live OpenCode and Go blocked.
+- Separate infrastructure failures from implementation defects, validate review coverage and prevent reviewer-supplied rulings. Manual findings cannot authorize release.
+- Treat matched Crossproof requirements as mandatory by default. Validate remote acknowledgements before confirming writes. Require revision-bound approvals, required check evidence and deployment receipts.
+
 - Keep resource release and cancellation atomic, reconcile one consistent inventory and validate completion evidence before ignoring old probe holds.
 - Disable external Crossproof execution on all platforms until independent isolation is available. Guard issue lookups and delivery dispatches and validate the fallback before switching pools.
 - Block live Go startup without independent host custody. Preserve sealed attempts in static reports and rehearse paired approval, capacity and crash recovery on disposable ledgers.

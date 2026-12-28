@@ -261,6 +261,17 @@ def validate_verification_verdict(data: dict[str, Any]) -> dict[str, Any]:
         raise ContractValidationError("oscillation_detected must be boolean")
     decision = _require_enum(data, "tribunal_decision", VALID_TRIBUNAL_DECISIONS)
 
+    if decision == "UPHELD":
+        coverage = data.get("review_coverage")
+        if (triage["status"] != "PASSED" or triage["category"] != "NONE"
+                or not isinstance(coverage, dict)
+                or type(coverage.get("total_files")) is not int
+                or type(coverage.get("reviewed_files")) is not int
+                or coverage["total_files"] < 0
+                or coverage["total_files"] != coverage["reviewed_files"]
+                or any(f["severity"] == "blocking" or "rebuttal_ruling" in f for f in findings)):
+            raise ContractValidationError("UPHELD requires complete review, no blockers and successful CI")
+
     # UNKNOWN CI triage can never yield UPHELD.
     if triage["category"] == "UNKNOWN" and decision == "UPHELD":
         raise ContractValidationError("ci_triage.category == UNKNOWN cannot produce tribunal_decision == UPHELD")

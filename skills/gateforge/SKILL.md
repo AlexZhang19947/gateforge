@@ -7,6 +7,10 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
 
 `gateforge` is a zero-dependency Python >=3.10 deterministic delivery control plane (config in `~/.config/gateforge/`, state in `~/.local/state/gateforge/`). Never pollute target repositories with personal state or secrets.
 
+## Development build
+
+Use `init --original-route` only when initializing the original collaboration profile. Keep existing roles. Check `delivery_readiness` and project doctor before starting. OpenCode, Go and external Crossproof remain blocked without trusted execution boundaries. A static plan cannot authorize a model request. A zero-participant RFC starts as a draft. Use `--approve-draft` only after explicit confirmation. Pass a single task with `run --contract <file>` in place of `--goal`.
+
 ## Core Verbs
 
 - **Auto-detect local agents & initialize external config**:
@@ -30,9 +34,9 @@ description: Route software delivery orchestration, pre-flight checks, shadow di
   `gateforge supersede <run_id> --by <new_run_id>`
 - **Stage 0 blind RFC discussion & contract promotion**:
   `gateforge discuss --topic "<topic>" [--project <project>] [--tier S|M|L] [--risk normal|high] [--write-rfc] [--verifier none|auto|crossproof] [--must ...] [--forbid ...] [--anchor ...]`
-  `gateforge promote <rfc_id> --project <project> --repo <repo>`
+  `gateforge promote <rfc_id> [--approve-draft] --project <project> --repo <repo>`
 - **Layered Crossproof policy (external profile)**:
-  Optional `crossproof` block in `~/.config/gateforge/profiles/<project>.json` (`enabled_tiers: ["M", "L"]`, `enabled_risks: ["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir: true`) auto-enables Crossproof on M/L or `high`-risk tasks while keeping S-tier normal tasks lightweight (`none`). Explicit CLI `--verifier` always overrides profile defaults.
+  Optional `crossproof` block in `~/.config/gateforge/profiles/<project>.json` (`enabled_tiers: ["M", "L"]`, `enabled_risks: ["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir: true`) auto-enables Crossproof on M/L or `high`-risk tasks while keeping S-tier normal tasks lightweight (`none`). A matched required verifier cannot be downgraded. Treat a blocked route as unavailable.
 - **Quota calibration**:
   `gateforge quota reset <pool>`
   `gateforge quota hint <pool>=<pct>`

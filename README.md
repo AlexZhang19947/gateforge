@@ -33,6 +33,8 @@
 
 > **Current development build** · Live Go operations require independent host custody. External Crossproof execution is disabled on every platform pending verified isolation. The commands below describe supported interfaces and tagged releases. See [setup and current limits](docs/SETUP.md).
 
+> Development builds offer `init --original-route` for Orca coordination, Go coding and independent Codex review. Inspect the six cases in project doctor and `delivery_readiness` in the plan. Templates grant no execution rights. Accept a draft explicitly before passing one contract with `run --contract`.
+
 ## Why Developers Switch to GateForge
 
 - **True Multi-Model Adversary, Not AI Groupthink**: Single-model self-review rubber-stamps its own bugs, and group-chat agents converge on polite sycophancy. GateForge enforces **3 layers of structured opposition** so models cannot talk each other into shipping broken code.
@@ -99,7 +101,7 @@ gateforge run --project my-app --goal "Fix validation" --dry-run
 gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
-> **Layered External Profile Crossproof Policy (v2.0.0)**: Add an optional `crossproof` block in `~/.config/gateforge/profiles/<project>.json` (`enabled_tiers: ["M", "L"]`, `enabled_risks: ["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir: true`) so S-tier normal tasks stay lightweight (`none`) while M/L or `high`-risk tasks auto-enable Crossproof on `discuss --project <p>`, `verify`, and `drive`. Explicit CLI `--verifier none|auto|crossproof` always overrides profile defaults.
+> **Layered External Profile Crossproof Policy (v2.0.0)**: Add an optional `crossproof` block in `~/.config/gateforge/profiles/<project>.json` (`enabled_tiers: ["M", "L"]`, `enabled_risks: ["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir: true`) so S-tier normal tasks stay lightweight (`none`) while M/L or `high`-risk tasks auto-enable Crossproof on `discuss --project <p>`, `verify`, and `drive`. The development build refuses to downgrade a required verifier. See [setup](docs/SETUP.md).
 
 ### CLI Command Reference (`cli.py`)
 
@@ -107,7 +109,7 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 | :--- | :--- |
 | `gateforge init --project <id>` / `doctor [--project <id>]` | Auto-detect local agents, write external `~/.config/gateforge/` templates (zero repo pollution), and verify Python/CLIs/config. |
 | `gateforge discuss --topic "<q>" [--project <id>] [--tier S\|M\|L] [--risk normal\|high] [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...]` | Stage 0 blind RFC discussion. Optional Crossproof `decide` pre-check (defaults to profile layered `crossproof` policy when `--project` is set, or `none`; explicit `--verifier` always overrides; `crossproof` fails closed on missing binary/timeout/contract error). |
-| `gateforge promote <rfc_id> --project <id> --repo <repo>` | Promote approved RFC items into `task_contract.v1` JSON. |
+| `gateforge promote <rfc_id> [--approve-draft] --project <id> --repo <repo>` | Promote approved RFC items into `task_contract.v1` JSON. |
 | `gateforge run --project <id> --goal "<g>" [--repo <k>] [--gh-issue <N>] [--tier S\|M\|L] [--risk normal\|high] [--timeout <sec>] (--dry-run \| --execute)` | Zero-side-effect plan preview (`--dry-run`) or live isolated-worktree delivery run (`--execute`) with WAL-backed issue claim/linkback. |
 | `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | Continuously drive an existing run across local & external phases (default `--until verify`). **`--until done` halts at `GATE_DONE` (`WAITING_HUMAN` / `PENDING_DONE`)** — never auto-sets `human_confirmed=True` or enters `CLOSED`. Enforces exclusive SQLite driver lease (`drive:<run_id>`), never holds merge lock while waiting for CI/approval, and re-verifies live remote `head_sha`, `base_branch`, approver, Required CI, and lock TTL before merging. |
 | `gateforge verify <run_id> --ci-exit-code <N> [--ci-log-file <path>] [--verifier {none,auto,crossproof}] [--crossproof-trace-dir <dir>] [--crossproof-xray-target <path>] [--dry-run]` | Run independent prose-stripped `VERIFY` tribunal (live runs require explicit `--ci-exit-code`; no optimistic default). Optional Crossproof `verify --offline` / `xray` post-verification (`crossproof` fails closed). |

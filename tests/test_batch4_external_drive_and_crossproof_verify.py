@@ -47,6 +47,13 @@ def _init_git_repo(repo_dir: Path, *, default_branch: str = "develop") -> None:
     subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
 
 
+def _check_evidence(candidate):
+    return {"base_sha": candidate["base_sha"], "required_apps": {"test": 102},
+            "required_checks": ["test"], "check_runs": [
+                {"name": "test", "id": 101, "app_id": 102, "status": "completed",
+                 "conclusion": "success", "head_sha": candidate["head_sha"]}]}
+
+
 def _setup_workspace(
     tmp_path: Path,
     *,
@@ -291,6 +298,8 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 head_sha = handoffs[-1]["candidate"]["head_sha"]
                 return {
                     "head_sha": head_sha,
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(handoffs[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -380,6 +389,8 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 head_sha = store.get_contracts("run_pr_merge", "execution_handoff.v1")[-1]["candidate"]["head_sha"]
                 return {
                     "head_sha": head_sha,
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(store.get_contracts("run_pr_merge", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -514,6 +525,8 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 self.assertEqual(merge_locks, [])
                 return {
                     "head_sha": head_sha,
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(store.get_contracts("run_bot_appr", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -559,6 +572,8 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 self.assertEqual(merge_locks, [])
                 return {
                     "head_sha": head_sha,
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(store.get_contracts("run_wait_ci", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": False,
                     "approved": True,
@@ -607,6 +622,8 @@ class Batch4ExternalDriveTests(unittest.TestCase):
                 # First call (lock-free precheck) matches; second call (inside merge lock) sees drifted head_sha!
                 return {
                     "head_sha": head_sha if calls == 1 else "drifted_sha_999999",
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(store.get_contracts("run_drift", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -996,6 +1013,8 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                     now[0] += 120.0
                 return {
                     "head_sha": head_sha,
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(store.get_contracts("run_ttl", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -1047,6 +1066,8 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                     fsm.abort("run_abort_race", int(run["owner_epoch"]), reason="concurrent_cancel")
                 return {
                     "head_sha": head_sha,
+                    "approved_commit_id": head_sha,
+                    **_check_evidence(store.get_contracts("run_abort_race", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,
@@ -1148,6 +1169,8 @@ class Batch4CrossproofPostVerifyTests(unittest.TestCase):
                 pr_dispatch_fn=lambda req: {"pr_number": 203},
                 remote_state_fn=lambda: {
                     "head_sha": store.get_contracts("run_st_prof", "execution_handoff.v1")[-1]["candidate"]["head_sha"],
+                    "approved_commit_id": store.get_contracts("run_st_prof", "execution_handoff.v1")[-1]["candidate"]["head_sha"],
+                    **_check_evidence(store.get_contracts("run_st_prof", "execution_handoff.v1")[-1]["candidate"]),
                     "base_branch": "develop",
                     "required_ci_passed": True,
                     "approved": True,

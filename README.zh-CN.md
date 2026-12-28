@@ -33,6 +33,8 @@
 
 > **当前开发版** · 真实 Go 操作需要独立宿主证明。跨平台隔离通过验收前，所有平台均禁用真实 Crossproof 执行。下文保留接口说明和已发布版本用法，详见[配置与当前限制](docs/SETUP.zh-CN.md)。
 
+> 开发版支持 `init --original-route` 保留 Orca 协调、Go 编码、Codex 独审。请先看 `doctor --project` 的六种组合和预览中的 `delivery_readiness`。模板不授予执行权限。讨论草稿须经明确确认，单个合同可用 `run --contract` 传入。
+
 ## 为什么选择 GateForge？
 
 - **真正的多模型对抗，而非 AI 互相附和**：单模型自审容易放过自己的 Bug，多 Agent 群聊则常常陷入客套式“一致通过”。GateForge 通过**三层结构化对抗**，确保没有模型能靠话术糊弄过关。
@@ -99,7 +101,7 @@ gateforge run --project my-app --goal "修复边界校验" --dry-run
 gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ```
 
-> **外置 Profile 分层默认 Crossproof 策略（v2.0.0）**：在 `~/.config/gateforge/profiles/<project>.json` 中可选配置 `crossproof` 块（`enabled_tiers: ["M", "L"]`、`enabled_risks: ["high"]`、`discuss_verifier`、`verify_verifier`、`bin`、`auto_trace_dir: true`），实现 S 级常规单保持轻量（`none`）、M/L 或 `high` 风险任务在 `discuss --project <p>` / `verify` / `drive` 自动启用 Crossproof 与 `.trace/<run_id>/` 自动绑定；CLI 显式传 `--verifier none|auto|crossproof` 始终覆盖 Profile 默认值。
+> **外置 Profile 分层默认 Crossproof 策略（v2.0.0）**：在 `~/.config/gateforge/profiles/<project>.json` 中可选配置 `crossproof` 块（`enabled_tiers: ["M", "L"]`、`enabled_risks: ["high"]`、`discuss_verifier`、`verify_verifier`、`bin`、`auto_trace_dir: true`），实现 S 级常规单保持轻量（`none`）、M/L 或 `high` 风险任务在 `discuss --project <p>` / `verify` / `drive` 自动启用 Crossproof 与 `.trace/<run_id>/` 自动绑定；开发版禁止用 CLI 降低强制验证要求，详见[配置说明](docs/SETUP.zh-CN.md)。
 
 ### CLI 核心命令速查（对齐 `cli.py`）
 
@@ -107,7 +109,7 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 | :--- | :--- |
 | `gateforge init --project <id>` / `doctor [--project <id>]` | 自动探测本机智能体，在外置 `~/.config/gateforge/` 生成配置（业务仓零污染），并自检 Python / CLI / 配置合法性。 |
 | `gateforge discuss --topic "<q>" [--project <id>] [--tier S\|M\|L] [--risk normal\|high] [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...]` | Stage 0 跨家族盲审。支持可选 Crossproof `decide` 预审（传 `--project` 且未显式指定 `--verifier` 时按 Profile 分层策略自动匹配，否则默认 `none`；CLI 显式 `--verifier` 始终优先；`crossproof` 模式下 fail-closed）。 |
-| `gateforge promote <rfc_id> --project <id> --repo <repo>` | 将拍板的 RFC 项转为 `task_contract.v1` JSON。 |
+| `gateforge promote <rfc_id> [--approve-draft] --project <id> --repo <repo>` | 将拍板的 RFC 项转为 `task_contract.v1` JSON。 |
 | `gateforge run --project <id> --goal "<g>" [--repo <k>] [--gh-issue <N>] [--tier S\|M\|L] [--risk normal\|high] [--timeout <sec>] (--dry-run \| --execute)` | 零副作用预演（`--dry-run`）或在隔离 worktree 启动真实交付（`--execute`），支持 WAL 保护的 Issue 认领与幂等 linkback。 |
 | `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | 连续驱动已有 run 推进本地与外部阶段（默认 `--until verify`）。**`--until done` 仅推进至 `GATE_DONE` 并强制停在 `WAITING_HUMAN` / `PENDING_DONE`**，绝不自动置 `human_confirmed=True` 或直接进入 `CLOSED`。通过 SQLite 独占 lease（`drive:<run_id>`）防并发双驱动；等 CI/人工审批绝不持有 merge 锁；入锁前重新核验远端 live `head_sha`、`base_branch`、approver、Required CI 与锁 TTL。 |
 | `gateforge verify <run_id> --ci-exit-code <N> [--ci-log-file <path>] [--verifier {none,auto,crossproof}] [--crossproof-trace-dir <dir>] [--crossproof-xray-target <path>] [--dry-run]` | 独立纯证据 `VERIFY` 裁判（实时校验必须显式传 `--ci-exit-code`，不做乐观默认）。可选接 Crossproof `verify --offline` / `xray` 事后取证（`crossproof` 模式下 fail-closed）。 |

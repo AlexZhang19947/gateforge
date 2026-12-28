@@ -65,7 +65,8 @@ class OpenCodeCliAdapter:
         text, steps = "", ()
         if not raw.timed_out and raw.exit_code == 0:
             try:
-                session, ids, text = parse_stream(raw.stdout)
+                tool_steps = {}
+                session, ids, text = parse_stream(raw.stdout, tool_steps=tool_steps)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError()
@@ -75,7 +76,7 @@ class OpenCodeCliAdapter:
                 page = yield lookup, min(30, remaining)
                 if page.exit_code or page.timed_out:
                     raise ValueError("native lookup incomplete")
-                steps = read_steps(page.stdout, session, ids, text, counts, costs)
+                steps = read_steps(page.stdout, session, ids, text, counts, costs, tool_steps=tool_steps)
                 actual = steps[-1]["provider"] + "/" + steps[-1]["model"]
             except (ValueError, TypeError, KeyError, AttributeError, OSError):
                 # Never upgrade stdout, tool input or selected defaults to identity proof.

@@ -718,6 +718,7 @@ def build_rfc_with_verifier(
     state_root: Path | None = None,
     topic: str,
     rfc_id: str | None = None,
+    risk: str = "normal",
     verifier: str = "none",
     tier: str = "M",
     repo_path: Path | None = None,
@@ -731,7 +732,7 @@ def build_rfc_with_verifier(
 ) -> dict[str, Any]:
     """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
     verifier_mode = _normalize_verifier_mode(verifier)
-    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier)
+    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier, risk=risk)
     from gateforge.routing.config import default_state_root
     from gateforge.routing.quota import check_unscoped_launch
     if verifier != "none":
@@ -756,17 +757,22 @@ def build_rfc_with_verifier(
         artifact["verifier"].update(verifier_meta)
     elif verifier_mode != "none":
         artifact["verifier"] = verifier_meta
+    for item in artifact.get("proposed_items", []):
+        if risk == "high":
+            item.update(risk="high", track="heavy")
     return _redact_artifact(artifact)
 
 
-def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M") -> dict[str, Any]:
+def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M", risk: str = "normal") -> dict[str, Any]:
     """Create a structured, promotable RFC skeleton (zero model invocations)."""
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
     norm_tier = str(tier or "M").strip().upper()
     if norm_tier not in {"S", "M", "L"}:
         raise ValueError(f"Unsupported tier {tier!r}; allowed: ['S', 'M', 'L']")
-    track = "heavy" if norm_tier == "L" else ("fast" if norm_tier == "S" else "standard")
+    if risk not in {"normal", "high"}:
+        raise ValueError("Invalid risk")
+    track = "heavy" if risk == "high" or norm_tier == "L" else ("fast" if norm_tier == "S" else "standard")
     rid = rfc_id or ("rfc_" + uuid.uuid4().hex[:12])
     clean_topic = redact_text(topic)
     item = {
@@ -774,9 +780,9 @@ def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M")
         "title": clean_topic,
         "objective": clean_topic,
         "root_cause": f"Stage 0 discussion topic: {clean_topic}",
-        "status": "approved",
+        "status": "draft",
         "tier": norm_tier,
-        "risk": "normal",
+        "risk": risk,
         "track": track,
         "task_kind": "feature",
         "acceptance_criteria": [
@@ -794,6 +800,7 @@ def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M")
     artifact = {
         "schema_version": "rfc.v1",
         "rfc_id": rid,
+        "risk": risk,
         "topic": clean_topic,
         "created_at": utc_now_iso(),
         "families": [],
@@ -844,6 +851,7 @@ def promote_rfc_to_task_contracts(
     project_id: str,
     repo_id: str,
     items: list[dict] | None = None,
+    approve_draft: bool = False,
 ) -> list[dict[str, Any]]:
     """Promote approved RFC items into validated task_contract.v1 dicts.
 
@@ -884,6 +892,9 @@ def promote_rfc_to_task_contracts(
         if not isinstance(raw, dict):
             continue
         item = dict(raw)
+        if (approve_draft is True and not explicit_items and item.get("status") == "draft"
+                and not artifact.get("participant_reports") and not artifact.get("decision_evidence")):
+            item = {**item, "status": "approved"}
         if not _is_approved_item(item, explicit=explicit_items):
             continue
         item_id = str(item.get("item_id") or item.get("id") or f"item-{idx + 1}")
@@ -940,13 +951,14 @@ def promote_rfc_to_task_contracts(
                     "Refusing to promote item with non-ADOPT or incomplete Crossproof decision_evidence"
                 )
         run_id = str(item.get("run_id") or f"{rfc_id}-{item_id}")
+        risk = "high" if "high" in (item.get("risk"), artifact.get("risk")) else str(item.get("risk") or "normal")
         contract = make_task_contract(
             run_id=run_id,
             project_id=project_id,
             repo_id=repo_id,
             tier=str(item.get("tier") or "M"),
-            risk=str(item.get("risk") or "normal"),
-            track=str(item.get("track") or "standard"),
+            risk=risk,
+            track="heavy" if risk == "high" else str(item.get("track") or "standard"),
             task_kind=str(item.get("task_kind") or "feature"),
             objective=objective,
             root_cause=root_cause,

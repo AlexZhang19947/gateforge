@@ -28,6 +28,10 @@ def history():
         rows.append({"id": mid, "type": "assistant", "sessionID": "ses_original", "finish": reason,
                      "content": [{"type": "text", "text": f"reply-{index}"}],
                      "model": {"providerID": "opencode-go", "id": NAME, "variant": "high"}})
+    stream[1] = {"sessionID": "ses_original", "type": "tool_use",
+                 "part": {"messageID": "msg_0", "sessionID": "ses_original",
+                          "id": "call_read", "tool": "read", "state": {"status": "completed"}}}
+    rows[0]["content"] = [{"type": "tool", "name": "read", "id": "call_read", "state": {"status": "completed"}}]
     return stream, {"data": rows, "cursor": {}}
 
 

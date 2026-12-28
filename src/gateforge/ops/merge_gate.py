@@ -212,6 +212,32 @@ def evaluate_remote_merge_readiness(
     )
 
 
+def check_revision_evidence(remote, candidate):
+    """The remote reader must supply evidence for the protected, tested revision."""
+    if remote.get("base_sha") != candidate["base_sha"] or remote.get("head_sha") != candidate["head_sha"]:
+        raise MergeGateError("Remote base or head revision changed")
+    required = remote.get("required_checks")
+    reported = remote.get("check_runs")
+    if (not isinstance(required, list) or not required or not isinstance(reported, list)
+            or not isinstance(remote.get("required_apps"), dict)):
+        raise MergeGateError("Missing required check evidence")
+    if (any(not isinstance(name, str) or not name.strip() for name in required)
+            or len(required) != len(set(required))):
+        raise MergeGateError("Ambiguous required checks")
+    accepted = set()
+    for row in reported:
+        if (not isinstance(row, dict) or row.get("name") not in required
+                or row["name"] in accepted or row.get("head_sha") != candidate["head_sha"]
+                or row.get("conclusion") != "success" or row.get("status") != "completed"
+                or type(row.get("id")) is not int or row["id"] < 1
+                or type(row.get("app_id")) is not int or row["app_id"] < 1
+                or row.get("app_id") != (remote.get("required_apps") or {}).get(row["name"])):
+            raise MergeGateError("Stale or untrusted check evidence")
+        accepted.add(row["name"])
+    if accepted != set(required):
+        raise MergeGateError("Incomplete required checks")
+
+
 def execute_serial_merge(
     *,
     store: ControlPlaneStore,
@@ -332,6 +358,10 @@ def execute_serial_merge(
                 f"In-lock Required CI check not passing (required_ci_passed={remote.get('required_ci_passed')!r})"
             )
 
+        if (remote.get("approved_commit_id") != head_sha or remote.get("approved") is not True
+                or remote.get("approver") != approval_receipt.get("approver")):
+            raise ApprovalStaleError("Approval is missing, withdrawn or bound to another revision")
+
         def _verify_merge_invariants_in_tx(conn: Any) -> None:
             locks.assert_locks_valid_in_tx(
                 conn,
@@ -374,9 +404,17 @@ def execute_serial_merge(
                 is_high_risk=live_high_risk,
             )
             guard_tx(conn, run, "MERGE", own_operation=f"merge:{repo_id}:{run_id}:{active_candidate_id}")
-            require_release(conn, run, head=head_sha)
+            from gateforge.routing.readiness import check_frozen_policy
+            check_frozen_policy(run, profile)
+            candidate = require_release(conn, run, head=head_sha)
+            check_revision_evidence(remote, candidate)
             if extra_pre_dispatch_check is not None:
                 extra_pre_dispatch_check(conn)
+
+        # Refuse an expired lease or stale remote baseline before binding the
+        # operation key. Repeat the same checks at the actual dispatch boundary.
+        with store.transaction(run_id=run_id) as conn:
+            _verify_merge_invariants_in_tx(conn)
 
         # Atomically verify lock validity, live candidate, phase, and high-risk policy
         # inside the WAL INTENT_RECORDED -> DISPATCHED transaction.
@@ -390,6 +428,7 @@ def execute_serial_merge(
                 "base_branch": base_branch,
                 "head_branch": head_branch,
                 "head_sha": head_sha,
+                "base_sha": remote.get("base_sha"),
                 "candidate_id": active_candidate_id,
             },
             dispatch_fn=merge_dispatch_fn,

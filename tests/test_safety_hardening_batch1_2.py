@@ -690,7 +690,7 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             run["run_id"],
             ep,
             "merge_receipt",
-            {"merged": True},
+            {"merged": True, "merge_sha": "e" * 40},
             candidate_id=h["candidate"]["candidate_id"],
         )
         res = confirm_done(
@@ -789,8 +789,9 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         self.fsm.submit_handoff(rid, ep, h)
         verdict = build_verdict(verdict_id="review", run_id=rid, round_num=1, bound_candidate_id=cand_id,
                                 ci_triage=classify_ci_failure(exit_code=0, log_text="ok").to_contract_dict(),
-                                findings=[], oscillation_detected=False)
-        authority = {"source": "NATIVE_MODEL_REVIEW", "candidate_id": cand_id, "verdict_id": "review",
+                                findings=[], oscillation_detected=False, total_files=1, reviewed_files=1)
+        authority = {"source": "NATIVE_MODEL_REVIEW", "verdict_digest": digest(verdict),
+                     "files_digest": digest(["a"]), "candidate_id": cand_id, "verdict_id": "review",
                      "routing_digest": digest(run["routing_snapshot"]), "verification": dict(evidence, slot="slot:auditor",
                          declared_model="gpt-6.3-astra", actual_model="gpt-6.3-astra")}
         receipt = self.store.add_receipt(rid, ep, "review_authority", authority, candidate_id=cand_id)
@@ -816,9 +817,15 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 active_candidate_id=cand_id,
                 head_sha=head_sha,
                 approval_receipt=approval,
-                merge_dispatch_fn=lambda req: (dispatched.append(req) or {"merged": True}),
+                merge_dispatch_fn=lambda req: (dispatched.append(req) or {"merged": True, "merge_sha": "e" * 40}),
                 remote_state_fn=lambda: {
                     "head_sha": head_sha,
+                    "approved": True,
+                    "approved_commit_id": head_sha,
+                    "base_sha": "a" * 40, "required_apps": {"test": 102},
+                    "required_checks": ["test"], "check_runs": [
+                        {"name": "test", "id": 101, "app_id": 102, "status": "completed",
+                         "conclusion": "success", "head_sha": head_sha}],
                     "base_branch": "develop",
                     "approver": "alice",
                     "approver_type": "human",
@@ -854,6 +861,8 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 **_base_kwargs(
                     remote_state_fn=lambda: {
                         "head_sha": head_sha,
+                        "approved": True,
+                        "approved_commit_id": head_sha,
                         "base_branch": "main",
                         "approver": "alice",
                         "approver_type": "human",
@@ -868,6 +877,8 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 **_base_kwargs(
                     remote_state_fn=lambda: {
                         "head_sha": head_sha,
+                        "approved": True,
+                        "approved_commit_id": head_sha,
                         "base_branch": "develop",
                         "approver": "example-reviewer[bot]",
                         "approver_type": "bot",
@@ -882,6 +893,8 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
                 **_base_kwargs(
                     remote_state_fn=lambda: {
                         "head_sha": head_sha,
+                        "approved": True,
+                        "approved_commit_id": head_sha,
                         "base_branch": "develop",
                         "approver": "alice",
                         "approver_type": "human",
@@ -895,6 +908,8 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             self.clock.advance(45.0)
             return {
                 "head_sha": head_sha,
+                "approved": True,
+                "approved_commit_id": head_sha,
                 "base_branch": "develop",
                 "approver": "alice",
                 "approver_type": "human",
@@ -906,6 +921,12 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
             execute_serial_merge(**_base_kwargs(remote_state_fn=_slow_remote_probe, lock_ttl_seconds=30.0))
         self.assertEqual(dispatched, [])
 
+        # Same branch, different commit or untrusted check must not reserve a merge.
+        for field, value in (("base_sha", "f" * 40), ("required_apps", {"test": 500})):
+            original = _base_kwargs()["remote_state_fn"]
+            with self.assertRaises(MergeGateError):
+                execute_serial_merge(**_base_kwargs(remote_state_fn=lambda: {**original(), field: value}))
+            self.assertEqual(dispatched, [])
         # All in-lock checks pass -> merge dispatches cleanly and records merge_receipt.
         op = execute_serial_merge(**_base_kwargs())
         self.assertEqual(op["state"], "CONFIRMED")
@@ -951,12 +972,12 @@ class TestBatch2WALGatesAndFSM(unittest.TestCase):
         # Old candidate, merged=False, or status=PENDING receipt + historical PASSED staging receipt must be rejected.
         self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": False}, candidate_id=h1["candidate"]["candidate_id"])
         self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"status": "PENDING", "sha": "e" * 40}, candidate_id=h1["candidate"]["candidate_id"])
-        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True}, candidate_id="cand_stale")
+        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True, "merge_sha": "e" * 40}, candidate_id="cand_stale")
         self.store.add_receipt(run_b1["run_id"], ep1, "staging_verify_receipt", {"status": "PASSED"})
         with self.assertRaises(CloseoutPreconditionError):
             confirm_done(store=self.store, wal=self.wal, run_id=run_b1["run_id"], owner_epoch=ep1, closes_issue=True, human_confirmed=True)
         # Even with valid merge_receipt, STAGING_VERIFY=FAILED cannot be overridden by old receipt.
-        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True}, candidate_id=h1["candidate"]["candidate_id"])
+        self.store.add_receipt(run_b1["run_id"], ep1, "merge_receipt", {"merged": True, "merge_sha": "e" * 40}, candidate_id=h1["candidate"]["candidate_id"])
         with self.assertRaises(CloseoutPreconditionError):
             confirm_done(store=self.store, wal=self.wal, run_id=run_b1["run_id"], owner_epoch=ep1, closes_issue=True, human_confirmed=True)
 

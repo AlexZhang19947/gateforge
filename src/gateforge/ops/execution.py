@@ -150,6 +150,15 @@ def require_release(conn, run, *, head=None):
             or proof.get("source") not in {"NATIVE_MODEL_REVIEW", "AUTHORIZED_OVERRIDE"}
             or proof.get("routing_digest") != digest(run["routing_snapshot"])):
         raise TransitionError("Missing trusted review authority")
+    changes = handoff["control_plane_facts"]["changed_files"]
+    coverage = verdict.get("review_coverage") or {}
+    if (proof.get("verdict_digest") != digest({k: v for k, v in verdict.items() if k != "review_evidence"})
+            or proof.get("files_digest") != digest(changes)
+            or not changes or coverage.get("total_files") != len(changes)
+            or coverage.get("reviewed_files") != len(changes)):
+        raise TransitionError("Missing, incomplete or changed review binding")
+    if proof["source"] == "AUTHORIZED_OVERRIDE":
+        raise TransitionError("Manual findings do not grant release authority")
     if proof["source"] == "NATIVE_MODEL_REVIEW":
         verification = proof["verification"]
         if verification["slot"] != "slot:auditor" or verification["completed"] is not True:

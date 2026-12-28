@@ -89,14 +89,14 @@ class TestCodexCliAdapter(unittest.TestCase):
         self.assertEqual(result.session_id, "thr_123")
         self.assertEqual(result.usage, {"input_tokens": 12, "output_tokens": 8})
 
-    def test_read_only_flag_is_omitted_when_false_and_missing_metadata_is_none(self) -> None:
+    def test_writer_uses_explicit_workspace_and_missing_metadata_is_none(self) -> None:
         runner = RecordingRunner([ProcessResult(0, "plain text response without metadata", "", False)])
         adapter = CodexCliAdapter(runner=runner)
 
         result = adapter.invoke(prompt="hello", cwd="/tmp/project", model="gpt-5-codex", effort="medium")
 
         cmd = runner.calls[0]["cmd"]
-        self.assertNotIn("-s", cmd)
+        self.assertEqual(cmd[cmd.index("-s") + 1], "workspace-write")
         self.assertNotIn("read-only", cmd)
         self.assertIsNone(result.actual_model)
         self.assertIsNone(result.session_id)

@@ -53,6 +53,15 @@ def run_doctor(
                     "detail": f"mode={prof.get('release_topology', {}).get('mode')}, repos={list(prof.get('repos', {}).keys())}",
                 }
             )
+            if any(row["name"] == "config:models.json" and row["ok"] for row in checks):
+                from gateforge.routing.policy import build_frozen_routing_snapshot
+                from gateforge.routing.readiness import route_readiness
+                route = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=prof, track="standard")
+                matrix = {f"{tier}/{risk}": route_readiness(route, prof, tier, risk)
+                          for tier in ("S", "M", "L") for risk in ("normal", "high")}
+                checks.append({"name": "delivery_matrix", "ok": not any(x["blockers"] for x in matrix.values()),
+                               "detail": matrix})
+                ok = ok and checks[-1]["ok"]
             cp_cfg = prof.get("crossproof")
             if isinstance(cp_cfg, dict) and cp_cfg:
                 cp_bin = str(cp_cfg.get("bin") or "crossproof")

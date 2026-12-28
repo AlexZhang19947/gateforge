@@ -20,13 +20,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from gateforge.adapters.local_git import check_local_git, local_git_env
 from gateforge.adapters.opencode_cli import OpenCodeCliAdapter
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.crossproof import (
     CrossproofAdapterError,
     CrossproofUnavailableError,
     detect_crossproof,
-    resolve_latest_trace_dir,
     run_crossproof_verify,
     run_crossproof_xray,
 )
@@ -60,6 +60,7 @@ class ReviewerOutputParseError(ValueError):
 def _git_bytes(repo_path: Path, args: list[str]) -> bytes:
     proc = subprocess.run(
         ["git", "-C", str(repo_path), *args],
+        env=local_git_env(), stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
     )
@@ -70,7 +71,7 @@ def _git_bytes(repo_path: Path, args: list[str]) -> bytes:
 
 
 def _collect_base_to_head_diff(repo_path: Path, base_sha: str, head_sha: str) -> str:
-    diff_bytes = _git_bytes(repo_path, ["diff", f"{base_sha}..{head_sha}"])
+    diff_bytes = _git_bytes(repo_path, ["diff", "--no-ext-diff", "--no-textconv", f"{base_sha}..{head_sha}"])
     return diff_bytes.decode("utf-8", errors="replace")
 
 
@@ -118,112 +119,53 @@ def _invoke_reviewer_adapter(
     raise TypeError(f"Reviewer adapter {type(adapter).__name__} exposes neither invoke() nor launch_agent()")
 
 
-def _coerce_findings(parsed: Any) -> list[dict[str, Any]] | None:
-    if isinstance(parsed, dict):
-        findings = parsed.get("findings")
-        if isinstance(findings, list) and all(isinstance(f, dict) for f in findings):
-            return [dict(f) for f in findings]
-        return None
-    if isinstance(parsed, list) and all(isinstance(f, dict) for f in parsed):
-        return [dict(f) for f in parsed]
-    return None
-
-
-def _parse_findings_from_stdout(stdout: str) -> list[dict[str, Any]]:
-    """Extract a findings list from pure JSON, fenced JSON, or a top-level findings object in prose.
-
-    Fails closed (raises ReviewerOutputParseError) on blank, truncated, malformed, or
-    unrelated JSON output so a crashed or malformed reviewer can never be mistaken for zero findings.
-    """
-    text = (stdout or "").strip()
-    if not text:
-        raise ReviewerOutputParseError("Reviewer produced empty output; failing closed")
-
-    # If the output begins as JSON, it must parse completely as a valid findings payload.
-    # Never descend into truncated JSON or fenced blocks embedded inside JSON strings.
-    if text[0] in "{[":
-        try:
-            parsed = json.loads(text)
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise ReviewerOutputParseError(
-                "Reviewer produced truncated or malformed JSON output; failing closed"
-            ) from exc
-        findings = _coerce_findings(parsed)
-        if findings is not None:
-            return findings
-        raise ReviewerOutputParseError(
-            "Reviewer JSON output is missing a valid findings list; failing closed"
-        )
-
-    # Check explicit line-anchored markdown fenced blocks first (must parse cleanly as complete JSON).
-    # Anchoring to line boundaries prevents matching backticks embedded inside JSON strings.
-    for match in re.finditer(
-        r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*\r?$",
-        text,
-        re.DOTALL | re.IGNORECASE | re.MULTILINE,
-    ):
-        block = match.group(1).strip()
-        if not block:
-            continue
-        try:
-            parsed = json.loads(block)
-        except (json.JSONDecodeError, ValueError):
-            continue
-        findings = _coerce_findings(parsed)
-        if findings is not None:
-            return findings
-
-    # Fallback for prose wrapping a top-level {"findings": [...]} object.
-    # Respect both '[' and '{' top-level JSON boundaries so we never descend into arrays,
-    # truncated JSON documents, or unrelated objects, while ignoring prose tags like "[review]".
-    decoder = json.JSONDecoder()
-    idx = 0
-    length = len(text)
-    while idx < length:
-        ch = text[idx]
-        if ch not in "{[":
-            idx += 1
-            continue
-        try:
-            parsed, end_idx = decoder.raw_decode(text, idx)
-        except (json.JSONDecodeError, ValueError):
-            if ch == "[":
-                # Only skip an explicitly closed prose tag like "[review]" or "[INFO]"
-                # (contains no JSON delimiters ',', '{', '[', '"').
-                tag_match = re.match(r"^\[[A-Za-z0-9_.\- /:]+\]", text[idx:])
-                if tag_match is not None:
-                    idx += tag_match.end()
-                    continue
-            raise ReviewerOutputParseError(
-                "Reviewer output contains truncated or malformed JSON; failing closed"
-            )
-        if isinstance(parsed, dict) and "findings" in parsed:
-            findings = _coerce_findings(parsed)
-            if findings is not None:
-                return findings
-        idx = max(end_idx, idx + 1)
-
-    raise ReviewerOutputParseError(
-        "Reviewer output could not be parsed as valid findings JSON; failing closed"
-    )
-
-
 def _normalize_finding(raw: dict[str, Any], idx: int) -> dict[str, Any]:
-    finding = dict(raw)
-    if not finding.get("finding_id"):
-        if finding.get("id") is not None:
-            finding["finding_id"] = str(finding["id"])
-        else:
-            finding["finding_id"] = f"F-{idx + 1}"
-    if not finding.get("severity"):
-        finding["severity"] = "warning"
-    if not finding.get("summary"):
-        for key in ("message", "description", "title"):
-            value = finding.get(key)
-            if isinstance(value, str) and value.strip():
-                finding["summary"] = value
-                break
-    return finding
+    allowed = {"finding_id", "severity", "summary", "evidence_refs"}
+    if (not isinstance(raw, dict) or set(raw) - allowed
+            or raw.get("severity") not in ("blocking", "warning", "info")
+            or not all(isinstance(raw.get(k), str) and raw[k].strip() for k in ("finding_id", "summary"))):
+        raise ReviewerOutputParseError("Invalid or unauthorized finding fields")
+    refs = raw.get("evidence_refs", [])
+    if not isinstance(refs, list) or any(
+        not isinstance(ref, dict) or not ref.get("path")
+        or set(ref) - {"path", "lines", "snippet_sha256"}
+        or any(not isinstance(v, str) or not v.strip() for v in ref.values())
+        for ref in refs
+    ):
+        raise ReviewerOutputParseError("Malformed evidence references")
+    return dict(raw)
+
+
+def _checked_findings(items):
+    if not isinstance(items, list):
+        raise ReviewerOutputParseError("Reviewer must supply a findings array")
+    checked = [_normalize_finding(row, i) for i, row in enumerate(items)]
+    if len({row["finding_id"] for row in checked}) != len(checked):
+        raise ReviewerOutputParseError("Duplicate finding ID")
+    return checked
+
+
+def _parse_findings_from_stdout(stdout: str, *, strict=False) -> list[dict[str, Any]]:
+    """One complete result. Legacy wrappers are only for reading historical reports."""
+    from gateforge.core.metering import unique_fields
+    text = (stdout or "").strip()
+    if not strict:
+        fence = re.fullmatch(r"[^{}\[\]\x60]*\x60{3}(?:json)?\s*(.*?)\s*\x60{3}[^{}\[\]\x60]*", text, re.S)
+        if fence:
+            text = fence.group(1)
+        elif not text.startswith(("[", "{")):
+            match = re.fullmatch(r"[^\[\]{}]*(?:\[[\w.-]+\]\s*)?(\{.*\})[^{}\[\]]*", text, re.S)
+            if match:
+                text = match.group(1)
+    try:
+        parsed = json.loads(text, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ReviewerOutputParseError("Reviewer produced empty, ambiguous or malformed JSON") from exc
+    if isinstance(parsed, dict) and set(parsed) == {"findings"}:
+        return _checked_findings(parsed["findings"])
+    if not strict and isinstance(parsed, list):
+        return _checked_findings(parsed)
+    raise ReviewerOutputParseError("Expected a single findings object")
 
 
 def _latest_contract(store: ControlPlaneStore, run_id: str, schema_version: str) -> dict[str, Any]:
@@ -318,16 +260,6 @@ def _run_post_verify_crossproof(
             run_trace_cand = repo_root / ".trace" / str(run_id).strip()
             if run_trace_cand.is_dir():
                 resolved_trace = run_trace_cand.resolve()
-        if resolved_trace is None:
-            dec_ev = task_contract.get("decision_evidence")
-            if isinstance(dec_ev, dict) and dec_ev.get("trace_dir"):
-                raw_t = Path(str(dec_ev["trace_dir"]))
-                cand_t = raw_t if raw_t.is_absolute() else (repo_root / raw_t)
-                if cand_t.is_dir():
-                    resolved_trace = cand_t
-        if resolved_trace is None:
-            resolved_trace = resolve_latest_trace_dir(repo_root)
-
     if resolved_trace is None and xray_result is None:
         if mode == "auto":
             return redact_obj(
@@ -359,7 +291,7 @@ def _run_post_verify_crossproof(
             runner=crossproof_runner,
         )
 
-    overall_ok = True
+    overall_ok = mode != "crossproof" or verify_result is not None
     if xray_result is not None and not xray_result.ok:
         overall_ok = False
     if verify_result is not None and not verify_result.ok:
@@ -467,13 +399,15 @@ def run_independent_verify(
         try:
             eff_profile = load_project_profile(str(run["project_id"]), config_root=config_root)
         except (ConfigError, FileNotFoundError, ValueError, json.JSONDecodeError):
-            eff_profile = None
+            raise RoutingPolicyError("PROFILE_REQUIRED") from None
 
+    from gateforge.routing.readiness import check_frozen_policy
+    check_frozen_policy(run, eff_profile)
     cp_policy = resolve_crossproof_policy(
         profile=eff_profile,
         stage="verify",
         tier=str(task_contract.get("tier") or ""),
-        risk=str(task_contract.get("risk") or ""),
+        risk="high" if run["track"] == "heavy" else str(task_contract.get("risk") or ""),
         cli_verifier=verifier,
         cli_bin=crossproof_bin,
     )
@@ -507,6 +441,7 @@ def run_independent_verify(
             require_capacity(conn, None, returning=returning)
         if run.get("worktree_path") and Path(run["worktree_path"]).resolve() != repo_root.resolve():
             raise VerifyGitError("Different review worktree")
+        check_local_git(repo_root)
         if (_git_bytes(repo_root, ["rev-parse", "HEAD"]).decode().strip() != head_sha
                 or _git_bytes(repo_root, ["rev-parse", "HEAD^{tree}"]).decode().strip() != candidate["merge_tree_sha"]
                 or _git_bytes(repo_root, ["status", "--porcelain", "-uno"])
@@ -514,10 +449,30 @@ def run_independent_verify(
             raise VerifyGitError("Review input drift")
 
     check_input()
+    triage = classify_ci_failure(exit_code=ci_exit_code, log_text=ci_log_text)
+    ci_triage = triage.to_contract_dict()
+    if triage.category not in ("NONE", "PRODUCT_DEFECT"):
+        # A runner failure is not a new review round. Only a fresh result on
+        # the same candidate may unblock verification.
+        store.add_receipt(run_id, epoch, "ci_inconclusive", {
+            "input_digest": digest([bound_candidate_id, ci_exit_code, ci_log_text]),
+            "category": triage.category, "head_sha": head_sha,
+        }, candidate_id=bound_candidate_id)
+        return {"ok": False, "passed": False, "run_id": run_id, "phase": "VERIFY",
+                "status": run["status"], "bound_candidate_id": bound_candidate_id,
+                "stop_reason": "CI_EVIDENCE_REQUIRED", "ci_triage": ci_triage,
+                "tribunal_decision": "BLOCKED"}
     diff_text = _collect_base_to_head_diff(repo_root, base_sha, head_sha)
     if canonical_diff_hash(diff_text) != candidate["canonical_diff_sha256"]:
         raise VerifyGitError("Review diff drift")
 
+    # Count coverage of material actually submitted, never the handoff's claimed length.
+    names = _git_bytes(repo_root, ["diff", "--no-renames", "--name-only", "-z", f"{base_sha}..{head_sha}"])
+    covered_paths = [v.decode("utf-8") for v in names.split(b"\0") if v]
+    expected_paths = handoff["control_plane_facts"]["changed_files"]
+    if (sorted(covered_paths) != sorted(expected_paths) or not covered_paths or not diff_text.strip()
+            or re.search(r"^(?:Binary files |GIT binary patch|[+-]Subproject commit )", diff_text, re.M)):
+        raise VerifyGitError("Incomplete review coverage")
     acceptance_criteria = list(task_contract.get("acceptance_criteria") or [])
     prompt = _build_reviewer_prompt(diff_text=diff_text, acceptance_criteria=acceptance_criteria)
 
@@ -541,17 +496,27 @@ def run_independent_verify(
         if not isinstance(slot_cfg, dict):
             raise ValueError(f"Run {run_id} routing snapshot is missing frozen slot:auditor")
         slot_cfg = dict(slot_cfg)
-        adapter = delivery_adapter(slot_cfg, config_root or default_config_root(), st_root, run["project_id"],
-                                   "slot:auditor", reviewer_adapter_override)
+        saved_review = pending(store, run_id)
+        adapter = None
+        if saved_review and saved_review["state"] != "PREPARED":
+            if saved_review["state"] != "RESULT" or saved_review["role"] != "slot:auditor":
+                raise RoutingPolicyError("Unresolved review attempt")
+            binding = json.loads(saved_review["checkpoint"])["input"].get("runtime_binding")
+        else:
+            adapter = delivery_adapter(slot_cfg, config_root or default_config_root(), st_root, run["project_id"],
+                                       "slot:auditor", reviewer_adapter_override)
+            binding = runtime_evidence(adapter).get("binding")
         declared_model = str(slot_cfg.get("model", ""))
         effort = str(slot_cfg.get("effort", "medium"))
         if isinstance(adapter, OpenCodeCliAdapter):
             adapter.build_command(prompt=prompt, model=declared_model, effort=effort, read_only=True)
         attempt = Attempt.prepare(store, run, "slot:auditor",
                                   {"prompt": digest(prompt), "head": head_sha,
-                                   "runtime_binding": runtime_evidence(adapter).get("binding")}, review_guard)
+                                   "runtime_binding": binding}, review_guard)
         state, checkpoint = attempt.read()
         if state == "PREPARED":
+            if adapter is None:
+                raise RoutingPolicyError("Cannot dispatch from review recovery")
             invocation = attempt.dispatch(lambda: _invoke_reviewer_adapter(
                 adapter, prompt=prompt, cwd=repo_root, model=declared_model, effort=effort,
             ))
@@ -567,19 +532,23 @@ def run_independent_verify(
                     raise RoutingPolicyError(verification_payload["reason"])
                 raise RuntimeError("Independent reviewer did not complete")
             try:
-                raw_findings = _parse_findings_from_stdout(invocation.stdout)
+                raw_findings = _parse_findings_from_stdout(invocation.stdout, strict=True)
             except ReviewerOutputParseError:
                 attempt.advance("DISPATCHED", "REJECTED", verification=verification_payload)
                 raise
+            verification_payload["answer_digest"] = digest(invocation.stdout)
+            verification_payload["findings_digest"] = digest(redact_obj(raw_findings))
             attempt.advance("DISPATCHED", "RESULT", verification=verification_payload, findings=raw_findings)
         elif state != "RESULT":
             raise RoutingPolicyError("Unresolved review attempt")
         _, checkpoint = attempt.read()
         verification_payload = checkpoint["verification"]
         raw_findings = checkpoint["findings"]
+        if verification_payload.get("findings_digest") != digest(raw_findings):
+            raise VerifyGitError("Stored review findings changed")
         attempt.receipt(verification_payload, candidate_id=bound_candidate_id)
 
-    normalized = [_normalize_finding(f, idx) for idx, f in enumerate(raw_findings)]
+    normalized = _checked_findings(raw_findings)
     grounded_findings = [
         evaluate_finding_grounding(
             repo_root=repo_root,
@@ -589,8 +558,6 @@ def run_independent_verify(
         for finding in normalized
     ]
 
-    triage = classify_ci_failure(exit_code=ci_exit_code, log_text=ci_log_text)
-    ci_triage = triage.to_contract_dict()
 
     prior_handoffs = handoff_contracts[:-1]
     oscillation = detect_code_oscillation(
@@ -626,7 +593,7 @@ def run_independent_verify(
         findings=grounded_findings,
         oscillation_detected=oscillation,
         total_files=len(changed_files),
-        reviewed_files=len(changed_files),
+        reviewed_files=len(covered_paths),
         batched=False,
         crossproof_evidence=crossproof_evidence,
     )
@@ -635,6 +602,7 @@ def run_independent_verify(
     source = "AUTHORIZED_OVERRIDE" if findings_override is not None else "NATIVE_MODEL_REVIEW"
     proof = {
         "source": source, "verdict_id": verdict["verdict_id"], "candidate_id": bound_candidate_id,
+        "verdict_digest": digest(redact_obj(verdict)), "files_digest": digest(changed_files),
         "routing_digest": digest(run["routing_snapshot"]),
         "verification": verification_payload,
         "authorization": ({key: override_authority[key] for key in ("actor", "reason", "authorization_ref")}
@@ -659,6 +627,7 @@ def run_independent_verify(
         {
             "ok": True,
             "run_id": run_id,
+            "passed": verdict["tribunal_decision"] == "UPHELD",
             "phase": updated_run["phase"],
             "status": updated_run["status"],
             "track": updated_run["track"],
@@ -747,6 +716,8 @@ def open_pr_with_wal(
         )
     epoch = int(expected_owner_epoch) if expected_owner_epoch is not None else live_epoch
 
+    from gateforge.routing.readiness import check_frozen_policy
+    check_frozen_policy(run, profile)
     repo_id = str(run["repo_id"])
     branch_name = run.get("branch_name")
     if not branch_name:

@@ -48,12 +48,18 @@ def build_verdict(
     unresolved_blocking = [
         f
         for f in findings
-        if f.get("severity") == "blocking" and f.get("rebuttal_ruling") != "DISMISSED"
+        if f.get("severity") == "blocking"
     ]
     escalated = [f for f in unresolved_blocking if f.get("grounding_status") == "escalated_human"]
     crossproof_failed = isinstance(crossproof_evidence, dict) and crossproof_evidence.get("ok") is False
 
-    if oscillation_detected or escalated:
+    incomplete = (type(total_files) is not int or type(reviewed_files) is not int
+                  or total_files < 0 or reviewed_files != total_files)
+    if any("rebuttal_ruling" in f for f in findings):
+        decision = "ARBITRATION_REQUIRED"
+    elif incomplete or ci_cat == "INFRA_FLAKY":
+        decision = "BLOCKED"
+    elif oscillation_detected or escalated:
         decision = "ARBITRATION_REQUIRED"
     elif (
         crossproof_failed

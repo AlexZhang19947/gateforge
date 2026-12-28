@@ -439,7 +439,6 @@ def _execute_implement_step(
 
     try:
         effective_timeout = resolve_executor_timeout_seconds(str(run["track"]), timeout_seconds)
-        adapter = delivery_adapter(coder_slot, config_root, state_root, run["project_id"], "slot:coder", coder_adapter_override)
     except Exception as exc:
         return _fail_pre_handoff(f"invalid_executor_config: {exc}")
 
@@ -461,6 +460,16 @@ def _execute_implement_step(
     recovery = models.pending(store, run_id)
     if task_kind == "bugfix" and not causal_repro and not (waiver_reason or "").strip():
         return _fail_pre_handoff("Bugfix requires causal reproduction or explicit waiver")
+    adapter = None
+    if not recovery or recovery["state"] == "PREPARED":
+        try:
+            if coder_adapter_override is None:
+                from gateforge.routing.readiness import check_codex_route
+                check_codex_route(routing)
+            adapter = delivery_adapter(coder_slot, config_root, state_root, run["project_id"],
+                                       "slot:coder", coder_adapter_override)
+        except Exception as exc:
+            return _fail_pre_handoff(f"invalid_executor_config: {exc}")
     if recovery:
         if not wt_raw or not Path(wt_raw).exists() or recovery["role"] != "slot:coder":
             raise TransitionError("Original implementation worktree required")
@@ -519,16 +528,19 @@ def _execute_implement_step(
 
     declared_model = str(coder_slot.get("model") or "")
     effort = str(coder_slot.get("effort") or "medium")
-    prompt = _coder_prompt(run, redact_text(goal))
+    prompt = _coder_prompt(run, redact_text(goal), task_contract)
     input_head = saved["input_head"] if recovery else _git_text(worktree_path, ["rev-parse", "HEAD"]).strip()
     if run.get("active_candidate_id"):
         prior = store.get_contracts(run_id, "execution_handoff.v1")
         if not prior or prior[-1]["candidate"]["head_sha"] != input_head or prior[-1]["candidate"]["candidate_id"] != run["active_candidate_id"]:
             return _fail_pre_handoff("stale input candidate")
-    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, guard)
+    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, guard,
+                             saved_binding=saved.get("runtime_binding") if recovery else None)
     invocation_id = attempt.attempt_id
     state, data = attempt.read()
     if state == "PREPARED":
+        if adapter is None:
+            raise TransitionError("Cannot dispatch from result recovery")
         _check_tree(worktree_path, branch_name, input_head)
         invocation = attempt.dispatch(lambda: _invoke_adapter(
             adapter, prompt=prompt, cwd=worktree_path, model=declared_model,
@@ -549,7 +561,11 @@ def _execute_implement_step(
                                      exit_reason=invocation.exit_reason)
     evidence = data["verification"]
     attempt.receipt(evidence)
-    _commit_once(attempt, run, worktree_path, lambda: execution.guard(store, run, "IMPLEMENT", guard))
+    restricted = list(protected_test_paths)
+    if coder_slot.get("subscription_policy"):
+        restricted.extend(high_risk_paths)
+    _commit_once(attempt, run, worktree_path, lambda: execution.guard(store, run, "IMPLEMENT", guard),
+                 restricted_paths=restricted)
     facts = _collect_git_facts(worktree_path, base_sha)
     if state != "CHECKED":
         attempt.advance("COMMITTED", "CHECKING")
@@ -777,8 +793,11 @@ def drive_run_pipeline(
         start = _PHASE_ORDER.get(current["phase"], 0)
         if start <= _PHASE_ORDER["IMPLEMENT"] <= target_order:
             require_route_custody(current, "slot:coder")
-        if start <= _PHASE_ORDER["VERIFY"] <= target_order:
+        if start <= _PHASE_ORDER["VERIFY"] and target_order >= _PHASE_ORDER["IMPLEMENT"]:
             require_route_custody(current, "slot:auditor")
+            auditor = current["routing_snapshot"]["frozen_slots"].get("slot:auditor") or {}
+            if auditor.get("adapter") == "opencode_cli" and not auditor.get("subscription_policy"):
+                raise RoutingPolicyError("OPENCODE_ISOLATION_REQUIRED")
 
     if (st_root / "state.db").exists():
         initial = ControlPlaneStore(st_root / "state.db", read_only=True).business_run(run_id)
@@ -795,10 +814,14 @@ def drive_run_pipeline(
     owner_epoch = int(initial_run["owner_epoch"])
     profile, profile_error = _load_profile_strict(str(initial_run.get("project_id") or ""), cfg_root)
 
-    if _PHASE_ORDER.get(initial_run["phase"], 0) <= _PHASE_ORDER["VERIFY"] <= target_order:
+    from gateforge.routing.readiness import check_frozen_policy
+    check_frozen_policy(initial_run, profile)
+    if (_PHASE_ORDER.get(initial_run["phase"], 0) <= _PHASE_ORDER["VERIFY"]
+            and target_order >= _PHASE_ORDER["IMPLEMENT"]):
         from gateforge.adapters.crossproof import check_verifier
         tier, risk = _resolve_run_tier_risk(store, run_id, initial_run)
-        selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier, risk=risk,
+        selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier,
+                                             risk="high" if initial_run["track"] == "heavy" else risk,
                                              cli_verifier=verifier, cli_bin=crossproof_bin)
         check_verifier(selected["verifier"], selected["bin"], crossproof_runner)
 
@@ -1100,6 +1123,10 @@ def drive_run_pipeline(
                             config_root=cfg_root,
                             auto_trace_dir=eff_auto_trace,
                         )
+                        if ver_res.get("stop_reason") == "CI_EVIDENCE_REQUIRED":
+                            stop_reason = "CI_EVIDENCE_REQUIRED"
+                            error_message = ver_res["ci_triage"]["category"]
+                            break
                         step_record["action"] = "verify"
                         step_record["detail"] = {
                             "tribunal_decision": ver_res.get("tribunal_decision"),
@@ -1271,6 +1298,8 @@ def drive_run_pipeline(
 
                     # B4(1): Crash recovery when pr_merge WAL is already CONFIRMED — do not re-query merged PR or re-lock.
                     if existing_merge_op is not None and existing_merge_op["state"] == "CONFIRMED":
+                        from gateforge.core.wal import validate_external_result
+                        validate_external_result("pr_merge", existing_merge_op.get("result"))
                         existing_merge_receipts = [
                             r
                             for r in store.list_receipts(run_id, "merge_receipt")
@@ -1338,7 +1367,7 @@ def drive_run_pipeline(
                             else:
                                 eff_approval = {
                                     "candidate_id": active_cid,
-                                    "commit_id": head_sha,
+                                    "commit_id": pre_remote.get("approved_commit_id"),
                                     "approver": pre_remote.get("approver"),
                                     "source": "remote_reconcile",
                                 }
@@ -1510,7 +1539,21 @@ def drive_run_pipeline(
                         error_message = "staging_verify_fn must return StagingVerifyOutcome or dict"
                         break
 
-                    receipt_payload = redact_obj({"status": st_status, "reason": st_reason, **st_receipt})
+                    if st_status == "PASSED":
+                        merge_data = latest_merge.get("payload", latest_merge) if latest_merge else {}
+                        revision = (merge_data.get("merge_sha") or merge_data.get("merge_commit_sha")
+                                    or merge_data.get("sha"))
+                        if (not revision or st_receipt.get("merge_sha") != revision
+                                or st_receipt.get("smoke_passed") is not True
+                                or st_receipt.get("status", "PASSED") != "PASSED"):
+                            stop_reason = "STAGING_VERIFY_INVALID_OUTCOME"
+                            error_message = "Missing candidate-bound staging evidence"
+                            break
+                    if st_status == "NOT_APPLICABLE" and (profile or {}).get("environments"):
+                        stop_reason = "STAGING_VERIFY_INVALID_OUTCOME"
+                        error_message = "Cannot skip a configured environment"
+                        break
+                    receipt_payload = redact_obj({**st_receipt, "status": st_status, "reason": st_reason})
                     store.add_receipt(
                         run_id,
                         owner_epoch,

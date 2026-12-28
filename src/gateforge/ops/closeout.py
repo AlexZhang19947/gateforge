@@ -43,7 +43,18 @@ def _is_valid_merge_receipt(receipt: dict[str, Any], active_candidate_id: str | 
     raw_status = payload.get("status")
     if raw_status is not None and str(raw_status).strip().upper() not in _VALID_MERGE_STATUSES:
         return False
-    return bool(payload.get("merged") is True or payload.get("merge_sha") or payload.get("sha"))
+    revision = payload.get("merge_sha") or payload.get("sha") or payload.get("merge_commit_sha")
+    return payload.get("merged") is True and isinstance(revision, str) and bool(revision.strip())
+
+
+def _has_deployment(staging, merge):
+    if not staging or not isinstance(staging.get("payload"), dict):
+        return False
+    evidence = staging["payload"]
+    target = merge["payload"]
+    revision = target.get("merge_sha") or target.get("sha") or target.get("merge_commit_sha")
+    return (evidence.get("status") == "PASSED" and evidence.get("merge_sha") == revision
+            and evidence.get("smoke_passed") is True)
 
 
 def _validate_closeout_in_tx(conn: Any, run_id: str) -> None:
@@ -72,15 +83,16 @@ def _validate_closeout_in_tx(conn: Any, run_id: str) -> None:
         {"candidate_id": r["candidate_id"], "payload": json.loads(r["payload_json"])}
         for r in merge_rows
     ]
-    if not any(_is_valid_merge_receipt(r, active_candidate_id) for r in merge_receipts):
+    merge = next((r for r in reversed(merge_receipts) if r["candidate_id"] == active_candidate_id), {})
+    if not _is_valid_merge_receipt(merge, active_candidate_id):
         raise CloseoutPreconditionError(
             "confirm-done requires a valid successful merge_receipt bound to the active candidate"
         )
 
     phase_results = json.loads(row["phase_results_json"] or "{}")
     staging_result = phase_results.get("STAGING_VERIFY")
-    if staging_result is not None:
-        if staging_result not in {"PASSED", "NOT_APPLICABLE"}:
+    if staging_result not in (None, "PASSED"):
+        if staging_result != "NOT_APPLICABLE":
             raise CloseoutPreconditionError(
                 f"confirm-done blocked: STAGING_VERIFY phase result is {staging_result!r}, not PASSED/NOT_APPLICABLE"
             )
@@ -95,11 +107,7 @@ def _validate_closeout_in_tx(conn: Any, run_id: str) -> None:
             if r["candidate_id"] == active_candidate_id
         ]
         latest_staging = candidate_receipts[-1] if candidate_receipts else None
-        latest_passed = (
-            latest_staging is not None
-            and isinstance(latest_staging.get("payload"), dict)
-            and latest_staging["payload"].get("status") == "PASSED"
-        )
+        latest_passed = _has_deployment(latest_staging, merge)
         if not latest_passed:
             raise CloseoutPreconditionError(
                 "confirm-done requires STAGING_VERIFY to be PASSED or NOT_APPLICABLE (or latest candidate staging_verify_receipt PASSED)"
@@ -134,15 +142,16 @@ def _validate_closeout_preconditions(
 
     active_candidate_id = run.get("active_candidate_id")
     merge_receipts = store.list_receipts(run_id, "merge_receipt")
-    if not any(_is_valid_merge_receipt(r, active_candidate_id) for r in merge_receipts):
+    merge = next((r for r in reversed(merge_receipts) if r["candidate_id"] == active_candidate_id), {})
+    if not _is_valid_merge_receipt(merge, active_candidate_id):
         raise CloseoutPreconditionError(
             "confirm-done requires a valid successful merge_receipt bound to the active candidate"
         )
 
     phase_results = run.get("phase_results") or {}
     staging_result = phase_results.get("STAGING_VERIFY")
-    if staging_result is not None:
-        if staging_result not in {"PASSED", "NOT_APPLICABLE"}:
+    if staging_result not in (None, "PASSED"):
+        if staging_result != "NOT_APPLICABLE":
             raise CloseoutPreconditionError(
                 f"confirm-done blocked: STAGING_VERIFY phase result is {staging_result!r}, not PASSED/NOT_APPLICABLE"
             )
@@ -155,11 +164,7 @@ def _validate_closeout_preconditions(
         else:
             candidate_receipts = staging_receipts
         latest_staging = candidate_receipts[-1] if candidate_receipts else None
-        latest_passed = (
-            latest_staging is not None
-            and isinstance(latest_staging.get("payload"), dict)
-            and latest_staging["payload"].get("status") == "PASSED"
-        )
+        latest_passed = _has_deployment(latest_staging, merge)
         if not latest_passed:
             raise CloseoutPreconditionError(
                 "confirm-done requires STAGING_VERIFY to be PASSED or NOT_APPLICABLE (or latest candidate staging_verify_receipt PASSED)"
