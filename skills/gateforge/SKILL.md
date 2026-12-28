@@ -1,49 +1,51 @@
 ---
 name: gateforge
-description: Route software delivery orchestration, pre-flight checks, shadow diff evaluation, and run management to the `gateforge` CLI. Use when running doctor, shadow-eval, dry-run, execute/resume/abort/supersede delivery runs, or updating model pool quota hints.
+description: Route task coordination, passive handoffs, pluggable native agent checks, shadow diff evaluation, doctor checks, and legacy delivery runs to the `gateforge` CLI. Use when running plan/register/receive/assess/rework/revoke, agents list/check, doctor, shadow-eval, or legacy run management.
 ---
 
 # GateForge CLI Router
 
-`gateforge` is a zero-dependency Python >=3.10 deterministic delivery control plane (config in `~/.config/gateforge/`, state in `~/.local/state/gateforge/`). Never pollute target repositories with personal state or secrets.
+`gateforge` is a zero-dependency Python >=3.10 coordination and delivery control plane (config in `~/.config/gateforge/`, state in `~/.local/state/gateforge/`). Never pollute target repositories with personal state or secrets.
 
-## Development build
+## Workspace Boundary
 
-Use `init --original-route` only when initializing the original collaboration profile. Keep existing roles. Check `delivery_readiness` and project doctor before starting. OpenCode, Go and external Crossproof remain blocked without trusted execution boundaries. A static plan cannot authorize a model request. Every RFC starts as a draft. Model suggestions never grant approval. Use `--approve-draft` only after explicit confirmation. Pass a single task with `run --contract <file>` in place of `--goal`.
+- **Legacy repo (`paper-SOP` / `paper-SOP-website`)**: Continues using `autopilot` (`tri-force-autopilot`). Do not migrate or mix `gateforge` into legacy `paper-SOP` runs unless explicitly requested.
+- **Other repos** (e.g., `hanshou-paper2`, `paper-anti-ai-rewrite`, `crossproof`, `signalpass-infra`, and future repos): Use **`gateforge`** via external profiles in `~/.config/gateforge/profiles/<project>.json` (zero repo footprint).
 
-## Core Verbs
+## GateForge 3.0 Core Verbs (Recommended)
 
-- **Auto-detect local agents & initialize external config**:
-  `gateforge init --project <project>` (detects installed CLIs/hosts and prints assigned slots + Next Steps; see `docs/SETUP.md` to customize)
-- **Environment & config self-check (read-only)**:
-  `gateforge doctor --project <project>`
-- **Shadow diff evaluation (read-only, non-blocking)**:
-  `gateforge shadow-eval --project <project> --repo <repo> [--base <ref>] [--head HEAD] [--write-report]`
-- **Zero-side-effect plan preview**:
-  `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] --dry-run`
-- **Start live isolated-worktree delivery run** (only when explicitly authorized; `--gh-issue <N>` auto-claims Assignee + posts idempotent linkback via WAL):
-  `gateforge run --project <project> --repo <repo> [--gh-issue <N>] --goal "<goal>" [--tier S|M|L] [--risk normal|high] [--task-kind feature|bugfix|refactor|chore|hotfix] --execute`
-- **Independent verification, continuous drive & WAL PR creation**:
-  `gateforge verify <run_id> --ci-exit-code <code> [--verifier none|auto|crossproof] [--dry-run]`
-  After changes are requested, obtain explicit approval for the exact verdict before using `--approve-rework VERDICT_ID`. Supply fresh candidate-bound `--ci-evidence` JSON on subsequent rounds. Keep legacy manual checkpoints sealed.
-  `gateforge drive <run_id> [--until scout|route_pre_review|implement|verify|pr] [--ci-exit-code <code>] [--verifier none|auto|crossproof] [--dry-run]` (later stages require a trusted Python controller and separate authorization)
-  `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to `--dry-run` and profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)
-- **Inspect / reconcile / recover / stop runs**:
-  `gateforge status [--project <project>] [--reconcile]` (`--reconcile` is strictly read-only orphan inspection)
-  `gateforge resume <run_id>`
-  `gateforge abort <run_id> --reason "<reason>"`
-  `gateforge supersede <run_id> --by <new_run_id>`
-- **Stage 0 blind RFC discussion & contract promotion**:
-  `gateforge discuss --topic "<topic>" [--project <project>] [--tier S|M|L] [--risk normal|high] [--write-rfc] [--verifier none|auto|crossproof] [--must ...] [--forbid ...] [--anchor ...]`
-  `gateforge promote <rfc_id> [--approve-draft] --project <project> --repo <repo>`
-- **Layered Crossproof policy (external profile)**:
-  Optional `crossproof` block in `~/.config/gateforge/profiles/<project>.json` (`enabled_tiers: ["M", "L"]`, `enabled_risks: ["high"]`, `discuss_verifier`, `verify_verifier`, `bin`, `auto_trace_dir: true`) auto-enables Crossproof on M/L or `high`-risk tasks while keeping S-tier normal tasks lightweight (`none`). A matched required verifier cannot be downgraded. Treat a blocked route as unavailable.
-- **Quota calibration**:
-  `gateforge quota reset <pool>`
-  `gateforge quota hint <pool>=<pct>`
+### 1. Passive Local Coordination (M2 — no model CLI, no network, no auto-commit)
+- `gateforge plan --contract <file> [--workspace <repo>]` — dry-run proposal & capability check
+- `gateforge register --contract <file> --approve <digest> [--previous <rev>] [--carry-review <ref>] [--workspace <repo>]` — register an explicitly approved task revision
+- `gateforge receive <task_id> --input <receipt.json> [--artifact <file>] [--workspace <repo>] [--attest <file>]` — receive report, patch, commit, or proof material (read-only Git observation; never runs `--apply` or project tests)
+- `gateforge assess <task_id>` — compute evidence status, unresolved obligations, and next actor
+- `gateforge rework <task_id> --approve <digest>` — authorize rework carrying unresolved review obligations
+- `gateforge revoke <task_id> --approve <digest>` — revoke approval for an active task
+
+Use a dedicated, clean private `--state-root` for local coordination v3 databases; do not mix with legacy v2 `state.db`.
+
+### 2. Pluggable Native Agent Layer (M3 — stdlib-only core, no vendor enum)
+- `gateforge agents list` — list registered agents and honest capability declarations
+- `gateforge agents check --agent <name>` — check availability of any registered agent (`codex`, `opencode`, `agy`, or custom plugin/entry point)
+  - `codex`: supports enforced `read_only=True` and `--ephemeral`.
+  - `opencode`: supports `opencode` and `opencode-go` channels (`--model <provider/model>#<effort>`, `--title GateForge` for Go); `supports_read_only=False`. Authorized via explicit `permit_id` through `DispatchGuard` (no default strict Go block in the new `agents/` layer).
+  - `agy`: direct Antigravity CLI (no Orca dependency); `--mode plan` is advisory, so `supports_read_only=False`.
+
+### 3. Read-Only Pre-flight & Risk Checks
+- `gateforge doctor --project <project>` — static environment, profile, and legacy delivery matrix check
+- `gateforge shadow-eval --project <project> --repo <repo> [--base <ref>] [--head HEAD] [--write-report]` — read-only diff, secret scan, and high-risk path evaluation
+
+## Legacy v2 Commands (Backward Compatibility Only)
+
+Keep existing legacy commands (`init`, `run`, `drive`, `verify`, `open-pr`, `discuss`, `promote`, `resume`, `status`, `abort`, `supersede`, `invocation`, `usage`, `quota`) only for backward compatibility and historical `UNKNOWN`/sealed-record protection.
+
+- `status --reconcile` is strictly read-only.
+- F3 (issue claim sub-action verification & paginated linkback) and F4 (cleanup ownership & execution receipts) are fixed in M4a.
+- Legacy strict-Go custody fences and historical `T5-A` `UNKNOWN` records remain protected in the legacy v2 layer.
+- External Crossproof execution remains disabled pending verified isolation.
 
 ## Safety Boundaries
 
-1. Run `gateforge doctor` or `--dry-run` before first live execution on a project.
-2. After `gateforge init` or `--dry-run`, clearly present the role/agent/model/effort assignment rationale, honest diversity tier (`cross_family` vs `same_family`), and upcoming human gates to the user before running `--execute`.
-3. Never bypass `production_gate: mandatory_human`, never commit secrets, and never run destructive cleanup without explicit user authorization.
+1. Never use legacy `drive`/`orchestrator` paths for new M5+ trials when the M2/M3 flow suffices.
+2. Require explicit authorization (`permit_id` in `DispatchGuard`, `--approve` in local handoffs) before invoking models or advancing state.
+3. Never bypass `production_gate: mandatory_human`, never push directly to production branches without approval, never commit secrets, and never run destructive cleanup without explicit authorization and execution readback.

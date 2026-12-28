@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
 from gateforge.agents.protocol import AgentCapability, AgentRequest, AgentResult
 
 DEFAULT_GO_TITLE = "GateForge"
+_SESSION_ID_RE = re.compile(r"ses_[\w-]+")
 
 
 def _format_model_selector(model: str | None, effort: str | None) -> str | None:
@@ -182,6 +184,98 @@ class OpenCodeAgentAdapter:
             raw_metadata={"channel": _channel_of(request.model), "event_counts": counts},
         )
 
+    def build_session_lookup_command(self, session_id: str) -> list[str]:
+        if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
+            raise ValueError(f"Invalid OpenCode session_id: {session_id!r}")
+        return [
+            self._binary,
+            "api",
+            "--standalone",
+            "--log-level",
+            "none",
+            "session.message.list",
+            "--param",
+            f"sessionID={session_id}",
+            "--param",
+            "type=assistant",
+            "--param",
+            "order=asc",
+        ]
+
+    @staticmethod
+    def parse_session_messages(
+        payload: str,
+        *,
+        session_id: str,
+    ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+        """Extract verified model/variant identity from OpenCode 2.x `session.message.list`."""
+        page = json.loads(payload)
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise ValueError("Unexpected session.message.list payload")
+        cursor = page.get("cursor")
+        if isinstance(cursor, dict) and any(cursor.get(k) is not None for k in ("next", "previous")):
+            raise ValueError("Incomplete paginated session.message.list response")
+
+        steps: list[dict[str, Any]] = []
+        identities: set[tuple[str, str | None]] = set()
+        for row in page["data"]:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid message row in session.message.list")
+            if row.get("sessionID") != session_id or row.get("type") != "assistant":
+                raise ValueError("Unrelated message row in session.message.list")
+            if row.get("retry") is not None or row.get("error") is not None:
+                raise ValueError("Native assistant step reported retry or error")
+            model_obj = row.get("model")
+            if not isinstance(model_obj, dict):
+                continue
+            provider_id = model_obj.get("providerID")
+            model_id = model_obj.get("id")
+            variant = model_obj.get("variant")
+            if isinstance(provider_id, str) and provider_id.strip() and isinstance(model_id, str) and model_id.strip():
+                full_model = f"{provider_id}/{model_id}"
+                clean_variant = variant if isinstance(variant, str) and variant.strip() else None
+                identities.add((full_model, clean_variant))
+                steps.append(
+                    {
+                        "message_id": row.get("id"),
+                        "model": full_model,
+                        "variant": clean_variant,
+                        "finish": row.get("finish"),
+                    }
+                )
+        if not identities:
+            return None, None, steps
+        if len(identities) != 1:
+            raise ValueError(f"Mixed model identities in session {session_id}: {sorted(identities)}")
+        actual_model, actual_variant = next(iter(identities))
+        return actual_model, actual_variant, steps
+
+    def lookup_session_model(
+        self,
+        session_id: str,
+        *,
+        cwd: str,
+        env: Mapping[str, str] | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+        """Read back actual model/variant from persisted OpenCode 2.x assistant messages."""
+        cmd = self.build_session_lookup_command(session_id)
+        proc_env = dict(os.environ)
+        if env:
+            proc_env.update(env)
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=proc_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"session.message.list exited {proc.returncode}")
+        return self.parse_session_messages(proc.stdout, session_id=session_id)
+
     def invoke(self, request: AgentRequest) -> AgentResult:
         ok, reason = self.available()
         if not ok:
@@ -208,12 +302,52 @@ class OpenCodeAgentAdapter:
                 request=request,
                 timed_out=True,
             )
-        return self.parse_output(
+        result = self.parse_output(
             stdout=proc.stdout,
             stderr=proc.stderr,
             exit_code=proc.returncode,
             request=request,
         )
+        if result.status == "completed" and result.session_id and not result.actual_model:
+            meta = dict(result.raw_metadata)
+            try:
+                actual_model, actual_variant, steps = self.lookup_session_model(
+                    result.session_id,
+                    cwd=request.cwd,
+                    env=request.env,
+                    timeout_seconds=min(30.0, request.timeout_seconds),
+                )
+            except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+                meta["model_lookup_error"] = str(exc)
+                return AgentResult(
+                    agent=result.agent,
+                    status=result.status,
+                    exit_code=result.exit_code,
+                    output=result.output,
+                    stderr=result.stderr,
+                    declared_model=result.declared_model,
+                    actual_model=None,
+                    session_id=result.session_id,
+                    usage=result.usage,
+                    raw_metadata=meta,
+                )
+            if actual_model:
+                meta["model_source"] = "session.message.list"
+                meta["actual_variant"] = actual_variant
+                meta["native_steps"] = steps
+                return AgentResult(
+                    agent=result.agent,
+                    status=result.status,
+                    exit_code=result.exit_code,
+                    output=result.output,
+                    stderr=result.stderr,
+                    declared_model=result.declared_model,
+                    actual_model=actual_model,
+                    session_id=result.session_id,
+                    usage=result.usage,
+                    raw_metadata=meta,
+                )
+        return result
 
 
 def create_adapter() -> OpenCodeAgentAdapter:
