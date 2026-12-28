@@ -31,7 +31,7 @@ gateforge agents check --agent agy
 
 Built-in adapters:
 
-- **`codex`**: Supports `implement`, `review`, and `plan`; enforces read-only sandboxing (`-s read-only`) and `--ephemeral`. `resume` requires an explicit `session_id`.
+- **`codex`**: Supports `implement`, `review`, and `plan`; enforces read-only sandboxing (`-s read-only`) on fresh `--ephemeral` `codex exec --json` runs. Read-only sandboxing is separate from M2 review sign-off identity: `codex-cli 0.180.0` omits `model` and `turn_id` on `turn.completed` (surfaced as an advisory in `gateforge agents check --agent codex`), `--ephemeral` sessions are not persisted for rework resume, and `codex exec resume` cannot enforce `-s read-only`. Treat runs missing verifiable native `actual_model` or `turn_id` as unsigned references only.
 - **`opencode`**: Supports `implement` and `plan` across `opencode` and `opencode-go` channels (`--model <provider/model>#<effort>`, `--title GateForge` for Go). `supports_read_only=False`. Reads back `actual_model` / `actual_variant` via `session.message.list` when the event stream omits model fields (requires persistent OpenCode DB; refuses `OPENCODE_DB=':memory:'`).
 - **`agy`**: Direct `agy --print --output-format json` adapter (no Orca dependency). `--mode plan` is advisory planning, so `supports_read_only=False`.
 - **Custom agents**: Register via `AgentRegistry.register(...)` or the `gateforge.agents` entry point group without modifying core code or CLI enums.
@@ -137,7 +137,7 @@ gateforge quota hint <pool=pct>
 ## 6. Troubleshooting
 
 - **OpenCode model readback is empty or unknown**: Ensure OpenCode is using its persistent database (not `OPENCODE_DB=':memory:'`) and inspect `event_counts` / `error_kinds` when an upstream `retry` or `error` occurred. GateForge fails closed rather than copying `declared_model` into `actual_model`.
-- **`codex` model identity unavailable**: Some CLI versions omit `model` / `turn_id` on `turn.completed`; treat those runs honestly as unattested rather than fabricating identity fields.
+- **`codex` model / turn identity unavailable**: `codex-cli 0.180.0` `codex exec --json` omits `model` and `turn_id` on `turn.completed` under all CLI flags, and `--ephemeral` disables session persistence for rework resume (while `exec resume` lacks `-s read-only`). `gateforge agents check --agent codex` surfaces this as a `CODEX_TURN_MODEL_UNAVAILABLE` advisory; keep such reviews as explicit `unsigned_reference` results rather than fabricating `turn_id` or signing off from requested `-m` model, exit code `0`, or `"PASS"` text.
 - **GitHub integration checks**: For `ops/issue_sync.py` callers, run `gh auth login` (or set `GITHUB_TOKEN` / `GH_TOKEN`). Every claim sub-action is verified individually, and partial failures stay `UNKNOWN`.
 - **State root mismatch**: Keep local coordination ledgers in a dedicated private `--state-root`, separate from legacy `state.db` files.
 

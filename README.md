@@ -97,7 +97,7 @@ gateforge agents check --agent agy
 
 | Agent | Roles | Enforced `read_only` | Notes |
 | :--- | :--- | :---: | :--- |
-| `codex` | `implement`, `review`, `plan` | Yes | Uses `codex exec --ephemeral --json -s read-only\|workspace-write`; `resume` requires an explicit `session_id`. |
+| `codex` | `implement`, `review`, `plan` | Yes (fresh exec) | Uses `codex exec --ephemeral --json -s read-only\|workspace-write`. Read-only sandboxing does not by itself satisfy M2 review sign-off: `codex-cli 0.180.0` omits `model` and `turn_id` on `turn.completed` (staying unsigned reference only), `--ephemeral` sessions are not persisted for resume, and `exec resume` cannot enforce `-s read-only`. |
 | `opencode` | `implement`, `plan` | No | Supports `opencode` and `opencode-go` (`--model <provider/model>#<effort>`, `--title GateForge` for Go). Reads back `actual_model` / `actual_variant` via `session.message.list`. |
 | `agy` | `plan`, `implement` | No | Direct `agy --print --output-format json` (no Orca dependency). `--mode plan` is advisory planning, not a read-only sandbox. |
 | Custom | Any | Declared | Register via `AgentRegistry.register(...)` or the `gateforge.agents` entry point group. |
@@ -134,7 +134,7 @@ See **[`docs/SETUP.md`](docs/SETUP.md)** for external configuration recipes and 
 ## Safety Boundaries
 
 - **Explicit Authorization**: `DispatchGuard` requires `authorized=True` and a unique `permit_id`, enforces a single active writer lease per normalized (symlink-resolved) workspace, fences `owner_epoch`, rejects late writes after `cancel()`, and keeps timeouts/exceptions in `UNKNOWN`.
-- **Fail-Closed Identity & Provenance**: `opencode` never fabricates `actual_model` from `declared_model`, treats internal `retry`/`error` streams as `unknown` while keeping safe diagnostics, and refuses `OPENCODE_DB=':memory:'` false-positives.
+- **Fail-Closed Identity & Provenance**: Neither `codex` nor `opencode` ever fabricates `actual_model` or `turn_id` from `declared_model`, exit code `0`, or assistant `"PASS"` prose. `codex` runs missing native `actual_model` or `turn_id` (including `codex-cli 0.180.0` `exec --json`) remain explicit unsigned references for review; `opencode` treats internal `retry`/`error` streams as `unknown` with safe diagnostics and refuses `OPENCODE_DB=':memory:'` false-positives.
 - **No Implicit Side Effects**: Passive commands never commit Git, never run `--apply`, never execute project tests, and never write to external platforms.
 - **Zero Dependencies & Zero Repo Footprint**: Pure Python ≥3.10 stdlib; all state and config live outside target repositories.
 - **Verified Delivery Guards**: Issue-sync helpers verify every claim sub-action with paginated linkbacks; cleanup helpers refuse destructive removal without ownership matching and executor confirmation/readback.

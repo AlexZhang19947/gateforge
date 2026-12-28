@@ -93,7 +93,13 @@ Artifacts and proofs must be regular files up to 8 MiB.
   (previous ID to resolution evidence digest). Do not attest without independent
   confirmation of distinct identity, memory, read-only tools, workspace isolation,
   complete materials, findings and final outcome. These declarations alone cannot
-  pass. Advice may stay a reference. Use `fail` for open blockers.
+  pass. Advice may stay a reference. Use `fail` for open blockers. Note that
+  enforced read-only sandboxing (for example `codex exec --ephemeral --json -s read-only`)
+  is separate from verifiable M2 review sign-off identity: if a native CLI omits
+  `actual_model` or `turn_id` (as in `codex-cli 0.180.0`), or cannot resume the
+  original read-only session across rework rounds, keep that output as an unsigned
+  reference only and never fabricate `turn` or attest from requested model flags,
+  exit code `0`, or assistant `"PASS"` prose.
 - To approve returning the issues to the original author use
   `rework TASK --approve REVIEW_DIGEST`. It only prints instructions. Use the
   original sessions, increment round and supply a new candidate. Prior checks

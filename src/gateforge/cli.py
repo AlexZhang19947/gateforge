@@ -420,18 +420,18 @@ def _main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
                 return 1
             ok, reason = adapter.available()
-            print(
-                json.dumps(
-                    {
-                        "ok": ok,
-                        "agent": adapter.capability.name,
-                        "reason": reason,
-                        "capability": adapter.capability.to_dict(),
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-            )
+            payload: dict[str, Any] = {
+                "ok": ok,
+                "agent": adapter.capability.name,
+                "reason": reason,
+                "capability": adapter.capability.to_dict(),
+            }
+            advisories_fn = getattr(adapter, "advisories", None)
+            if callable(advisories_fn):
+                advisories = advisories_fn()
+                if advisories:
+                    payload["advisories"] = advisories
+            print(json.dumps(payload, indent=2, sort_keys=True))
             return 0 if ok else 1
 
     return 1

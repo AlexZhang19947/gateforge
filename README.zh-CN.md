@@ -97,7 +97,7 @@ gateforge agents check --agent agy
 
 | 智能体 | 角色 | 强制只读 | 说明 |
 | :--- | :--- | :---: | :--- |
-| `codex` | `implement`, `review`, `plan` | 是 | 使用 `codex exec --ephemeral --json -s read-only\|workspace-write`；`resume` 需显式传 `session_id`。 |
+| `codex` | `implement`, `review`, `plan` | 是（新建 exec） | 使用 `codex exec --ephemeral --json -s read-only\|workspace-write`。只读沙箱不等同于可核验的 M2 审查签收身份：`codex-cli 0.180.0` 的 `turn.completed` 省略 `model` 与 `turn_id`（只能作为未签收参考），`--ephemeral` 会话不落盘无法续聊返工，且 `exec resume` 不支持 `-s read-only`。 |
 | `opencode` | `implement`, `plan` | 否 | 支持 `opencode` 与 `opencode-go`（`--model <provider/model>#<effort>`，Go 默认带 `--title GateForge`）；通过 `session.message.list` 回读真实 `actual_model` / `actual_variant`。 |
 | `agy` | `plan`, `implement` | 否 | 直连 `agy --print --output-format json`（不依赖 Orca）；`--mode plan` 为建议式规划而非操作系统级只读沙箱。 |
 | 自定义扩展 | 任意 | 自行声明 | 通过 `AgentRegistry.register(...)` 或 `gateforge.agents` entry point 接入。 |
@@ -134,7 +134,7 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 ## 安全边界
 
 - **显式授权**：`DispatchGuard` 强制要求 `authorized=True` 与唯一 `permit_id`；按真实路径（解析符号链接）限制单工作区最多 1 个活跃写者；校验 `owner_epoch` 栅栏；拒绝取消后的迟到回写；超时/异常保持 `UNKNOWN`。
-- **Fail-Closed 身份与来源**：`opencode` 绝不用 `declared_model` 冒充 `actual_model`，内部 `retry`/`error` 流保持 `unknown` 并仅保留安全诊断信息，并拒绝 `OPENCODE_DB=':memory:'` 假阳性。
+- **Fail-Closed 身份与来源**：`codex` 与 `opencode` 绝不用 `declared_model`、退出码 `0` 或正文 `"PASS"` 冒充真实身份与审查签收。缺少原生 `actual_model` 或 `turn_id` 的 `codex` 运行（含 `codex-cli 0.180.0` `exec --json`）明确保持未签收参考；`opencode` 内部 `retry`/`error` 流保持 `unknown` 并仅保留安全诊断信息，同时拒绝 `OPENCODE_DB=':memory:'` 假阳性。
 - **零隐式副作用**：被动协调流程不代提交 Git、不跑 `--apply`、不代跑项目测试、不写入外部平台。
 - **零依赖、零侵入**：纯 Python ≥3.10 标准库，所有状态与配置均置于业务仓库之外。
 - **已核验交付防护**：工单同步逐项核验认领子操作并分页查询 linkback；清理流程强制核对归属与执行回执后才报 `cleaned`。

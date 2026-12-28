@@ -21,7 +21,13 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Callable
 
-from gateforge.agents.protocol import AgentAdapter, AgentRequest, AgentResult
+from gateforge.agents.protocol import (
+    AGENT_RESULT_STATUSES,
+    AgentAdapter,
+    AgentRequest,
+    AgentResult,
+    evaluate_review_attestation,
+)
 from gateforge.agents.registry import AgentRegistry
 
 DISPATCH_SCHEMA_VERSION = 1
@@ -291,12 +297,17 @@ class DispatchGuard:
             "unknown": "UNKNOWN",
             "cancelled": "CANCELLED",
         }[result.status]
+        result_payload = result.to_dict()
+        if request.role == "review":
+            meta = dict(result_payload.get("raw_metadata") or {})
+            meta["review_signoff"] = evaluate_review_attestation(result, request)
+            result_payload["raw_metadata"] = meta
         self._finalize_if_dispatching(
             request.permit_id,
             state=final_state,
             session_id=result.session_id or request.session_id,
             actual_model=result.actual_model,
-            result_json=json.dumps(result.to_dict(), sort_keys=True),
+            result_json=json.dumps(result_payload, sort_keys=True),
             error=None if final_state == "COMPLETED" else (result.stderr or result.status),
         )
         return self.get(request.permit_id)  # type: ignore[return-value]
@@ -347,3 +358,164 @@ class DispatchGuard:
                 )
             conn.execute("COMMIT")
         return self.get(permit_id)  # type: ignore[return-value]
+
+    @staticmethod
+    def verify_review_record(
+        record: DispatchRecord,
+        *,
+        expected_candidate: str,
+        expected_round: int,
+        expected_model: str | None = None,
+    ) -> dict[str, Any]:
+        return verify_review_record(
+            record,
+            expected_candidate=expected_candidate,
+            expected_round=expected_round,
+            expected_model=expected_model,
+        )
+
+
+def verify_review_record(
+    record: DispatchRecord,
+    *,
+    expected_candidate: str,
+    expected_round: int,
+    expected_model: str | None = None,
+) -> dict[str, Any]:
+    """Verify whether a persisted DispatchRecord carries verifiable review identity.
+
+    Fail-closed: never uses declared_model, exit_code == 0 alone, or assistant output
+    prose (such as 'PASS') as sign-off evidence.
+    """
+    def _unsigned(
+        reason: str,
+        *,
+        identity_status: str = "UNVERIFIED",
+        missing_identity_fields: list[str] | None = None,
+        candidate: str | None = None,
+        review_round: int | None = None,
+        session_id: str | None = None,
+        turn_id: str | None = None,
+        actual_model: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "eligible": False,
+            "mode": "unsigned_reference",
+            "identity_status": identity_status,
+            "missing_identity_fields": list(missing_identity_fields or []),
+            "reason": reason,
+            "permit_id": record.permit_id,
+            "task_id": record.task_id,
+            "revision": record.revision,
+            "candidate": candidate,
+            "round": review_round,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "actual_model": actual_model,
+        }
+
+    if record.role != "review":
+        return _unsigned(
+            "NOT_A_REVIEW_DISPATCH",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+    if record.state != "COMPLETED":
+        return _unsigned(
+            "NON_COMPLETED_STATUS",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+    if record.read_only is not True:
+        return _unsigned(
+            "READ_ONLY_NOT_ENFORCED",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+    if not record.result_json:
+        return _unsigned(
+            "MISSING_RESULT_PAYLOAD",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+    try:
+        payload = json.loads(record.result_json)
+    except (TypeError, ValueError):
+        return _unsigned(
+            "INVALID_RESULT_PAYLOAD",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+    if not isinstance(payload, dict):
+        return _unsigned(
+            "INVALID_RESULT_PAYLOAD",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+
+    status = payload.get("status")
+    if status not in AGENT_RESULT_STATUSES:
+        return _unsigned(
+            "INVALID_RESULT_PAYLOAD",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+
+    res_session = payload.get("session_id")
+    res_model = payload.get("actual_model")
+    if record.session_id is not None and res_session is not None and record.session_id != res_session:
+        return _unsigned(
+            "INCONSISTENT_RECORD_IDENTITY",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+    if record.actual_model is not None and res_model is not None and record.actual_model != res_model:
+        return _unsigned(
+            "INCONSISTENT_RECORD_IDENTITY",
+            session_id=record.session_id,
+            actual_model=record.actual_model,
+        )
+
+    raw_meta = payload.get("raw_metadata") if isinstance(payload.get("raw_metadata"), dict) else {}
+    signoff_meta = raw_meta.get("review_signoff") if isinstance(raw_meta.get("review_signoff"), dict) else {}
+    options: dict[str, Any] = {}
+    if "candidate" in signoff_meta:
+        options["candidate"] = signoff_meta.get("candidate")
+    if "round" in signoff_meta:
+        options["review_round"] = signoff_meta.get("round")
+
+    result = AgentResult(
+        agent=str(payload.get("agent") or record.agent),
+        status=status,
+        exit_code=payload.get("exit_code") if type(payload.get("exit_code")) is int else None,
+        output=payload.get("output") if isinstance(payload.get("output"), str) else "",
+        stderr=payload.get("stderr") if isinstance(payload.get("stderr"), str) else "",
+        declared_model=payload.get("declared_model") if isinstance(payload.get("declared_model"), str) else None,
+        actual_model=res_model if isinstance(res_model, str) else record.actual_model,
+        session_id=res_session if isinstance(res_session, str) else record.session_id,
+        turn_id=payload.get("turn_id") if isinstance(payload.get("turn_id"), str) else None,
+        usage=payload.get("usage") if isinstance(payload.get("usage"), dict) else None,
+        raw_metadata=raw_meta,
+    )
+    req = AgentRequest(
+        task_id=record.task_id,
+        role=record.role,
+        prompt="",
+        cwd=record.workspace,
+        permit_id=record.permit_id,
+        owner_epoch=record.owner_epoch,
+        revision=record.revision,
+        model=result.declared_model,
+        read_only=record.read_only,
+        session_id=record.session_id,
+        options=options,
+    )
+    verdict = evaluate_review_attestation(
+        result,
+        req,
+        expected_candidate=expected_candidate,
+        expected_round=expected_round,
+        expected_model=expected_model,
+    )
+    verdict["permit_id"] = record.permit_id
+    return verdict

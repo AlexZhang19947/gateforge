@@ -4,11 +4,41 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 from typing import Any
 
-from gateforge.agents.protocol import AgentCapability, AgentRequest, AgentResult
+from gateforge.agents.protocol import (
+    AgentCapability,
+    AgentRequest,
+    AgentResult,
+    evaluate_review_attestation,
+)
+
+
+def _codex_cli_incompatibility(binary: str = "codex") -> str | None:
+    """Offline check for known Codex CLI versions that omit turn model/turn_id."""
+    executable = shutil.which(binary)
+    if not executable:
+        return None
+    try:
+        target = Path(executable).resolve(strict=True)
+        if target.name != "codex.js" or target.parent.name != "bin":
+            return None
+        manifest = target.parent.parent / "package.json"
+        if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 65536:
+            return None
+        package = json.loads(manifest.read_bytes())
+    except (OSError, ValueError, RuntimeError, RecursionError):
+        return None
+    if (
+        isinstance(package, dict)
+        and package.get("name") == "@openai/codex"
+        and package.get("version") == "0.180.0"
+    ):
+        return "CODEX_TURN_MODEL_UNAVAILABLE"
+    return None
 
 
 def _decode_unique_object(raw: str) -> dict[str, Any]:
@@ -26,7 +56,9 @@ def _decode_unique_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
-def _parse_codex_stream(stdout: str) -> tuple[str | None, str | None, dict[str, Any] | None, str]:
+def _parse_codex_stream(
+    stdout: str,
+) -> tuple[str | None, str | None, str | None, dict[str, Any] | None, str]:
     """Decode one Codex JSONL thread/turn strictly. Reject mixed or broken streams."""
     events = [_decode_unique_object(line) for line in stdout.splitlines() if line.strip()]
     if len(events) < 3:
@@ -41,18 +73,36 @@ def _parse_codex_stream(stdout: str) -> tuple[str | None, str | None, dict[str, 
     thread_id = events[0].get("thread_id")
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise ValueError("Missing Codex thread_id")
+    thread_id = thread_id.strip()
 
-    actual_model = events[-1].get("model")
-    if actual_model is not None and not isinstance(actual_model, str):
-        raise ValueError("Invalid model field in turn.completed")
+    raw_model = events[-1].get("model")
+    if raw_model is not None:
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            raise ValueError("Invalid model field in turn.completed")
+        actual_model: str | None = raw_model.strip()
+    else:
+        actual_model = None
 
+    turn_id: str | None = None
     for event in events:
         if event.get("thread_id", thread_id) != thread_id:
             raise ValueError("Mixed thread_id in Codex stream")
         if event.get("error") is not None:
             raise ValueError("Error event in Codex stream")
-        if event.get("model", actual_model) != actual_model:
-            raise ValueError("Inconsistent model in Codex stream")
+        if "model" in event and event["model"] is not None:
+            ev_model = event["model"]
+            if not isinstance(ev_model, str) or not ev_model.strip():
+                raise ValueError("Invalid model field in Codex stream")
+            if ev_model.strip() != actual_model:
+                raise ValueError("Inconsistent model in Codex stream")
+        if "turn_id" in event and event["turn_id"] is not None:
+            ev_turn = event["turn_id"]
+            if not isinstance(ev_turn, str) or not ev_turn.strip():
+                raise ValueError("Invalid turn_id in Codex stream")
+            cleaned_turn = ev_turn.strip()
+            if turn_id is not None and cleaned_turn != turn_id:
+                raise ValueError("Inconsistent turn_id in Codex stream")
+            turn_id = cleaned_turn
 
     answer = ""
     final_seen = False
@@ -75,7 +125,7 @@ def _parse_codex_stream(stdout: str) -> tuple[str | None, str | None, dict[str, 
             answer = text
 
     usage = events[-1].get("usage")
-    return thread_id, actual_model, usage if isinstance(usage, dict) else None, answer
+    return thread_id, turn_id, actual_model, usage if isinstance(usage, dict) else None, answer
 
 
 class CodexAgentAdapter:
@@ -94,7 +144,12 @@ class CodexAgentAdapter:
         supports_read_only=True,
         supports_structured_output=False,
         supports_ephemeral=True,
-        notes="Uses `codex exec --json -s read-only|workspace-write`; resume requires an explicit session_id.",
+        notes=(
+            "Uses `codex exec --ephemeral --json -s read-only|workspace-write`; "
+            "`--ephemeral` sessions are not persisted for resume, `exec resume` cannot enforce "
+            "`-s read-only`, and M2 review sign-off requires native `actual_model` and `turn_id` "
+            "(omitted by codex-cli 0.180.0, which remains unsigned reference only)."
+        ),
     )
 
     def __init__(self, *, binary: str = "codex") -> None:
@@ -106,9 +161,32 @@ class CodexAgentAdapter:
             return False, "CODEX_NOT_INSTALLED"
         return True, None
 
+    def advisories(self) -> list[dict[str, Any]]:
+        """Report offline compatibility caveats without blocking basic availability."""
+        code = _codex_cli_incompatibility(self._binary)
+        if not code:
+            return []
+        return [
+            {
+                "code": code,
+                "severity": "warning",
+                "review_attestable": False,
+                "message": (
+                    "codex-cli 0.180.0 `codex exec --json` omits `model` and `turn_id` on "
+                    "`turn.completed`; read-only ephemeral reviews remain unsigned references "
+                    "and cannot satisfy M2 review sign-off."
+                ),
+            }
+        ]
+
     def build_command(self, request: AgentRequest) -> list[str]:
         if request.json_schema:
             raise ValueError("CodexAgentAdapter does not advertise json_schema support")
+        if request.session_id and request.read_only:
+            raise ValueError(
+                "CodexAgentAdapter cannot enforce read-only sandboxing on resume "
+                "(`codex exec resume` has no -s/--sandbox flag, and --ephemeral sessions are not persisted)"
+            )
         sandbox_mode = "read-only" if request.read_only else "workspace-write"
         if request.session_id:
             cmd = [self._binary, "exec", "resume", request.session_id, "--json"]
@@ -131,7 +209,7 @@ class CodexAgentAdapter:
         timed_out: bool = False,
     ) -> AgentResult:
         if timed_out:
-            return AgentResult(
+            base = AgentResult(
                 agent=self.capability.name,
                 status="timeout",
                 exit_code=exit_code,
@@ -140,11 +218,38 @@ class CodexAgentAdapter:
                 declared_model=request.model,
                 session_id=request.session_id,
             )
+            meta: dict[str, Any] = {
+                "identity_status": "UNVERIFIED",
+                "missing_identity_fields": [
+                    f
+                    for f, v in (
+                        ("session_id", base.session_id),
+                        ("actual_model", base.actual_model),
+                        ("turn_id", base.turn_id),
+                    )
+                    if not v
+                ],
+            }
+            if request.role == "review":
+                meta["review_signoff"] = evaluate_review_attestation(base, request)
+            return AgentResult(
+                agent=base.agent,
+                status=base.status,
+                exit_code=base.exit_code,
+                output=base.output,
+                stderr=base.stderr,
+                declared_model=base.declared_model,
+                actual_model=base.actual_model,
+                session_id=base.session_id,
+                turn_id=base.turn_id,
+                usage=base.usage,
+                raw_metadata=meta,
+            )
         try:
-            session_id, actual_model, usage, answer = _parse_codex_stream(stdout)
+            session_id, turn_id, actual_model, usage, answer = _parse_codex_stream(stdout)
         except (ValueError, json.JSONDecodeError) as exc:
             status = "failed" if (exit_code not in (None, 0)) else "unknown"
-            return AgentResult(
+            base = AgentResult(
                 agent=self.capability.name,
                 status=status,
                 exit_code=exit_code,
@@ -152,10 +257,55 @@ class CodexAgentAdapter:
                 stderr=stderr or str(exc),
                 declared_model=request.model,
                 session_id=request.session_id,
-                raw_metadata={"parse_error": str(exc)},
+            )
+            meta = {
+                "parse_error": str(exc),
+                "identity_status": "UNVERIFIED",
+                "missing_identity_fields": [
+                    f
+                    for f, v in (
+                        ("session_id", base.session_id),
+                        ("actual_model", base.actual_model),
+                        ("turn_id", base.turn_id),
+                    )
+                    if not v
+                ],
+            }
+            if request.role == "review":
+                meta["review_signoff"] = evaluate_review_attestation(base, request)
+            return AgentResult(
+                agent=base.agent,
+                status=base.status,
+                exit_code=base.exit_code,
+                output=base.output,
+                stderr=base.stderr,
+                declared_model=base.declared_model,
+                actual_model=base.actual_model,
+                session_id=base.session_id,
+                turn_id=base.turn_id,
+                usage=base.usage,
+                raw_metadata=meta,
             )
         status = "completed" if exit_code == 0 else "failed"
-        return AgentResult(
+        missing_identity_fields: list[str] = []
+        if not session_id:
+            missing_identity_fields.append("session_id")
+        if not actual_model:
+            missing_identity_fields.append("actual_model")
+        if not turn_id:
+            missing_identity_fields.append("turn_id")
+        if actual_model is not None and request.model and actual_model != request.model:
+            identity_status = "MISMATCH"
+        elif not missing_identity_fields:
+            identity_status = "VERIFIED"
+        else:
+            identity_status = "UNVERIFIED"
+        meta = {
+            "source": "codex_turn" if (actual_model and turn_id) else "codex_turn_incomplete_identity",
+            "identity_status": identity_status,
+            "missing_identity_fields": missing_identity_fields,
+        }
+        base = AgentResult(
             agent=self.capability.name,
             status=status,
             exit_code=exit_code,
@@ -164,9 +314,26 @@ class CodexAgentAdapter:
             declared_model=request.model,
             actual_model=actual_model,
             session_id=session_id,
+            turn_id=turn_id,
             usage=usage,
-            raw_metadata={"source": "codex_turn" if actual_model else "codex_turn_no_model"},
+            raw_metadata=meta,
         )
+        if request.role == "review":
+            meta["review_signoff"] = evaluate_review_attestation(base, request)
+            return AgentResult(
+                agent=base.agent,
+                status=base.status,
+                exit_code=base.exit_code,
+                output=base.output,
+                stderr=base.stderr,
+                declared_model=base.declared_model,
+                actual_model=base.actual_model,
+                session_id=base.session_id,
+                turn_id=base.turn_id,
+                usage=base.usage,
+                raw_metadata=meta,
+            )
+        return base
 
     def invoke(self, request: AgentRequest) -> AgentResult:
         ok, reason = self.available()
