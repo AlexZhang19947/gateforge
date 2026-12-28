@@ -7,11 +7,6 @@ description: Route task coordination, passive handoffs, pluggable native agent c
 
 `gateforge` is a zero-dependency Python >=3.10 coordination and delivery control plane (config in `~/.config/gateforge/`, state in `~/.local/state/gateforge/`). Never pollute target repositories with personal state or secrets.
 
-## Workspace Boundary
-
-- **Legacy repo (`paper-SOP` / `paper-SOP-website`)**: Continues using `autopilot` (`tri-force-autopilot`). Do not migrate or mix `gateforge` into legacy `paper-SOP` runs unless explicitly requested.
-- **Other repos** (e.g., `hanshou-paper2`, `paper-anti-ai-rewrite`, `crossproof`, `signalpass-infra`, and future repos): Use **`gateforge`** via external profiles in `~/.config/gateforge/profiles/<project>.json` (zero repo footprint).
-
 ## GateForge 3.0 Core Verbs (Recommended)
 
 ### 1. Passive Local Coordination (M2 — no model CLI, no network, no auto-commit)
@@ -28,8 +23,8 @@ Use a dedicated, clean private `--state-root` for local coordination v3 database
 - `gateforge agents list` — list registered agents and honest capability declarations
 - `gateforge agents check --agent <name>` — check availability of any registered agent (`codex`, `opencode`, `agy`, or custom plugin/entry point)
   - `codex`: supports enforced `read_only=True` and `--ephemeral`.
-  - `opencode`: supports `opencode` and `opencode-go` channels (`--model <provider/model>#<effort>`, `--title GateForge` for Go); `supports_read_only=False`. Authorized via explicit `permit_id` through `DispatchGuard` (no default strict Go block in the new `agents/` layer).
-  - `agy`: direct Antigravity CLI (no Orca dependency); `--mode plan` is advisory, so `supports_read_only=False`.
+  - `opencode`: supports `opencode` and `opencode-go` channels (`--model <provider/model>#<effort>`, `--title GateForge` for Go); `supports_read_only=False`. Authorized via explicit `permit_id` through `DispatchGuard`. Reads back `actual_model` via `session.message.list` when the event stream omits model fields.
+  - `agy`: direct CLI adapter (no Orca dependency); `--mode plan` is advisory, so `supports_read_only=False`.
 
 ### 3. Read-Only Pre-flight & Risk Checks
 - `gateforge doctor --project <project>` — static environment, profile, and legacy delivery matrix check
@@ -37,15 +32,13 @@ Use a dedicated, clean private `--state-root` for local coordination v3 database
 
 ## Legacy v2 Commands (Backward Compatibility Only)
 
-Keep existing legacy commands (`init`, `run`, `drive`, `verify`, `open-pr`, `discuss`, `promote`, `resume`, `status`, `abort`, `supersede`, `invocation`, `usage`, `quota`) only for backward compatibility and historical `UNKNOWN`/sealed-record protection.
+Legacy commands (`init`, `run`, `drive`, `verify`, `open-pr`, `discuss`, `promote`, `resume`, `status`, `abort`, `supersede`, `invocation`, `usage`, `quota`) remain available for backward compatibility and historical `UNKNOWN`/sealed-record protection.
 
 - `status --reconcile` is strictly read-only.
-- F3 (issue claim sub-action verification & paginated linkback) and F4 (cleanup ownership & execution receipts) are fixed in M4a.
-- Legacy strict-Go custody fences and historical `T5-A` `UNKNOWN` records remain protected in the legacy v2 layer.
 - External Crossproof execution remains disabled pending verified isolation.
 
 ## Safety Boundaries
 
-1. Never use legacy `drive`/`orchestrator` paths for new M5+ trials when the M2/M3 flow suffices.
+1. Prefer the M2/M3 flow for new coordination and pluggable agent runs.
 2. Require explicit authorization (`permit_id` in `DispatchGuard`, `--approve` in local handoffs) before invoking models or advancing state.
 3. Never bypass `production_gate: mandatory_human`, never push directly to production branches without approval, never commit secrets, and never run destructive cleanup without explicit authorization and execution readback.
