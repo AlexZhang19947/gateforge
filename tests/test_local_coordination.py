@@ -121,11 +121,6 @@ class Reports(LocalFixture):
             self.assertEqual(self.send(delivery)["original_receipt"],partial)
             before = fingerprint(self.state)
             self.assertEqual(complete,self.cli("status","--task","sample"))
-            self.assertEqual(complete,self.cli("run","--project","demo","--task","sample","--dry-run"))
-            for cmd in ("drive","verify","open-pr"):
-                self.assertEqual(complete,self.cli(cmd,"sample","--dry-run"))
-                self.cli(cmd,"sample",bad=True)
-            self.cli("run","--project","demo","--task","sample","--execute",bad=True)
             self.assertEqual(before,fingerprint(self.state))
             with ledger(self.state) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0],1)

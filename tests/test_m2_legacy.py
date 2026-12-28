@@ -46,7 +46,7 @@ class LegacyTests(unittest.TestCase):
 
     def test_bad_text_in_mixed_ledger_and_missing_column(self):
         from gateforge.core.model_invocation import summary
-        from test_invocation_inspection import seed_ledger
+        from inspection_fixtures import seed_ledger
         seed_ledger(self.case.tmp)
         Attempt.prepare(self.store,self.run,"slot:coder",{"origin":"rehearsal"},lambda c: None)
         with self.store.transaction(run_id="sample") as conn:
@@ -58,7 +58,7 @@ class LegacyTests(unittest.TestCase):
         self.assertNotIn("run_id",masked)
 
     def test_mixed_missing_projection_columns(self):
-        from test_invocation_inspection import seed_ledger
+        from inspection_fixtures import seed_ledger
         seed_ledger(self.case.tmp)
         Attempt.prepare(self.store,self.run,"slot:coder",{"origin":"rehearsal"},lambda c: None)
         self.case._start_sample_run("other", enter_implement=True)
@@ -92,11 +92,10 @@ class LegacyTests(unittest.TestCase):
             with self.store.transaction(run_id="sample") as conn:
                 conn.execute(f"PRAGMA user_version={version}")
             before = {p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()}
-            for cmd in ("verify", "open-pr"):
-                output = io.StringIO()
-                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                    result = main(["--state-root",str(self.case.tmp),cmd,"sample","--dry-run"])
-                self.assertEqual(result, int(version == 99), output.getvalue())
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                result = main(["--state-root",str(self.case.tmp),"status","--reconcile"])
+            self.assertEqual(result, 0 if version == 1 else 1, output.getvalue())
             self.assertEqual(before,{p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()})
 
     def test_failed_handback_is_atomic_and_retry_is_idempotent(self):

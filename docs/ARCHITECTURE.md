@@ -24,9 +24,11 @@ GateForge is separating its **vendor-neutral coordination core** from **pluggabl
    - F3: per-sub-action GitHub issue claim verification, WAL `UNKNOWN` on partial/unconfirmed writes, and paginated linkback lookup.
    - F4: cleanup requires explicit ownership matching, refuses conflicting IDs / `auto_remove`, and never reports `cleaned` without an executor receipt or readback.
 
-## Retired & Externalized Modules (M4b/M4c)
+## Retired & Externalized Modules (M4b/M4c + Option A v2 Retirement)
 
-Removed from the production package (`src/gateforge/`):
+The full v2 legacy stack is permanently archived at Git tag `v2-legacy-archive` (`a14d736`).
+
+Removed from `src/gateforge/`:
 
 | Former path | Disposition | Size |
 |---|---|---:|
@@ -37,12 +39,23 @@ Removed from the production package (`src/gateforge/`):
 | `src/gateforge/core/resolution_schema.py` | Moved to `tests/labs/resolution_schema.py` | 135 lines |
 | `src/gateforge/ops/probe_lab.py` | Moved to `tests/labs/probe_lab.py` | 292 lines |
 | `src/gateforge/ops/resolution_lab.py` | Moved to `tests/labs/resolution_lab.py` | 494 lines |
+| `src/gateforge/ops/drive.py` | Retired (archived at `v2-legacy-archive`) | 1,893 lines |
+| `src/gateforge/ops/orchestrator.py` | Retired (archived at `v2-legacy-archive`) | 1,172 lines |
+| `src/gateforge/ops/discuss.py` | Retired (archived at `v2-legacy-archive`) | 1,071 lines |
+| `src/gateforge/adapters/crossproof.py` | Retired (archived at `v2-legacy-archive`) | 999 lines |
+| `src/gateforge/ops/verify_and_pr.py` | Retired (archived at `v2-legacy-archive`) | 900 lines |
+| `src/gateforge/adapters/go_runtime.py` | Retired (inline fail-closed custody guard kept in `core/model_invocation.py`) | 672 lines |
+| `src/gateforge/adapters/orca_host.py` | Retired (archived at `v2-legacy-archive`) | 229 lines |
+| `src/gateforge/adapters/opencode_cli.py` | Retired (replaced by `gateforge.agents.opencode`) | 92 lines |
+| `src/gateforge/cli.py` | Stripped legacy `run`/`resume`/`discuss`/`drive`/`promote`/`verify`/`open-pr` | -800 lines |
+| `src/gateforge/ops/doctor.py` | Removed `runtime_report`/`_probe` (kept static `run_doctor`) | -130 lines |
 
-Total removed from `src/gateforge/`: **7 files, 1,291 lines**.
+## Retained Safety & Compatibility Modules
 
-## Remaining Legacy Modules
-
-The older v2 orchestration stack (`ops/drive.py`, `ops/orchestrator.py`, `ops/discuss.py`, `ops/verify_and_pr.py`, `adapters/go_runtime.py`, `adapters/crossproof.py`, `routing/quota.py`, `routing/readiness.py`) remains in place solely to preserve backward compatibility with legacy CLI commands and the existing 505-test regression suite, plus historical `UNKNOWN`/sealed-record guards (`core/probe_guard.py`, `core/probe_origin.py`, `core/resolution_audit.py`, `core/resolution.py`, `ops/resolution.py`). Full removal of `drive.py` / `orchestrator.py` requires retiring the legacy CLI surface after real-world M5 acceptance.
+- `ops/closeout.py` + `ops/merge_gate.py` + `ops/execution.py` (F4 cleanup & delivery closeout checks)
+- `ops/issue_sync.py` + `adapters/integrations/github.py` (F3 issue claim verification & pagination)
+- `core/probe_guard.py`, `core/probe_origin.py`, `core/resolution_audit.py`, `core/resolution.py`, `ops/resolution.py`, `ops/inspection.py`, `ops/reconcile.py`, `ops/usage.py` (historical `T5-A` `UNKNOWN` and sealed-record read-only protection)
+- `adapters/codex_cli.py`, `adapters/opencode_runtime.py` (read-only preflight/step helpers used by `routing/`)
 
 ## M5 Readiness Checklist
 
