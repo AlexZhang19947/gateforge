@@ -558,6 +558,12 @@ def build_parser() -> argparse.ArgumentParser:
     q_hint = q_sub.add_parser("hint")
     q_hint.add_argument("spec", help="pool=pct, e.g. primary_coder=25")
 
+    p_agents = sub.add_parser("agents", help="Inspect pluggable native agent adapters (no dispatch)")
+    ag_sub = p_agents.add_subparsers(dest="agents_cmd", required=True)
+    ag_sub.add_parser("list", help="List registered agents and capabilities")
+    ag_check = ag_sub.add_parser("check", help="Check availability of a registered agent")
+    ag_check.add_argument("--agent", required=True, help="Registered agent name (no fixed enum)")
+
     return parser
 
 
@@ -1138,6 +1144,34 @@ def _main(argv: list[str] | None = None) -> int:
             pool, pct_str = args.spec.split("=", 1)
             print(json.dumps(qm.set_hint(pool.strip(), float(pct_str.strip())), indent=2))
             return 0
+
+    if args.command == "agents":
+        from gateforge.agents.registry import AgentNotFoundError, default_registry
+        registry = default_registry()
+        if args.agents_cmd == "list":
+            items = [cap.to_dict() for cap in registry.capabilities()]
+            print(json.dumps({"agents": items}, indent=2, sort_keys=True))
+            return 0
+        if args.agents_cmd == "check":
+            try:
+                adapter = registry.get(args.agent)
+            except AgentNotFoundError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+                return 1
+            ok, reason = adapter.available()
+            print(
+                json.dumps(
+                    {
+                        "ok": ok,
+                        "agent": adapter.capability.name,
+                        "reason": reason,
+                        "capability": adapter.capability.to_dict(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0 if ok else 1
 
     return 1
 
