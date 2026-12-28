@@ -61,6 +61,19 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.drive()["phase"], "VERIFY")
         self.assertEqual(self.coder.calls, 1)
 
+    def test_truncated_checked_handoff_is_manual(self):
+        from gateforge.core.model_invocation import pending, summary
+        with patch("gateforge.ops.drive.execution.bind_execution", side_effect=LostProcess):
+            with self.assertRaises(LostProcess):
+                self.drive()
+        self.assert_readable_checkpoint()
+        checkpoint = json.loads(pending(self.store, self.run_id)["checkpoint"])
+        checkpoint["handoff"] = {"run_id":self.run_id}
+        with self.store.transaction(run_id=self.run_id) as db:
+            db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(checkpoint),))
+        self.assertEqual(summary(self.store, self.store.get_run(self.run_id))["action"],"MANUAL_REQUIRED")
+        self.assertEqual(self.coder.calls, 1)
+
     def test_ac77_prepared_but_not_dispatched(self):
         from gateforge.core.model_invocation import Attempt, pending
         with patch.object(Attempt, "dispatch", side_effect=LostProcess):

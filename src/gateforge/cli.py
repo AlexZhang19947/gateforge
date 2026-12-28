@@ -145,15 +145,16 @@ def _store(state_root: Path | None) -> ControlPlaneStore:
     return ControlPlaneStore(root / "state.db")
 
 
-def _peek_run(state_root: Path, run_id: str) -> dict[str, Any] | None:
-    """Best-effort read-only run lookup for dry-run previews (never creates the DB)."""
+def _peek_run(state_root: Path, run_id: str):
+    """Keep run and handoff reads on one quiescent snapshot."""
     db_path = Path(state_root) / "state.db"
     if not db_path.exists():
-        return None
+        return None, None
+    store = ControlPlaneStore.preview(db_path)
     try:
-        return ControlPlaneStore.preview(db_path).get_run(run_id)
+        return store.business_run(run_id), store
     except KeyError:
-        return None
+        return None, store
 
 
 def _load_profile_best_effort(project_id: str | None, config_root: Path) -> dict[str, Any] | None:
@@ -306,7 +307,7 @@ def _preview_open_pr_request(
     run: dict[str, Any] | None,
     profile: dict[str, Any] | None,
     base_branch: str | None,
-    state_root: Path,
+    ro_store,
 ) -> dict[str, Any]:
     request: dict[str, Any] = {}
     if run is not None:
@@ -326,17 +327,14 @@ def _preview_open_pr_request(
             "task_kind": run.get("task_kind"),
             "candidate_id": run.get("active_candidate_id"),
         }
-        db_path = Path(state_root) / "state.db"
-        if db_path.exists():
-            try:
-                handoffs = ControlPlaneStore.preview(db_path).get_contracts(str(run.get("run_id")), "execution_handoff.v1")
-                if handoffs:
-                    candidate = handoffs[-1].get("candidate") or {}
-                    for key in ("base_sha", "head_sha", "merge_tree_sha"):
-                        if candidate.get(key):
-                            request[key] = candidate[key]
-            except Exception:
-                pass
+        handoffs = ro_store.get_contracts(run["run_id"], "execution_handoff.v1")
+        if handoffs:
+            candidate = handoffs[-1].get("candidate") or {}
+            if candidate.get("candidate_id") != run.get("active_candidate_id"):
+                raise ValueError("Candidate changed. Manual review required")
+            for key in ("base_sha", "head_sha", "merge_tree_sha"):
+                if candidate.get(key):
+                    request[key] = candidate[key]
     return request
 
 
@@ -961,16 +959,15 @@ def _main(argv: list[str] | None = None) -> int:
                 return 1
 
         if args.dry_run:
-            run = _peek_run(state_root, args.run_id)
+            run, ro_store = _peek_run(state_root, args.run_id)
             profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
             repo_path = _resolve_repo_path(run=run, profile=profile, override=args.repo)
             handoff_info: dict[str, Any] = {}
             task_contracts = []
             run_tier: str | None = None
             run_risk: str | None = None
-            if run is not None and (state_root / "state.db").exists():
+            if run is not None:
                 try:
-                    ro_store = ControlPlaneStore.preview(state_root / "state.db")
                     handoffs = ro_store.get_contracts(args.run_id, "execution_handoff.v1")
                     if handoffs:
                         candidate = handoffs[-1].get("candidate") or {}
@@ -1069,13 +1066,13 @@ def _main(argv: list[str] | None = None) -> int:
         state_root = args.state_root or default_state_root()
         execute = bool(args.execute) and not bool(args.dry_run)
         if not execute:
-            run = _peek_run(state_root, args.run_id)
+            run, ro_store = _peek_run(state_root, args.run_id)
             profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
             request = _preview_open_pr_request(
                 run=run,
                 profile=profile,
                 base_branch=args.base_branch,
-                state_root=state_root,
+                ro_store=ro_store,
             )
             print(
                 json.dumps(

@@ -45,7 +45,7 @@ acceptance standard independently. Never copy approvals from the submitter.
 After verification repeat that command with `--attest REFERENCE`, using the
 returned reference digest. A changed file needs fresh verification. Evidence A
 now counts. For B use a separate receipt and the owner's proof file with the
-same two steps. Replace CANDIDATE with the accepted candidate digest, and PROOF
+same two steps. Construct the proof as described in [Evidence bundles](#evidence-bundles). Replace CANDIDATE with the accepted candidate digest, and PROOF
 with the SHA-256 of the exact proof bytes.
 
 ```json
@@ -112,12 +112,13 @@ Artifacts and proofs must be regular files up to 8 MiB.
 
 ## Evidence bundles
 
-For review and repro use a JSON proof file with exactly two properties.
+For all non-artifact receipts use a JSON proof file with exactly two properties.
 `receipt` is a copy of the envelope without `proof`. `evidence` has the form
 described below. Hash the exact file bytes with SHA-256 and set `proof` in
 the envelope. GateForge reads the proof but persists only the approved
 metadata. Sanitize inputs before sharing.
 
+* For manual, check and waiver receipts, evidence is nonempty text from the independent source.
 * For repro, evidence contains three nonempty strings `method`, `red`, `green`.
   Include the method and inputs, the baseline log and the candidate log,
   respectively. The receipt contains the canonical JSON digest of each string.
@@ -129,7 +130,11 @@ metadata. Sanitize inputs before sharing.
   in the receipt's `resolved` map to the canonical JSON digest of that object.
   The separate top-level `review` used to approve rework covers the entire
   decision history. Recheck it after new evidence arrives. Resolve open
-  blockers before registering a new revision.
+  blockers before registering a new revision. If an approval was revoked with open
+  issues, explicitly reauthorize them on the next registration using
+  `--carry-review` and the revoked decision's `carry_review` digest. The original
+  author session must supply a different artifact and the same reviewer must
+  still address each inherited issue. Previous passes do not transfer.
 
 Canonical JSON digests use
 `hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()`.

@@ -44,8 +44,6 @@ def _json(path):
 def _proof(entry, path, history):
     content = _read(path)
     require(hashlib.sha256(content).hexdigest() == entry["proof"], "Proof does not match")
-    if entry["type"] not in ("review", "repro"):
-        return
     bundle = _decode(content)
     fields(bundle, ("receipt", "evidence"))
     require(digest(bundle["receipt"]) == digest({k:v for k,v in entry.items() if k != "proof"}),
@@ -56,7 +54,7 @@ def _proof(entry, path, history):
         for key, value in evidence.items():
             require(isinstance(value, str) and value.strip() and digest(value) == entry[key],
                     "Missing or incorrect reproduction evidence")
-    else:
+    elif entry["type"] == "review":
         fields(evidence, ("observations", "resolutions"))
         require(isinstance(evidence["observations"], str) and evidence["observations"].strip(),
                 "Review observations missing")
@@ -69,6 +67,8 @@ def _proof(entry, path, history):
                     and detail["candidate"] == entry["candidate"]
                     and isinstance(detail["observation"], str) and detail["observation"].strip() not in ("", key)
                     and digest(detail) == entry["resolved"][key], "Resolution proof mismatch")
+    else:
+        require(isinstance(evidence, str) and evidence.strip(), "Missing evidence")
 
 
 def _plan(args):
@@ -86,7 +86,7 @@ def _plan(args):
     require((task["revision"] == 1) == (args.previous is None), "Unexpected predecessor")
     require(args.approve == contract, "Approval does not match this proposal")
     with ledger(args.state_root, create=task["revision"] == 1, write=True) as db:
-        register(db, task, workspace, contract, args.previous)
+        register(db, task, workspace, contract, args.previous, args.carry_review)
         return _project(db, task["task"])
 
 
@@ -190,6 +190,7 @@ def add_commands(sub):
         if cmd in ("plan", "register", "receive"):
             parser.add_argument("--workspace", type=Path, help="Canonical absolute working directory for code")
         if cmd == "register":
+            parser.add_argument("--carry-review", help="Reauthorize open blockers after revocation")
             parser.add_argument("--previous", help="Previous contract digest for a new revision")
         if cmd in ("register", "revoke", "rework"):
             parser.add_argument("--approve", required=True, help="Exact contract (or blocking review) digest")
@@ -205,6 +206,9 @@ def route(args, root):
     if getattr(args, "task", None) is not None:
         require(args.command == "status" or args.dry_run, "Passive tasks cannot execute")
         return run(args)
+    if args.command == "invocation":
+        # Historical resolution rejects --apply before touching any file.
+        return None
     path = root / "state.db"
     if path.is_symlink() or not path.is_file():
         return None

@@ -119,7 +119,8 @@ def current(db, task):
     return row, spec, [json.loads(r[0]) for r in entries]
 
 
-def register(db, task, workspace, contract, previous):
+def register(db, task, workspace, contract, previous, carry_review):
+    carry = None
     old = db.execute("SELECT * FROM tasks WHERE name=? ORDER BY revision DESC LIMIT 1",
                      (task["task"],)).fetchone()
     if old and old["contract"] == contract:
@@ -130,7 +131,13 @@ def register(db, task, workspace, contract, previous):
     if old:
         _, original, history = current(db, task["task"])
         review = last_review(history)
-        require(not review or not review["issues"], "Resolve open review blockers before revising")
+        if review and review["issues"]:
+            require(old["revoked"] and carry_review == digest(history)
+                    and original["author"] == task["author"], "Reauthorize the exact open review")
+            owner = next((h for h in reversed(history) if h["type"] == "artifact"), history[0])
+            materials = [h["facts"]["material"] for h in history if h["type"] == "artifact"]
+            carry = dict(type="carry", round=0, blocker=review, instance=owner["instance"], session=owner["session"],
+                         materials=materials + history[0].get("materials", []))
         require(original["project"] == task["project"] and original["kind"] == task["kind"]
                 and (not original.get("bugfix") or task.get("bugfix"))
                 and (not original.get("policy") or task.get("policy") == original["policy"]),
@@ -139,8 +146,12 @@ def register(db, task, workspace, contract, previous):
             for key in ("required", "deny"):
                 require(set(original["scope"][key]) <= set(task["scope"][key]), "Cannot drop path safeguards")
         require(all(c in task["criteria"] for c in original["criteria"]), "Cannot drop required checks")
+    require(carry or carry_review is None, "No blockers to carry")
     db.execute("INSERT INTO tasks(name,revision,contract,spec,workspace) VALUES(?,?,?,?,?)",
                (task["task"], task["revision"], contract, json.dumps(task, sort_keys=True), workspace))
+    if carry:
+        db.execute("INSERT INTO entries(contract,receipt,body,accepted) VALUES(?,?,?,1)",
+                   (contract, ":carry", json.dumps(carry, sort_keys=True)))
 
 
 def record(db, contract, entry, accepted):

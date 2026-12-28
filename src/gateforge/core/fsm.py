@@ -412,7 +412,7 @@ class RunStateMachine:
             phase_results=results,
             require_no_blocking_wal=True,
             pre_commit_check=_save_handoff_in_tx,
-            increment_epoch=handback,
+            increment_epoch=handback, include_result=handback,
             event_type="HANDOFF_ACCEPTED",
             event_payload={
                 "candidate_id": cid,
@@ -626,19 +626,14 @@ class RunStateMachine:
                 raise TransitionError("Human submission changed before acceptance")
         if run["status"] != "TAKEN_OVER":
             # Only the exact accepted submission may be retried after a lost response.
-            from gateforge.core.redactor import redact_obj
-            events = [event for event in self.store.list_events(run_id)
-                      if event["owner_epoch"] == expected_epoch + 1
-                      and event["event_type"] in {"HUMAN_HANDBACK", "HANDOFF_ACCEPTED"}]
-            history = self.store.get_contracts(run_id, "execution_handoff.v1")
-            if (run["owner_epoch"] == expected_epoch + 1 and run["phase"] == "VERIFY"
-                    and run["round"] == material["round"] and history
-                    and len(events) >= 2 and events[-2]["event_type"] == "HUMAN_HANDBACK"
-                    and events[-2]["payload"].get("input") == digest([material, paths])
-                    and events[-1]["event_type"] == "HANDOFF_ACCEPTED"
-                    and history[-1] == redact_obj(material)
-                    and run["active_candidate_id"] == material["candidate"]["candidate_id"]):
-                return run
+            events = self.store.list_events(run_id)
+            for first, second in zip(events, events[1:]):
+                if (first["owner_epoch"] == second["owner_epoch"] == expected_epoch + 1
+                        and first["event_type"] == "HUMAN_HANDBACK"
+                        and first["payload"].get("input") == digest([material, paths])
+                        and second["event_type"] == "HANDOFF_ACCEPTED"
+                        and second["payload"].get("result")):
+                    return second["payload"]["result"]
             raise TransitionError("Handback requires a current takeover")
         if run["round"] + 1 != material["round"]:
             raise TransitionError("Handback must advance exactly one round")

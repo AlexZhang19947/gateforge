@@ -9,7 +9,12 @@ def candidate(history):
 
 
 def last_review(history):
-    return next((h for h in reversed(history) if h["type"] == "review"), None)
+    for h in reversed(history):
+        if h["type"] == "review":
+            return h
+        if h["type"] == "carry":
+            return h["blocker"]
+    return None
 
 
 def validate_entry(task, history, entry):
@@ -21,6 +26,10 @@ def validate_entry(task, history, entry):
         require(task["endpoint"] != "review" or entry["session"], "Review needs implementation identity")
         require(entry["actor"] == task["author"], "Wrong author")
         require(entry["round"] == current + 1, "Unexpected candidate round")
+        if history and history[0]["type"] == "carry":
+            carry = history[0]
+            require((entry["instance"],entry["session"]) == (carry["instance"],carry["session"])
+                    and entry["facts"]["material"] not in carry["materials"], "Outstanding review needs new work")
         if active:
             require(history[-1]["type"] == "rework", "Rework requires an approved decision")
             require((entry["instance"],entry["session"]) == (active["instance"],active["session"]),
@@ -32,7 +41,7 @@ def validate_entry(task, history, entry):
             "Wrong candidate or round")
     require(history[-1]["type"] != "rework", "Awaiting next candidate")
     if entry["type"] == "rework":
-        require(previous and previous["round"] == current and previous["result"] == "fail"
+        require(previous and previous["contract"] == entry["contract"] and previous["round"] == current and previous["result"] == "fail"
                 and entry["review"] == digest(history), "Rework must name the current blocking review")
         return
     criterion = next((c for c in task["criteria"] if c["id"] == entry["criterion"]), None)
@@ -106,14 +115,18 @@ def decide(task, contract, history, *, revoked=False):
                           "blocking_receipt": digest(review), "observations": results,
                           "actor": active["actor"], "session": active["session"], "instance": active["instance"],
                           "round": number+1, "criteria": task["criteria"], "issues": review["issues"]}
+    if review and review["issues"]:
+        out["open_review"] = {"blocking_receipt": digest(review), "issues": review["issues"]}
     if revoked:
+        if review and review["issues"]:
+            out["carry_review"] = digest(history)
         out.pop("handoff", None)
         out.update(state="revoked", next="stop", actor=None)
     elif not active:
         out.update(state="awaiting_material", next="receive")
     elif history[-1]["type"] == "rework":
         out.update(state="awaiting_rework", next="receive", issues=review["issues"])
-    elif review and review["round"] == number and review["issues"]:
+    elif review and review["contract"] == contract and review["round"] == number and review["issues"]:
         out.update(state="changes_requested", next="approve_rework", actor="operator",
                    issues=review["issues"], review=digest(history))
     elif failures:

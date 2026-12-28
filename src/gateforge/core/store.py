@@ -358,6 +358,7 @@ class ControlPlaneStore:
         pre_commit_check: Any = None,
         event_type: str | None = None,
         event_payload: dict[str, Any] | None = None,
+        include_result: bool = False,
         **fields: Any,
     ) -> dict[str, Any]:
         if fields.get("status") == "SEALED":
@@ -457,11 +458,14 @@ class ControlPlaneStore:
                              (expected_epoch, run_id, "drive:" + run_id, run_id + ":drv:"))
                 if fields["status"] != "TAKEN_OVER":
                     conn.execute("DELETE FROM domain_claims WHERE run_id=?", (run_id,))
+            # Freeze the response before releasing the transaction.
+            result = self.decode_runs(conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)))[0]
             if event_type:
-                self._append_event_tx(conn, run_id, new_epoch, event_type, event_payload or {})
-            # Return only the row observed in this transaction. A later owner
-            # must not lend its epoch to the caller by winning a second read.
-            return self.decode_runs(conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)))[0]
+                payload = event_payload or {}
+                if include_result:
+                    payload = {**payload, "result": result}
+                self._append_event_tx(conn, run_id, new_epoch, event_type, payload)
+            return result
 
     def assert_epoch(self, run_id: str, expected_epoch: int) -> None:
         with closing(self._connect()) as conn:

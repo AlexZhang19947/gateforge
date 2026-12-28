@@ -251,19 +251,8 @@ def _business_facts(db, run):
     manual = [s for s in states if s == "MANUAL_REQUIRED"]
     receipts = ControlPlaneStore.decode_receipts(db.execute(
         "SELECT * FROM receipts WHERE run_id=? ORDER BY receipt_id", (rid,)))
-    def current(projection):
-        return db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch,candidate,fingerprint," + projection +
-                          " FROM model_invocations WHERE run_id=? AND state NOT IN "
-                          "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
-    try:
-        row = current("CAST(checkpoint AS BLOB) AS checkpoint")
-    except sqlite3.OperationalError as exc:
-        if str(exc) == "no such column: checkpoint":
-            row = current("NULL AS checkpoint")
-        elif str(exc) == "no such table: model_invocations":
-            row = None
-        else:
-            raise
+    from gateforge.core.model_invocation import pending_row
+    row = pending_row(db, rid)
     return pending, manual, receipts, pending_summary(row, run)
 
 
@@ -320,6 +309,10 @@ def inventory(state_root: Path, project_id=None, run_id=None, *, details=False, 
                 if not reserved(rid, repo, status):
                     result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",
                                    "status": status if status in VALID_STATUSES else "UNKNOWN"}
+                    if rid in conflicts or db.execute(
+                            "SELECT 1 FROM model_invocations WHERE run_id=? AND state NOT IN "
+                            "('APPLIED','FAILED_CONFIRMED','REJECTED') LIMIT 1", (rid,)).fetchone():
+                        result[rid].update(action="MANUAL_REQUIRED", may_redispatch=False, capacity_held=True)
                     continue
                 result[rid] = probe_view(db, rid, status, seals, conflicts)
         return result, list(result.values()), {}

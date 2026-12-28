@@ -145,7 +145,30 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
         from gateforge.ops.inspection import probe_index
         entries, _ = probe_index(store.db_path.parent, run_id=run["run_id"])
         return entries.get(run["run_id"])
-    return pending_summary(pending(store, run["run_id"]), run)
+    with closing(store._connect()) as db:
+        return pending_summary(pending_row(db, run["run_id"]), run)
+
+
+def pending_row(db, rid):
+    columns = {"candidate":"candidate", "fingerprint":"fingerprint",
+               "checkpoint":"CAST(checkpoint AS BLOB) AS checkpoint"}
+    def current():
+        return db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch," + ",".join(columns.values()) +
+                          " FROM model_invocations WHERE run_id=? AND state NOT IN "
+                          "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
+    while True:
+        try:
+            row = current()
+            break
+        except sqlite3.OperationalError as exc:
+            if str(exc) == "no such table: model_invocations":
+                row = None
+                break
+            missing = str(exc).removeprefix("no such column: ")
+            if missing not in columns or columns[missing].startswith("NULL"):
+                raise
+            columns[missing] = "NULL AS " + missing
+    return row
 
 
 def _recoverable(row, run, saved, inputs):
@@ -176,10 +199,23 @@ def _recoverable(row, run, saved, inputs):
                 and saved["answer"]["findings"] == saved["findings"]
                 and proof["answer_digest"] == digest(saved["answer"])
                 and proof["findings_digest"] == digest(saved["findings"]))
-    return (isinstance(saved["tree"], str) and bool(saved["tree"]) and type(saved["changed"]) is bool
-            and isinstance(saved["paths_digest"], str) and len(saved["paths_digest"]) == 64
-            and (state in ("RESULT", "COMMITTING") or isinstance(saved["head"], str) and saved["head"])
-            and (state != "CHECKED" or saved["handoff"]["run_id"] == run["run_id"]))
+    import re
+    if (not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved["tree"])
+            or not re.fullmatch(r"[a-f0-9]{64}", saved["paths_digest"]) or type(saved["changed"]) is not bool):
+        return False
+    if state in ("RESULT", "COMMITTING"):
+        return True
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved["head"]):
+        return False
+    if state == "CHECKED":
+        from gateforge.contracts.schemas import validate_execution_handoff
+        handoff = saved["handoff"]
+        validate_execution_handoff(handoff, task_kind=run["task_kind"])
+        return (handoff["run_id"] == run["run_id"] and handoff["owner_epoch"] == run["owner_epoch"]
+                and handoff["round"] == row["round"] and handoff["candidate"]["head_sha"] == saved["head"]
+                and handoff["candidate"]["base_sha"] == inputs["base_sha"]
+                and handoff["control_plane_facts"]["secret_scan_ok"] is True)
+    return state == "COMMITTED"
 
 
 def pending_summary(row, run):

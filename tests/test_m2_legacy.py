@@ -44,6 +44,29 @@ class LegacyTests(unittest.TestCase):
                 self.assertEqual(next(r["model_invocation"] for r in runs if r["run_id"]=="sample"),info)
                 self.assertEqual(before,{p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()})
 
+    def test_bad_text_in_mixed_ledger_and_missing_column(self):
+        from gateforge.core.model_invocation import summary
+        from test_invocation_inspection import seed_ledger
+        seed_ledger(self.case.tmp)
+        Attempt.prepare(self.store,self.run,"slot:coder",{"origin":"rehearsal"},lambda c: None)
+        with self.store.transaction(run_id="sample") as conn:
+            conn.execute("UPDATE model_invocations SET checkpoint=CAST(X'FF' AS TEXT) WHERE run_id='sample'")
+        self.assertEqual(summary(self.store,self.run)["action"],"MANUAL_REQUIRED")
+        masked = inventory(self.case.tmp,details=True)[0]["sample"]
+        self.assertEqual(masked["action"],"MANUAL_REQUIRED")
+        self.assertFalse(masked["may_redispatch"])
+        self.assertNotIn("run_id",masked)
+
+    def test_missing_projection_columns(self):
+        Attempt.prepare(self.store,self.run,"slot:coder",{"origin":"rehearsal"},lambda c: None)
+        self.case._start_sample_run("other", enter_implement=True)
+        with self.store.transaction(run_id="sample") as conn:
+            for column in ("checkpoint","candidate","fingerprint"):
+                conn.execute(f"ALTER TABLE model_invocations RENAME COLUMN {column} TO former_{column}")
+        facts = inventory(self.case.tmp, details=True)[2]
+        self.assertIsNone(facts["other"][-1])
+        self.assertEqual(facts["sample"][-1]["action"],"MANUAL_REQUIRED")
+
     def test_previews_never_write_wal_sidecars_or_accept_unknown_versions(self):
         import contextlib
         import io

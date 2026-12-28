@@ -140,6 +140,9 @@ class Reports(LocalFixture):
                              attempt=1,base="none",head=active["facts"]["material"])
         self.assertEqual(self.send(receipt)["state"],"complete")
         failed = dict(receipt,id="later",turn="later",result="fail",attempt=2)
+        self.send(failed,bad=True)
+        failed = self.proof("later","check","tests",active,"B",result="fail",check_id="ci",
+                            attempt=2,base="none",head=active["facts"]["material"])
         self.assertEqual(self.send(failed)["state"],"blocked")
         self.assertEqual(self.assess()["state"],"blocked")
 
@@ -254,6 +257,17 @@ class GitHandoffs(LocalFixture):
         diff = self.dir/"noop.patch"
         diff.write_text("diff --git a/src/a b/src/a\n--- a/src/a\n+++ b/src/a\n@@ -1 +1 @@\n-old\n+old\n")
         self.send(self.entry(),diff,bad=True)
+        diff.write_text(diff.read_text()+"+trailer\n")
+        self.send(self.entry("trailer"),diff,bad=True)
+
+    def test_patch_preserves_newline_semantics(self):
+        self.task.update(kind="patch",endpoint="patch")
+        self.register()
+        (self.repo/"src/a").write_text("old")
+        diff = self.dir/"newline.patch"
+        diff.write_text(self.git("diff")+"\n")
+        self.git("restore","src/a")
+        self.assertEqual(self.send(self.entry(),diff)["state"],"complete")
 
     def test_ignored_residue(self):
         self.register()
@@ -307,6 +321,29 @@ class GitHandoffs(LocalFixture):
         values.update(extra)
         return self.proof(key,"review","reviewer",active,"C",**values,
                           evidence=dict(observations="Inspected full diff "+key,resolutions=details))
+
+    def test_revoked_revision_carries_unresolved_obligations(self):
+        self.task.update(endpoint="review")
+        self.task["criteria"].append(criterion("C","review","reviewer"))
+        self.register()
+        self.commit("src/a","X")
+        active = self.send(self.entry())
+        first = self.review("block",active,{"Q1":"Gap"},{})
+        self.send(first)
+        original = self.contract
+        revoked = self.cli("revoke","sample","--approve",original)
+        self.task["revision"] = 2
+        self.register(original,bad=True)
+        new = self.cli("register","--contract",self.material,*self.ws(),"--previous",original,
+                       "--approve",self.contract,"--carry-review",revoked["carry_review"])
+        self.assertEqual(new["open_review"]["issues"],first["issues"])
+        self.send(self.entry("duplicate"),bad=True)
+        self.commit("src/a","Y")
+        y = self.send(self.entry("updated"))
+        self.send(self.review("empty",y,{},{}),bad=True)
+        detail = dict(review=digest(first),candidate=y["candidate"],observation="Fixed path")
+        proof = self.review("proof",y,{},{"Q1":digest(detail)},details={"Q1":detail})
+        self.assertEqual(self.send(proof)["state"],"complete")
 
     def test_e3_rework_stale_inputs_and_manual_close(self):
         self.task.update(endpoint="review",bugfix=True)

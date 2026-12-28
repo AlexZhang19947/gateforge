@@ -38,35 +38,8 @@ def workspace(repo, state=None):
 
 
 def _patch_paths(patch, git):
-    # Narrow, unambiguous text subset. Reject quoted paths, mode-only, renames,
-    # symlinks and binary patches instead of silently omitting either endpoint.
-    headers = []
-    differences = []
-    in_hunk = False
-    for line in patch.decode().removesuffix("\n").split("\n"):
-        if line.startswith("diff --git "):
-            match = re.fullmatch(r"diff --git a/([a-zA-Z0-9_./-]+) b/\1", line)
-            require(match, "Unsupported patch header")
-            headers.append(match[1])
-            differences.append(([], []))
-            in_hunk = False
-        elif line.startswith("@@ "):
-            require(headers, "Hunk missing header")
-            in_hunk = True
-        elif in_hunk:
-            require(headers and line.startswith((" ", "-", "+", "\\ No newline")), "Unsupported hunk")
-            for side, marker in zip(differences[-1], ("-", "+")):
-                if line.startswith((marker, " ")):
-                    side.append(line[1:])
-        elif line.startswith(("--- ", "+++ ")):
-            require(headers and line[4:] in ("/dev/null", ("a/" if line[0] == "-" else "b/") + headers[-1]),
-                    "Ambiguous patch paths")
-        else:
-            require(re.fullmatch(r"index [0-9a-f]+\.\.[0-9a-f]+( 100(644|755))?", line)
-                    or re.fullmatch(r"(new file|deleted file) mode 100(644|755)", line),
-                    "Unsupported patch record")
-    require(headers and b"\x00" not in patch, "Empty or binary patch")
-    require(all(before != after for before, after in differences), "Patch contains unchanged files")
+    """Accept exact text hunks only. Git checks applicability without applying."""
+    require(b"\0" not in patch and patch.endswith(b"\n"), "Expected a text patch")
     stats = git("apply", "--cached", "--check", "--numstat", "-z", "-", data=patch)
     observed = []
     for row in stats.decode().split("\0")[:-1]:
@@ -74,8 +47,54 @@ def _patch_paths(patch, git):
         require(len(parts) == 3 and all(n.isdecimal() for n in parts[:2])
                 and int(parts[0]) + int(parts[1]) > 0, "Invalid patch statistics")
         observed.append(parts[2])
-    require(observed == headers, "Patch coverage mismatch")
-    return sorted(headers)
+    require(0 < len(observed) <= 256, "Empty or excessive patch")
+    blocks = patch.decode().removesuffix("\n").split("\ndiff --git ")
+    require(len(blocks) == len(observed) and blocks[0].startswith("diff --git "), "Patch coverage mismatch")
+    blocks[0] = blocks[0].removeprefix("diff --git ")
+    for name, block in zip(observed, blocks):
+        lines = iter(block.split("\n"))
+        require(re.fullmatch(r"[a-zA-Z0-9_./-]+", name) and next(lines) == f"a/{name} b/{name}",
+                "Unsupported patch header")
+        line = next(lines, "")
+        if re.fullmatch(r"(new file|deleted file) mode 100(644|755)", line):
+            line = next(lines, "")
+        if re.fullmatch(r"index [0-9a-f]+\.\.[0-9a-f]+( 100(644|755))?", line):
+            line = next(lines, "")
+        require(line in ("--- /dev/null", "--- a/" + name)
+                and next(lines, "") in ("+++ /dev/null", "+++ b/" + name), "Ambiguous patch paths")
+        base = "" if line == "--- /dev/null" else git("cat-file", "blob", "HEAD:" + name).decode()
+        old = base.split("\n")
+        old = [s + "\n" for s in old[:-1]] + ([old[-1]] if old[-1] else [])
+        output, cursor = [], 0
+        line = next(lines, None)
+        while line is not None:
+            header = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*", line)
+            require(header, "Unexpected patch trailer")
+            removed, added = int(header[2] or 1), int(header[4] or 1)
+            start = int(header[1]) - int(removed > 0)
+            require(cursor <= start <= len(old), "Unexpected hunk offset")
+            output.extend(old[cursor:start])
+            require(int(header[3]) - int(added > 0) == len(output), "Unexpected output offset")
+            before, after = [], []
+            line = next(lines, None)
+            while len(before) < removed or len(after) < added:
+                require(line and line[0] in " +-", "Truncated hunk")
+                marker, text = line[0], line[1:]
+                line = next(lines, None)
+                if line == "\\ No newline at end of file":
+                    line = next(lines, None)
+                else:
+                    text += "\n"
+                if marker != "+":
+                    before.append(text)
+                if marker != "-":
+                    after.append(text)
+            cursor = start + removed
+            require(len(before) == removed and len(after) == added and old[start:cursor] == before,
+                    "Hunk differs from baseline")
+            output.extend(after)
+        require("".join(output + old[cursor:]) != base, "Unchanged file")
+    return sorted(observed)
 
 
 def observe(repo: Path, identity, scope, patch=None):
