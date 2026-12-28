@@ -242,7 +242,7 @@ def _inventory_db(path, details):
 
 
 def _business_facts(db, run):
-    from gateforge.core.model_invocation import pending_summary
+    from gateforge.core.model_invocation import pending_row, pending_summary
     from gateforge.core.store import ControlPlaneStore
     from gateforge.core.wal import WAL_NON_TERMINAL_FOR_RESUME
     rid = run["run_id"]
@@ -251,9 +251,7 @@ def _business_facts(db, run):
     manual = [s for s in states if s == "MANUAL_REQUIRED"]
     receipts = ControlPlaneStore.decode_receipts(db.execute(
         "SELECT * FROM receipts WHERE run_id=? ORDER BY receipt_id", (rid,)))
-    from gateforge.core.model_invocation import pending_row
-    row = pending_row(db, rid)
-    return pending, manual, receipts, pending_summary(row, run)
+    return pending, manual, receipts, pending_summary(pending_row(db, rid), run, db=db)
 
 
 def probe_view(db, rid, status, seals, conflicts):

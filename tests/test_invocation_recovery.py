@@ -68,6 +68,15 @@ class RecoveryTests(unittest.TestCase):
                 self.drive()
         self.assert_readable_checkpoint()
         checkpoint = json.loads(pending(self.store, self.run_id)["checkpoint"])
+        from copy import deepcopy
+        from gateforge.ops.inspection import inventory
+        for field in ("source", "native_steps", "meter"):
+            broken = deepcopy(checkpoint)
+            del broken["verification"][field]
+            with self.store.transaction(run_id=self.run_id) as db:
+                db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(broken),))
+            self.assertEqual(summary(self.store, self.store.get_run(self.run_id))["action"],"MANUAL_REQUIRED")
+            self.assertEqual(inventory(self.state,details=True)[2][self.run_id][-1]["action"],"MANUAL_REQUIRED")
         checkpoint["verification"]["completed"] = False
         with self.store.transaction(run_id=self.run_id) as db:
             db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(checkpoint),))

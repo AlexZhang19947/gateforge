@@ -146,7 +146,7 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
         entries, _ = probe_index(store.db_path.parent, run_id=run["run_id"])
         return entries.get(run["run_id"])
     with closing(store._connect()) as db:
-        return pending_summary(pending_row(db, run["run_id"]), run)
+        return pending_summary(pending_row(db, run["run_id"]), run, db=db)
 
 
 def pending_row(db, rid):
@@ -171,7 +171,7 @@ def pending_row(db, rid):
     return row
 
 
-def _recoverable(row, run, saved, inputs):
+def _recoverable(row, run, saved, inputs, db):
     """A hint for the original controller only. Never grants a new dispatch."""
     phase, state = row["phase"], row["state"]
     implementation = phase == "IMPLEMENT"
@@ -192,13 +192,27 @@ def _recoverable(row, run, saved, inputs):
         return True
     proof = saved["verification"]
     slot = route["frozen_slots"][row["role"]]
-    if (proof.get("completed") is not True or proof.get("slot") != row["role"]
+    if (not isinstance(proof.get("source"), str) or not proof["source"]
+            or not isinstance(proof.get("native_steps"), list)
+            or proof.get("completed") is not True or proof.get("slot") != row["role"]
             or proof.get("identity_status") != "VERIFIED" or proof.get("track") != run["track"]
             or proof.get("actual_model") != slot["model"] or proof.get("declared_model") != slot["model"]
             or proof.get("requested_variant") != slot.get("effort", "medium")
             or proof.get("verified") is not True or proof.get("request_id") != key
             or proof.get("invocation_id") != row["attempt_id"] or proof.get("origin") != inputs["origin"]):
         return False
+    # RESULT can precede the receipt write. Once one exists, a changed
+    # checkpoint cannot be projected over the original receipt.
+    if db is not None:
+        from gateforge.core.metering import unique_fields
+        rows = db.execute("SELECT CAST(payload_json AS BLOB) FROM receipts WHERE run_id=? "
+                          "AND receipt_type='model_verification'", (run["run_id"],))
+        matches = [r for raw, in rows if (r := json.loads(raw, object_pairs_hook=unique_fields)).get(
+            "invocation_id") == row["attempt_id"]]
+        if matches and (len(matches) != 1 or digest(matches[0]) != digest(redact_obj(proof))):
+            return False
+        if not matches and state != "RESULT":
+            return False
     if not implementation:
         return (state == "RESULT" and isinstance(saved["findings"], list)
                 and saved["answer"]["findings"] == saved["findings"]
@@ -227,7 +241,7 @@ def _recoverable(row, run, saved, inputs):
     return state == "COMMITTED"
 
 
-def pending_summary(row, run):
+def pending_summary(row, run, *, db=None):
     if not row:
         return None
     from gateforge.core.metering import unique_fields
@@ -247,7 +261,7 @@ def pending_summary(row, run):
     uncertain = legacy or stored.get("protected_output") or row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
     if not uncertain:
         try:
-            uncertain = not _recoverable(row, run, stored, inputs)
+            uncertain = not _recoverable(row, run, stored, inputs, db)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
             uncertain = True
     return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
