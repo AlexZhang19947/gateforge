@@ -21,7 +21,16 @@ jobs:
       - name: Run full unit, A01-A29 acceptance, and repo hygiene test suite
         env:
           PYTHONPATH: src
-        run: python -m unittest discover -s tests -v
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the runner's Git helpers out of disposable repositories.
+          # Apply isolation only to Git children. Local policy checks stay active.
+          git config --list --show-scope --name-only | awk '$2 ~ /^filter\.lfs\./ {seen[$1]++} END {for (s in seen) print "LFS config scope:", s, seen[s]}'
+          tools=$(mktemp -d "$RUNNER_TEMP/gateforge-git.XXXXXXXX")
+          printf '#!/bin/bash\nexec env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null %q "$@"\n' "$(type -P git)" > "$tools/git"
+          chmod 700 "$tools/git"
+          PATH="$tools:$PATH" python -m unittest discover -s tests -v
       - name: Verify CLI version
         env:
           PYTHONPATH: src
