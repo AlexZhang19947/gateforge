@@ -17,7 +17,7 @@ def local_git_env():
             "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
 
 
-def check_local_git(repo: Path):
+def check_local_git(repo: Path, *, observer=None):
     """Do not silently suppress a required hook, signing program or filter."""
     if any(name in os.environ for name in (
             "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG",
@@ -28,7 +28,12 @@ def check_local_git(repo: Path):
         return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                               stdin=subprocess.DEVNULL, env=local_git_env(), check=True).stdout
 
-    keys = read("config", "--name-only", "--list", "--null", "--includes").lower().split(b"\0")
+    if observer:
+        read = observer
+    keys = read("config", "--name-only", "--list", "--null",
+                "--no-includes" if observer else "--includes").lower().split(b"\0")
+    if observer and b"include.path" in keys:
+        raise TransitionError("GIT_INCLUDED_POLICY_REVIEW_REQUIRED")
     if b"commit.gpgsign" in keys and read("config", "--bool", "commit.gpgsign").strip() != b"false":
         raise TransitionError("GIT_SIGNING_REVIEW_REQUIRED")
     for key in keys:

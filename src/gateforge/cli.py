@@ -151,8 +151,8 @@ def _peek_run(state_root: Path, run_id: str) -> dict[str, Any] | None:
     if not db_path.exists():
         return None
     try:
-        return ControlPlaneStore(db_path, read_only=True).get_run(run_id)
-    except Exception:
+        return ControlPlaneStore.preview(db_path).get_run(run_id)
+    except KeyError:
         return None
 
 
@@ -329,7 +329,7 @@ def _preview_open_pr_request(
         db_path = Path(state_root) / "state.db"
         if db_path.exists():
             try:
-                handoffs = ControlPlaneStore(db_path, read_only=True).get_contracts(str(run.get("run_id")), "execution_handoff.v1")
+                handoffs = ControlPlaneStore.preview(db_path).get_contracts(str(run.get("run_id")), "execution_handoff.v1")
                 if handoffs:
                     candidate = handoffs[-1].get("candidate") or {}
                     for key in ("base_sha", "head_sha", "merge_tree_sha"):
@@ -769,7 +769,11 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
             return 0
         from gateforge.ops.inspection import inventory
-        _, runs, _ = inventory(state_root, project_id=args.project)
+        _, runs, facts = inventory(state_root, project_id=args.project, details=True)
+        for run in runs:
+            model = facts.get(run.get("run_id"), (None,))[-1]
+            if model:
+                run["model_invocation"] = model
         print(json.dumps({"runs": runs}, indent=2))
         return 0
 
@@ -966,7 +970,7 @@ def _main(argv: list[str] | None = None) -> int:
             run_risk: str | None = None
             if run is not None and (state_root / "state.db").exists():
                 try:
-                    ro_store = ControlPlaneStore(state_root / "state.db", read_only=True)
+                    ro_store = ControlPlaneStore.preview(state_root / "state.db")
                     handoffs = ro_store.get_contracts(args.run_id, "execution_handoff.v1")
                     if handoffs:
                         candidate = handoffs[-1].get("candidate") or {}

@@ -163,7 +163,29 @@ class ControlPlaneStore:
             self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._init_schema()
 
+    @classmethod
+    def preview(cls, path):
+        """Read an isolated static image, including on WAL-mode databases."""
+        import os
+        from gateforge.core.snapshot import pinned_connection, portable_business_reader
+        reader = pinned_connection if os.name == "posix" else portable_business_reader
+        result = cls(path, read_only=True)
+        with reader(path) as view:
+            db = view[0] if isinstance(view, tuple) else view
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                raise ValueError("Manual review required for this state version")
+            result._image = sqlite3.connect(":memory:")
+            db.backup(result._image)
+        return result
+
     def _connect(self) -> sqlite3.Connection:
+        if hasattr(self, "_image"):
+            conn = sqlite3.connect(":memory:")
+            self._image.backup(conn)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("PRAGMA query_only=ON")
+            return conn
         if self.read_only:
             uri = self.db_path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)

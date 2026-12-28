@@ -109,3 +109,32 @@ Artifacts and proofs must be regular files up to 8 MiB.
   Legacy tasks stay on their original protocol. Legacy `run --dry-run --gh-issue N`
   now needs explicit `--lookup-issue` for a GitHub read. Never migrate or resume
   an in-flight task by importing it into this ledger.
+
+## Evidence bundles
+
+For review and repro use a JSON proof file with exactly two properties.
+`receipt` is a copy of the envelope without `proof`. `evidence` has the form
+described below. Hash the exact file bytes with SHA-256 and set `proof` in
+the envelope. GateForge reads the proof but persists only the approved
+metadata. Sanitize inputs before sharing.
+
+* For repro, evidence contains three nonempty strings `method`, `red`, `green`.
+  Include the method and inputs, the baseline log and the candidate log,
+  respectively. The receipt contains the canonical JSON digest of each string.
+* For review, evidence contains nonempty text `observations` and a
+  `resolutions` object keyed by resolved issue ID. Use an empty object for
+  the first review. Each resolution contains `review` (the prior blocking
+  receipt digest from `handoff.blocking_receipt`), `candidate` (the new candidate
+  digest), and `observation` (what the reviewer verified). Set each value
+  in the receipt's `resolved` map to the canonical JSON digest of that object.
+  The separate top-level `review` used to approve rework covers the entire
+  decision history. Recheck it after new evidence arrives. Resolve open
+  blockers before registering a new revision.
+
+Canonical JSON digests use
+`hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()`.
+GateForge checks the bindings and outcome consistency. Only the operator can
+verify the actual contents and provenance. A later failure on a higher check
+attempt invalidates the earlier success. Conflicting observations at the same
+attempt block completion. An exact replay after subsequent changes returns
+current status and the original accepted projection under `original_receipt`.

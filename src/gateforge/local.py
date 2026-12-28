@@ -9,10 +9,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from contextlib import closing
 
-from gateforge.contracts.local import digest, envelope, require, token, validate_task
-from gateforge.core.decision import candidate, decide, validate_entry
-from gateforge.storage.local import complete, current, ledger, record, register
+from gateforge.contracts.local import digest, envelope, fields, require, token, validate_task
+from gateforge.core.decision import candidate, decide, last_review, validate_entry
+from gateforge.storage.local import complete, current, ledger, receipt_outcome, record, register
 
 
 def _read(path, limit=8_388_608):
@@ -28,12 +29,46 @@ def _read(path, limit=8_388_608):
         return content
 
 
-def _json(path):
+def _decode(content):
     def unique(pairs):
         result = dict(pairs)
         require(len(pairs) == len(result), "Duplicate JSON field")
         return result
-    return json.loads(_read(path, 262144).decode(), object_pairs_hook=unique)
+    return json.loads(content.decode(), object_pairs_hook=unique)
+
+
+def _json(path):
+    return _decode(_read(path, 262144))
+
+
+def _proof(entry, path, history):
+    content = _read(path)
+    require(hashlib.sha256(content).hexdigest() == entry["proof"], "Proof does not match")
+    if entry["type"] not in ("review", "repro"):
+        return
+    bundle = _decode(content)
+    fields(bundle, ("receipt", "evidence"))
+    require(digest(bundle["receipt"]) == digest({k:v for k,v in entry.items() if k != "proof"}),
+            "Proof is for a different receipt")
+    evidence = bundle["evidence"]
+    if entry["type"] == "repro":
+        fields(evidence, ("method", "red", "green"))
+        for key, value in evidence.items():
+            require(isinstance(value, str) and value.strip() and digest(value) == entry[key],
+                    "Missing or incorrect reproduction evidence")
+    else:
+        fields(evidence, ("observations", "resolutions"))
+        require(isinstance(evidence["observations"], str) and evidence["observations"].strip(),
+                "Review observations missing")
+        resolutions = evidence["resolutions"]
+        fields(resolutions, entry["resolved"])
+        previous = last_review([h for h in history if h["round"] < entry["round"]])
+        for key, detail in resolutions.items():
+            fields(detail, ("review", "candidate", "observation"))
+            require(previous and key in previous["issues"] and detail["review"] == digest(previous)
+                    and detail["candidate"] == entry["candidate"]
+                    and isinstance(detail["observation"], str) and detail["observation"].strip() not in ("", key)
+                    and digest(detail) == entry["resolved"][key], "Resolution proof mismatch")
 
 
 def _plan(args):
@@ -41,16 +76,15 @@ def _plan(args):
     workspace = None
     if task["kind"] != "report":
         from gateforge.observers.git import workspace as identify
-        workspace = identify(args.workspace)
+        workspace = identify(args.workspace, args.state_root)
     else:
         require(not args.workspace, "No workspace for reports")
     contract = digest([task, workspace])
     if args.command == "plan":
         return dict(decide(task, contract, []), state="draft", next="register", actor="operator",
                     proposal=task, workspace=workspace)
+    require((task["revision"] == 1) == (args.previous is None), "Unexpected predecessor")
     require(args.approve == contract, "Approval does not match this proposal")
-    if args.workspace and args.state_root:
-        require(not args.state_root.resolve().is_relative_to(args.workspace), "Keep state outside the project")
     with ledger(args.state_root, create=task["revision"] == 1, write=True) as db:
         register(db, task, workspace, contract, args.previous)
         return _project(db, task["task"])
@@ -78,7 +112,7 @@ def _prepare(args, row, task, history):
         patch = _read(args.artifact) if args.artifact else None
         entry["facts"] = observe(args.workspace, row["workspace"], task["scope"], patch)
     else:
-        require(hashlib.sha256(_read(args.artifact)).hexdigest() == entry["proof"], "Proof does not match")
+        _proof(entry, args.artifact, history)
         if task["kind"] == "commit" and args.attest:
             from gateforge.observers.git import observe
             active = candidate(history)
@@ -125,8 +159,10 @@ def handle(args):
         if changed and accepted:
             validate_entry(task, history, entry)
         result = _project(db, name)
-        if changed and accepted:
-            complete(db, result)
+        if accepted:
+            receipt_outcome(db, entry, result, changed)
+            if changed:
+                complete(db, result)
         if not accepted:
             result.update(reference=digest(entry), observed=entry)
         return result
@@ -172,9 +208,12 @@ def route(args, root):
     path = root / "state.db"
     if path.is_symlink() or not path.is_file():
         return None
-    with path.open("rb") as f:
-        header = f.read(100)
-    if int.from_bytes(header[60:64], "big") != 3:
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error:
+        raise ValueError("Unable to identify ledger. Manual review required") from None
+    if version != 3:
         return None
     if args.command in ("drive", "verify", "open-pr") and args.dry_run:
         args.task = args.run_id

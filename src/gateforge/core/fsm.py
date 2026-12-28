@@ -615,17 +615,26 @@ class RunStateMachine:
                 or type(handoff.get("round")) is not int or type(handoff.get("owner_epoch")) is not int
                 or handoff["owner_epoch"] != expected_epoch):
             raise TransitionError("Human handback must match the original task and owner")
-        material = {**handoff, "owner_epoch": expected_epoch + 1}
+        from copy import deepcopy
+        from gateforge.contracts.local import digest
+        material, paths = deepcopy((handoff, high_risk_paths or []))
+        original = digest([material, paths])
+        material["owner_epoch"] = expected_epoch + 1
+
+        def unchanged(conn):
+            if digest([handoff, high_risk_paths or []]) != original:
+                raise TransitionError("Human submission changed before acceptance")
         if run["status"] != "TAKEN_OVER":
             # Only the exact accepted submission may be retried after a lost response.
-            from gateforge.contracts.local import digest
             from gateforge.core.redactor import redact_obj
-            events = self.store.list_events(run_id)
+            events = [event for event in self.store.list_events(run_id)
+                      if event["owner_epoch"] == expected_epoch + 1
+                      and event["event_type"] in {"HUMAN_HANDBACK", "HANDOFF_ACCEPTED"}]
             history = self.store.get_contracts(run_id, "execution_handoff.v1")
             if (run["owner_epoch"] == expected_epoch + 1 and run["phase"] == "VERIFY"
                     and run["round"] == material["round"] and history
                     and len(events) >= 2 and events[-2]["event_type"] == "HUMAN_HANDBACK"
-                    and events[-2]["payload"].get("input") == digest([material, high_risk_paths or []])
+                    and events[-2]["payload"].get("input") == digest([material, paths])
                     and events[-1]["event_type"] == "HANDOFF_ACCEPTED"
                     and history[-1] == redact_obj(material)
                     and run["active_candidate_id"] == material["candidate"]["candidate_id"]):
@@ -635,7 +644,7 @@ class RunStateMachine:
             raise TransitionError("Handback must advance exactly one round")
         # update_run_cas executes the handoff guard, contract, epoch and events
         # inside one transaction, including the final pending-WAL check.
-        return self._accept_handoff(run_id, expected_epoch, material, high_risk_paths, handback=True)
+        return self._accept_handoff(run_id, expected_epoch, material, paths, unchanged, handback=True)
 
     def abort(self, run_id: str, expected_epoch: int, reason: str = "") -> dict[str, Any]:
         return self.transition(

@@ -787,7 +787,7 @@ def drive_run_pipeline(
                 "until": norm_until,
                 "target_phase": target_phase,
             }
-        ro_store = ControlPlaneStore(db_path, read_only=True)
+        ro_store = ControlPlaneStore.preview(db_path)
         run = ro_store.business_run(run_id)
         wal = ExternalWAL(ro_store)
         halt_reason = _check_halt_reason(run=run, owner_epoch=int(run["owner_epoch"]), wal=wal)

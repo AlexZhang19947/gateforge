@@ -5,10 +5,12 @@ import json
 import os
 import sqlite3
 import stat
+import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 from gateforge.contracts.local import digest, require
+from gateforge.core.decision import last_review
 
 # Old readers reserve versions 0/1 for delivery and 2 for offline migration.
 _APP = 0x47464C43
@@ -20,10 +22,10 @@ _SCHEMA = (
            PRIMARY KEY(name,revision))""",
     """CREATE TABLE entries (
            contract TEXT NOT NULL REFERENCES tasks(contract), receipt TEXT NOT NULL, body TEXT NOT NULL,
-           origin TEXT UNIQUE, accepted INTEGER NOT NULL, sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+           origin TEXT UNIQUE, outcome TEXT, accepted INTEGER NOT NULL, sequence INTEGER PRIMARY KEY AUTOINCREMENT,
            UNIQUE(contract,receipt))""",
-    """CREATE TABLE decisions (contract TEXT PRIMARY KEY REFERENCES tasks(contract),
-           decision TEXT NOT NULL, snapshot TEXT NOT NULL)""",
+    """CREATE TABLE decisions (contract TEXT NOT NULL REFERENCES tasks(contract),
+           decision TEXT PRIMARY KEY, snapshot TEXT NOT NULL)""",
 )
 
 
@@ -55,11 +57,25 @@ def ledger(root: Path, *, write=False, create=False):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private(root, directory=True)
     path = root / "state.db"
-    fresh = False
     if create and not path.exists():
-        require(not any(root.iterdir()), "New passive ledger needs an empty directory")
-        path.touch(mode=0o600, exist_ok=False)
-        fresh = True
+        require(write and not any(root.iterdir()), "New passive ledger needs an empty directory")
+        # Publish only a complete first transaction. Never overwrite an
+        # existing, unknown or concurrently created database.
+        with tempfile.TemporaryDirectory(dir=root) as staging:
+            staged = Path(staging) / "state.db"
+            staged.touch(mode=0o600, exist_ok=False)
+            with _open(staged, True, True) as db:
+                yield db
+            require(list(root.iterdir()) == [Path(staging)], "State directory changed")
+            os.link(staged, path)
+        return
+    with _open(path, write, False) as db:
+        yield db
+
+
+@contextmanager
+def _open(path, write, fresh):
+    root = path.parent
     stamp = _private(path)
     require(all(p.name in ("state.db", "state.db-journal") for p in root.iterdir()),
             "Unexpected contents in passive state directory")
@@ -112,7 +128,9 @@ def register(db, task, workspace, contract, previous):
     require(task["revision"] == (old["revision"] + 1 if old else 1)
             and previous == (old["contract"] if old else None), "Revision or predecessor mismatch")
     if old:
-        original = current(db, task["task"])[1]
+        _, original, history = current(db, task["task"])
+        review = last_review(history)
+        require(not review or not review["issues"], "Resolve open review blockers before revising")
         require(original["project"] == task["project"] and original["kind"] == task["kind"]
                 and (not original.get("bugfix") or task.get("bugfix"))
                 and (not original.get("policy") or task.get("policy") == original["policy"]),
@@ -143,6 +161,19 @@ def record(db, contract, entry, accepted):
     except sqlite3.IntegrityError:
         raise ValueError("Original turn already bound") from None
     return True
+
+
+def receipt_outcome(db, entry, outcome, changed):
+    key = entry["id"] if entry["type"] != "rework" else ":" + entry["id"]
+    params = (entry["contract"], key)
+    if changed:
+        db.execute("UPDATE entries SET outcome=? WHERE contract=? AND receipt=?",
+                   (json.dumps(outcome, sort_keys=True), *params))
+    else:
+        stored = db.execute("SELECT outcome FROM entries WHERE contract=? AND receipt=?", params).fetchone()
+        original = json.loads(stored[0])
+        if original != outcome:
+            outcome["original_receipt"] = original
 
 
 def complete(db, outcome):

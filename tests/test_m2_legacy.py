@@ -24,21 +24,40 @@ class LegacyTests(unittest.TestCase):
     def test_pending_projection_never_reissues_or_hides_siblings(self):
         self.case._start_sample_run("other", enter_implement=True)
         Attempt.prepare(self.store, self.run, "slot:coder", {"format_version":2, "origin":"rehearsal"}, lambda c: None)
-        for state, value in (("PREPARED", '{"input":{"format_version":2,"origin":"rehearsal"}}'),
+        for state, value in (("RESULT", None),("PREPARED", '{"input":{"format_version":2,"origin":"rehearsal"}}'),
                              ("UNKNOWN", '{}'), ("DISPATCHED", '{'), ("RESULT", '{"input":[]}'),
                              ("CHECKING", 'null'), ("RESULT", '{"input":{"format_version":2,"origin":"rehearsal"}}')):
             with self.subTest(state=state, value=value):
                 with self.store.transaction(run_id="sample") as conn:
-                    conn.execute("UPDATE model_invocations SET state=?,checkpoint=?", (state,value))
+                    if value is None:
+                        conn.execute("UPDATE model_invocations SET state='RESULT',checkpoint=CAST(X'FF' AS TEXT)")
+                    else:
+                        conn.execute("UPDATE model_invocations SET state=?,checkpoint=?", (state,value))
                 before = {p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()}
                 facts = inventory(self.case.tmp, details=True)[2]
                 self.assertIsNone(facts["other"][-1])
                 info = facts["sample"][-1]
                 self.assertFalse(info["may_redispatch"])
-                if state not in {"PREPARED","RESULT"} or "[]" in value:
-                    self.assertEqual(info["action"], "MANUAL_REQUIRED")
-                self.assertEqual(len(reconcile_runs_readonly(state_root=self.case.tmp)["runs"]), 2)
+                self.assertEqual(info["action"], "MANUAL_REQUIRED")
+                runs = reconcile_runs_readonly(state_root=self.case.tmp)["runs"]
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(next(r["model_invocation"] for r in runs if r["run_id"]=="sample"),info)
                 self.assertEqual(before,{p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()})
+
+    def test_previews_never_write_wal_sidecars_or_accept_unknown_versions(self):
+        import contextlib
+        import io
+        from gateforge.cli import main
+        for version in (1, 99):
+            with self.store.transaction(run_id="sample") as conn:
+                conn.execute(f"PRAGMA user_version={version}")
+            before = {p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()}
+            for cmd in ("verify", "open-pr"):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    result = main(["--state-root",str(self.case.tmp),cmd,"sample","--dry-run"])
+                self.assertEqual(result, int(version == 99), output.getvalue())
+            self.assertEqual(before,{p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()})
 
     def test_failed_handback_is_atomic_and_retry_is_idempotent(self):
         taken = self.fsm.takeover("sample", self.run["owner_epoch"], is_executor_stopped_fn=lambda pid: True)
@@ -62,9 +81,20 @@ class LegacyTests(unittest.TestCase):
         with patch.object(self.store,"_append_event_tx",fail), self.assertRaisesRegex(RuntimeError,"interruption"):
             self.fsm.handback("sample",epoch,handoff=good)
         unchanged()
+        from copy import deepcopy
+        original_material = deepcopy(good)
+        transition = self.fsm.transition
+        def mutate(*args, **kwargs):
+            good["control_plane_facts"]["changed_files"].append("late")
+            return transition(*args, **kwargs)
+        with patch.object(self.fsm,"transition",mutate), self.assertRaises(TransitionError):
+            self.fsm.handback("sample",epoch,handoff=good)
+        unchanged()
+        good = original_material
         result=self.fsm.handback("sample",epoch,handoff=good)
         self.assertEqual(result["owner_epoch"],epoch+1)
         self.assertEqual(result["phase"],"VERIFY")
+        self.store.append_event("sample", epoch+1, "AUDIT", {})
         self.assertEqual(result,self.fsm.handback("sample",epoch,handoff=good))
         with self.assertRaises(TransitionError):
             self.fsm.handback("sample",epoch,handoff=good,high_risk_paths=["different"])

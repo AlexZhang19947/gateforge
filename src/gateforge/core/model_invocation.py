@@ -148,6 +148,40 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
     return pending_summary(pending(store, run["run_id"]), run)
 
 
+def _recoverable(row, run, saved, inputs):
+    """A hint for the original controller only. Never grants a new dispatch."""
+    phase, state = row["phase"], row["state"]
+    implementation = phase == "IMPLEMENT"
+    route = run["routing_snapshot"]
+    current = run["active_candidate_id"] or ""
+    key = digest([run["run_id"], phase, row["role"], row["round"], current,
+                  len(route.get("switch_history", []))])
+    if (row["request_id"] != key or row["round"] != run["round"] + int(implementation)
+            or phase != run["phase"] or row["candidate"] != current
+            or row["role"] != ("slot:coder" if implementation else "slot:auditor")
+            or row["fingerprint"] != digest([route, run["repo_id"], run["branch_name"],
+                                             run["worktree_path"], inputs])):
+        return False
+    required = ("base_sha", "input_head", "checks", "profile") if implementation else ("ci", "head", "task")
+    if not all(isinstance(inputs.get(k), str) and inputs[k] for k in (*required, "prompt")):
+        return False
+    if state == "PREPARED":
+        return True
+    proof = saved["verification"]
+    if (proof.get("verified") is not True or proof.get("request_id") != key
+            or proof.get("invocation_id") != row["attempt_id"] or proof.get("origin") != inputs["origin"]):
+        return False
+    if not implementation:
+        return (state == "RESULT" and isinstance(saved["findings"], list)
+                and saved["answer"]["findings"] == saved["findings"]
+                and proof["answer_digest"] == digest(saved["answer"])
+                and proof["findings_digest"] == digest(saved["findings"]))
+    return (isinstance(saved["tree"], str) and bool(saved["tree"]) and type(saved["changed"]) is bool
+            and isinstance(saved["paths_digest"], str) and len(saved["paths_digest"]) == 64
+            and (state in ("RESULT", "COMMITTING") or isinstance(saved["head"], str) and saved["head"])
+            and (state != "CHECKED" or saved["handoff"]["run_id"] == run["run_id"]))
+
+
 def pending_summary(row, run):
     if not row:
         return None
@@ -166,8 +200,14 @@ def pending_summary(row, run):
               or row["phase"] == "VERIFY" and (not isinstance(inputs.get("ci"), str) or not inputs["ci"])
               or row["phase"] not in {"IMPLEMENT", "VERIFY"} or row["state"] not in TRANSITIONS)
     uncertain = legacy or stored.get("protected_output") or row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
+    if not uncertain:
+        try:
+            uncertain = not _recoverable(row, run, stored, inputs)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
+            uncertain = True
     return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
             "action": "MANUAL_REQUIRED" if uncertain else "CONTINUE_ORIGINAL",
+            **({"reason": "INCOMPLETE_CHECKPOINT"} if uncertain and row["state"] not in UNRESOLVED else {}),
             **({"reason": "LEGACY_CHECKPOINT_REQUIRES_MANUAL_REVIEW"} if legacy else {}),
             **({"reason": "PROTECTED_OUTPUT_REQUIRES_REVIEW"} if stored.get("protected_output") else {}),
             "may_redispatch": False}

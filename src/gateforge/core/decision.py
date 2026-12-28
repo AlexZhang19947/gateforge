@@ -33,15 +33,18 @@ def validate_entry(task, history, entry):
     require(history[-1]["type"] != "rework", "Awaiting next candidate")
     if entry["type"] == "rework":
         require(previous and previous["round"] == current and previous["result"] == "fail"
-                and entry["review"] == digest(previous), "Rework must name the current blocking review")
+                and entry["review"] == digest(history), "Rework must name the current blocking review")
         return
     criterion = next((c for c in task["criteria"] if c["id"] == entry["criterion"]), None)
     waiver = entry["type"] == "waiver"
     require(criterion and criterion["source"] == ("repro" if waiver else entry["type"])
             and entry["actor"] == criterion.get("waiver_by" if waiver else "by"),
             "Unexpected evidence source")
-    require(not any(h["round"] == current and h.get("criterion") == entry["criterion"] for h in history),
-            "Criterion already decided. Submit a new revision for conflicting evidence")
+    prior = [h for h in history if h["round"] == current and h.get("criterion") == entry["criterion"]]
+    if prior and entry["type"] == "check":
+        require(all(h["check_id"] == entry["check_id"] for h in prior), "Check identity changed")
+    elif prior and entry["type"] == "review":
+        require(not previous["issues"] and entry["issues"], "One review seat per round")
     require(entry["type"] != "review" or (entry["session"] and active["session"]),
             "Review requires identifiable independent sessions")
     require(not entry["session"] or (entry["instance"],entry["session"]) != (active["instance"],active["session"]),
@@ -70,10 +73,16 @@ def decide(task, contract, history, *, revoked=False):
     bound = [h for h in history if h["round"] == number and "criterion" in h]
     results = []
     for c in task["criteria"]:
-        found = next((h for h in bound if h["criterion"] == c["id"]), None)
+        observations = [h for h in bound if h["criterion"] == c["id"]]
+        if observations and c["source"] == "check":
+            latest = max(h["attempt"] for h in observations)
+            observations = [h for h in observations if h["attempt"] == latest]
+        found = observations[-1] if observations else None
         item = {"id": c["id"], "standard": c["standard"], "source": c["source"], "by": c.get("by", task["author"]), "state":"pending"}
         if active and c["source"] in ("artifact", "scope"):
             item.update(state="pass", evidence=active["facts"]["material"])
+        elif len(observations) > 1 and c["source"] != "review":
+            item.update(state="conflict", receipts=[digest(h) for h in observations])
         elif found and found["type"] == "waiver":
             item.update(state="waived", by=found["actor"], reason=found["reason"], evidence=found["proof"])
         elif found:
@@ -82,7 +91,7 @@ def decide(task, contract, history, *, revoked=False):
     passed = sum(i["state"] == "pass" for i in results)
     review = last_review(history)
     pending = [i for i in results if i["state"] == "pending"]
-    failures = [i for i in results if i["state"] == "fail"]
+    failures = [i for i in results if i["state"] in ("fail", "conflict")]
     out = {"task": task["task"], "project": task["project"], "kind": task["kind"], "revision": task["revision"], "contract": contract,
            "endpoint": task["endpoint"], "round": number, "criteria": results,
            "passed": passed, "total": len(results), "external_authority": False,
@@ -93,7 +102,8 @@ def decide(task, contract, history, *, revoked=False):
     if active:
         out.update(candidate=active["candidate"], facts=active["facts"])
     if history and history[-1]["type"] == "rework":
-        out["handoff"] = {"candidate": active["candidate"], "review": digest(review),
+        out["handoff"] = {"candidate": active["candidate"], "review": history[-1]["review"],
+                          "blocking_receipt": digest(review), "observations": results,
                           "actor": active["actor"], "session": active["session"], "instance": active["instance"],
                           "round": number+1, "criteria": task["criteria"], "issues": review["issues"]}
     if revoked:
@@ -105,7 +115,7 @@ def decide(task, contract, history, *, revoked=False):
         out.update(state="awaiting_rework", next="receive", issues=review["issues"])
     elif review and review["round"] == number and review["issues"]:
         out.update(state="changes_requested", next="approve_rework", actor="operator",
-                   issues=review["issues"], review=digest(review))
+                   issues=review["issues"], review=digest(history))
     elif failures:
         out.update(state="blocked", next="resolve_failure", actor=failures[0]["by"])
     elif pending:
