@@ -366,7 +366,9 @@ class RunStateMachine:
                                          "AND schema_version='task_contract.v1'", (run_id,))
                 if [json.loads(r[0]) for r in originals] != tasks:
                     raise TransitionError("Handback contract changed")
-                self.store._append_event_tx(conn, run_id, expected_epoch + 1, "HUMAN_HANDBACK", {})
+                from gateforge.contracts.local import digest
+                self.store._append_event_tx(conn, run_id, expected_epoch + 1, "HUMAN_HANDBACK",
+                                            {"input": digest([handoff, high_risk_paths or []])})
             elif row["status"] in HALTING_STATUSES:
                 raise TransitionError(
                     f"Cannot submit handoff when run {run_id} is in halting status {row['status']!r}"
@@ -608,17 +610,23 @@ class RunStateMachine:
     ) -> dict[str, Any]:
         """Return control from human to FSM: increments epoch, preserves round, validates PreHandoffHook output."""
         run = self.store.business_run(run_id)
-        if (handoff.get("human_authored") is not True or handoff.get("run_id") != run_id
+        if (type(expected_epoch) is not int or not isinstance(handoff, dict)
+                or handoff.get("human_authored") is not True or handoff.get("run_id") != run_id
                 or type(handoff.get("round")) is not int or type(handoff.get("owner_epoch")) is not int
                 or handoff["owner_epoch"] != expected_epoch):
             raise TransitionError("Human handback must match the original task and owner")
         material = {**handoff, "owner_epoch": expected_epoch + 1}
         if run["status"] != "TAKEN_OVER":
             # Only the exact accepted submission may be retried after a lost response.
+            from gateforge.contracts.local import digest
             from gateforge.core.redactor import redact_obj
+            events = self.store.list_events(run_id)
             history = self.store.get_contracts(run_id, "execution_handoff.v1")
             if (run["owner_epoch"] == expected_epoch + 1 and run["phase"] == "VERIFY"
                     and run["round"] == material["round"] and history
+                    and len(events) >= 2 and events[-2]["event_type"] == "HUMAN_HANDBACK"
+                    and events[-2]["payload"].get("input") == digest([material, high_risk_paths or []])
+                    and events[-1]["event_type"] == "HANDOFF_ACCEPTED"
                     and history[-1] == redact_obj(material)
                     and run["active_candidate_id"] == material["candidate"]["candidate_id"]):
                 return run

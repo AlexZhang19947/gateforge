@@ -347,6 +347,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, default=None, help="Override ~/.local/state/gateforge")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from gateforge.local import add_commands
+    add_commands(sub)
     p_init = sub.add_parser("init", help="Initialize without overwriting models.json. Live OpenCode is blocked in this build.")
     p_init.add_argument("--project", required=True)
     p_init.add_argument("--original-route", action="store_true",
@@ -383,6 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--project", required=True)
     assignment = p_run.add_mutually_exclusive_group(required=True)
     assignment.add_argument("--goal")
+    assignment.add_argument("--task", help="Preview a registered local task with --dry-run")
     assignment.add_argument("--contract", type=Path, help="One promoted task_contract.v1 JSON object or single-item array")
     p_run.add_argument("--tier", default=None, choices=["S", "M", "L"])
     p_run.add_argument("--risk", default=None, choices=["normal", "high"])
@@ -408,6 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("run_id")
 
     p_status = sub.add_parser("status", help="Show runs in control-plane SQLite store")
+    p_status.add_argument("--task", help="Show a registered local task")
     p_status.add_argument("--project", default=None)
     p_status.add_argument(
         "--reconcile",
@@ -562,7 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
         return 1
 
@@ -571,6 +575,10 @@ def _main(argv: list[str] | None = None) -> int:
     from gateforge.core.fsm import TransitionError
     parser = build_parser()
     args = parser.parse_args(argv)
+    from gateforge.local import route
+    local = route(args, args.state_root or default_state_root())
+    if local is not None:
+        return local
     config_root = args.config_root or default_config_root()
 
     if args.command in ("drive", "verify", "run", "open-pr") and not args.dry_run and (

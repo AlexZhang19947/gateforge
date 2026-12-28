@@ -66,4 +66,6 @@ class LegacyTests(unittest.TestCase):
         self.assertEqual(result["owner_epoch"],epoch+1)
         self.assertEqual(result["phase"],"VERIFY")
         self.assertEqual(result,self.fsm.handback("sample",epoch,handoff=good))
+        with self.assertRaises(TransitionError):
+            self.fsm.handback("sample",epoch,handoff=good,high_risk_paths=["different"])
         self.assertEqual(len(self.store.get_contracts("sample","execution_handoff.v1")),1)

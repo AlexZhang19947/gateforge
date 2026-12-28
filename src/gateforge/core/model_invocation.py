@@ -160,8 +160,11 @@ def pending_summary(row, run):
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
         return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
                 "action": "MANUAL_REQUIRED", "reason": "INVALID_CHECKPOINT", "may_redispatch": False}
-    legacy = ("origin" not in inputs or row["phase"] == "IMPLEMENT" and "format_version" not in inputs
-              or row["phase"] == "VERIFY" and "ci" not in inputs)
+    legacy = (inputs.get("origin") not in ("native", "rehearsal")
+              or row["phase"] == "IMPLEMENT" and (type(inputs.get("format_version")) is not int
+                                                  or inputs["format_version"] != 2)
+              or row["phase"] == "VERIFY" and (not isinstance(inputs.get("ci"), str) or not inputs["ci"])
+              or row["phase"] not in {"IMPLEMENT", "VERIFY"} or row["state"] not in TRANSITIONS)
     uncertain = legacy or stored.get("protected_output") or row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
     return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
             "action": "MANUAL_REQUIRED" if uncertain else "CONTINUE_ORIGINAL",
