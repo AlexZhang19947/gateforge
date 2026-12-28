@@ -28,6 +28,9 @@ def validate_crossproof_policy(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ConfigError("profile.crossproof must be an object when present")
 
+    required = raw.get("required", True)
+    if type(required) is not bool:
+        raise ConfigError("profile.crossproof.required must be boolean")
     raw_tiers = raw.get("enabled_tiers", list(DEFAULT_CROSSPROOF_TIERS))
     if not isinstance(raw_tiers, list) or not all(isinstance(t, str) for t in raw_tiers):
         raise ConfigError("profile.crossproof.enabled_tiers must be a list of strings (S, M, L)")
@@ -76,6 +79,7 @@ def validate_crossproof_policy(raw: Any) -> dict[str, Any]:
         raise ConfigError("profile.crossproof.auto_trace_dir must be a boolean")
 
     return {
+        "required": required,
         "enabled_tiers": enabled_tiers,
         "enabled_risks": enabled_risks,
         "discuss_verifier": discuss_verifier,
@@ -91,13 +95,16 @@ def resolve_crossproof_policy(
     stage: str,
     tier: str | None = None,
     risk: str | None = None,
+    heavy: bool = False,
+    original_tier: str | None = None,
+    original_risk: str | None = None,
     cli_verifier: str | None = None,
     cli_bin: str | None = None,
 ) -> dict[str, Any]:
     """Resolve effective Crossproof verifier mode, executable, and auto_trace_dir.
 
     Precedence:
-      1. Explicit CLI `--verifier` always overrides profile defaults.
+      1. A matching mandatory external verifier cannot be disabled by the CLI.
       2. When CLI `--verifier` is omitted (`None`), if the profile defines a `crossproof` block
          and either `tier` matches `enabled_tiers` or `risk` matches `enabled_risks`, use
          `discuss_verifier` (for `stage="discuss"`) or `verify_verifier` (for `stage="verify"`).
@@ -119,6 +126,18 @@ def resolve_crossproof_policy(
 
     auto_trace_dir = bool(cp_cfg["auto_trace_dir"]) if cp_cfg is not None else True
 
+    # Escalation adds obligations. It never discards the original risk.
+    levels = {str(value).strip().upper() for value in (tier, original_tier) if value}
+    risks = {str(value).strip().lower() for value in (risk, original_risk) if value}
+    if heavy or "L" in levels:
+        risks.add("high")
+    matched = bool(cp_cfg and (levels.intersection(cp_cfg["enabled_tiers"])
+                               or risks.intersection(cp_cfg["enabled_risks"])))
+    if matched and cp_cfg["required"] and cp_cfg[norm_stage + "_verifier"] == "crossproof":
+        if cli_verifier is not None and str(cli_verifier).strip().lower() != "crossproof":
+            raise ConfigError("CROSSPROOF_REQUIRED: verifier downgrade denied")
+        if cli_bin is not None and str(cli_bin).strip() != cp_cfg["bin"]:
+            raise ConfigError("CROSSPROOF_REQUIRED: verifier binary changed")
     if cli_verifier is not None:
         norm_cli = str(cli_verifier).strip().lower()
         if norm_cli not in VALID_CROSSPROOF_VERIFIERS:
@@ -142,9 +161,6 @@ def resolve_crossproof_policy(
             "matched": False,
         }
 
-    norm_tier = str(tier or "").strip().upper()
-    norm_risk = str(risk or "").strip().lower()
-    matched = (norm_tier in set(cp_cfg["enabled_tiers"])) or (norm_risk in set(cp_cfg["enabled_risks"]))
     if matched:
         stage_verifier = cp_cfg["discuss_verifier"] if norm_stage == "discuss" else cp_cfg["verify_verifier"]
         return {
@@ -182,12 +198,23 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def read_config(path):
+    from gateforge.core.metering import unique_fields
+    try:
+        value = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError, OSError):
+        raise ConfigError("Unreadable, malformed or ambiguous configuration") from None
+    if not isinstance(value, dict):
+        raise ConfigError("Configuration must be an object")
+    return value
+
+
 def load_models_config(config_root: Path | None = None) -> dict[str, Any]:
     root = config_root or default_config_root()
     path = root / "models.json"
     if not path.exists():
         raise ConfigError(f"models.json not found at {path}")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = read_config(path)
     if data.get("schema_version") != "models.v1":
         raise ConfigError(f"Unsupported models.json schema_version: {data.get('schema_version')!r}")
     if not isinstance(data.get("pools"), dict) or not isinstance(data.get("slots"), dict):
@@ -206,13 +233,13 @@ def load_project_profile(
     if repo_root is not None:
         in_repo = Path(repo_root) / ".forge" / "project.json"
         if in_repo.exists():
-            base = json.loads(in_repo.read_text(encoding="utf-8"))
+            base = read_config(in_repo)
 
     root = config_root or default_config_root()
     local_path = root / "profiles" / f"{project_id}.json"
     override: dict[str, Any] = {}
     if local_path.exists():
-        override = json.loads(local_path.read_text(encoding="utf-8"))
+        override = read_config(local_path)
 
     if not base and not override:
         raise ConfigError(f"No profile found for project {project_id!r} (checked in-repo and {local_path})")
@@ -348,6 +375,10 @@ def detect_local_models_config(
     first_pool = next(iter(pools.keys()))
     # Only a new recommendation. init_project_files preserves an existing selection.
     coder_pool = next((name for name in ("codex", "orca_host") if name in pools), first_pool)
+    if {"orca_host", "opencode", "codex"} <= pools.keys():
+        # Preserve the cross-family template. A missing subscription binding
+        # is surfaced by readiness checks, never a reason to substitute Codex.
+        coder_pool = "opencode"
     auditor_pool = next((name for name in ("codex", "orca_host", "claude_cli") if name in pools), coder_pool)
     coord_pool = "orca_host" if "orca_host" in pools else ("antigravity" if "antigravity" in pools else auditor_pool)
 

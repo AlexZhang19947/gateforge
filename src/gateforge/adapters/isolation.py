@@ -24,7 +24,8 @@ def clean_env(home: Path) -> dict[str, str]:
     }
 
 
-def sandbox(command: list[str], *, home: Path, work: Path, mode: str, db: Path | None = None) -> list[str]:
+def sandbox(command: list[str], *, home: Path, work: Path, mode: str, db: Path | None = None,
+            login: Path | None = None) -> list[str]:
     """Deny by default. Only the dedicated provider binary needs outbound access."""
     launcher = "/usr/bin/sandbox-exec"
     if sys.platform != "darwin" or not os.access(launcher, os.X_OK):
@@ -53,9 +54,15 @@ def sandbox(command: list[str], *, home: Path, work: Path, mode: str, db: Path |
         rules.append(f"(allow {access} (subpath {path(work)}))")
         for name in (".git", ".opencode", ".env", ".env.local", "opencode.json", "opencode.jsonc"):
             rules.append(f"(deny file-read* file-write* (subpath {path(work / name)}))")
+    if login is not None:
+        if mode not in {"review", "implement"} or db is not None or login.resolve(strict=True) != login:
+            raise IsolationError("Invalid managed login")
+        rules.extend([f"(allow file-read* (literal {path(login)}))",
+                      f"(deny file-write* (subpath {path(login.parent)}))",
+                      f'(deny file-read* file-write* (subpath {path(work / ".codex")}))'])
     if mode == "check":
         rules.extend(["(allow process-fork process-exec)",
-                      f"(allow file-read* (subpath {path(Path(sys.base_prefix))})"
+                      f"(allow file-read* (subpath {path(Path(sys.base_prefix).resolve(strict=True))})"
                       f" (subpath {path(Path(sys.prefix).resolve())}) (subpath {path(Path(sys.executable).parent.resolve())}))"])
     else:
         rules.extend([f"(allow process-exec (literal {path(binary)}))", "(allow network-outbound)"])

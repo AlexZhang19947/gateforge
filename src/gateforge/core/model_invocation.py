@@ -67,6 +67,15 @@ def uncertain(result) -> bool:
     """A local exit/cleanup never contradicts a structured unknown or timeout."""
     if result is None or result.timed_out:
         return True
+    receipt = getattr(result, "cleanup_receipt", None)
+    # In-memory adapters need no process receipt. A native result (including
+    # unparseable CLI output) must prove both parent and group termination.
+    if receipt is not None or getattr(result, "evidence_source", None) != "adapter_metadata":
+        if (not isinstance(receipt, dict) or receipt.get("reaped") is not True
+                or receipt.get("process_group_terminated") is not True
+                or ("final_returncode" in receipt and (type(receipt["final_returncode"]) is not int
+                                                        or receipt["final_returncode"] != result.exit_code))):
+            return True
     reason = str(result.exit_reason or "").strip().lower()
     return (reason in {"unknown", "unknown_external_side_effect", "timeout", "timed_out", "signal",
                        "interrupted", "aborted", "cancelled", "transport_error"}
@@ -142,9 +151,15 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
 def pending_summary(row, run):
     if not row:
         return None
-    uncertain = row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
+    stored = json.loads(row["checkpoint"] or "{}")
+    inputs = stored.get("input", {})
+    legacy = ("origin" not in inputs or row["phase"] == "IMPLEMENT" and "format_version" not in inputs
+              or row["phase"] == "VERIFY" and "ci" not in inputs)
+    uncertain = legacy or stored.get("protected_output") or row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
     return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
             "action": "MANUAL_REQUIRED" if uncertain else "CONTINUE_ORIGINAL",
+            **({"reason": "LEGACY_CHECKPOINT_REQUIRES_MANUAL_REVIEW"} if legacy else {}),
+            **({"reason": "PROTECTED_OUTPUT_REQUIRES_REVIEW"} if stored.get("protected_output") else {}),
             "may_redispatch": False}
 
 
@@ -179,6 +194,11 @@ class Attempt:
             if conn.execute("SELECT 1 FROM model_invocations WHERE run_id=? AND state NOT IN "
                             "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone():
                 raise TransitionError("Another model attempt requires reconciliation")
+            if inputs.get("origin") == "native":
+                history = conn.execute("SELECT checkpoint FROM model_invocations WHERE run_id=?", (rid,))
+                if route.get("rehearsal") or any(
+                        json.loads(item[0]).get("input", {}).get("origin") != "native" for item in history):
+                    raise TransitionError("Cannot dispatch live work for rehearsal or legacy history")
             aid = uuid.uuid4().hex
             now = utc_now_iso()
             conn.execute("INSERT INTO model_invocations(request_id,attempt_id,run_id,owner_epoch,phase,role,"

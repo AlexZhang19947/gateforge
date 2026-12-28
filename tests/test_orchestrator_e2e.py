@@ -76,6 +76,7 @@ class MockCoderAdapter:
             declared_model=model,
             actual_model=model,
             session_id="mock-session-1",
+            cleanup_receipt={"reaped": True, "process_group_terminated": True},
             evidence_source="native_assistant_message",
             native_steps=({"message_id": "msg_1", "provider": "opencode-go",
                            "model": "deepseek-v4.1-flash", "variant": "high", "finish": "stop"},),
@@ -322,7 +323,9 @@ class TestOrchestratorE2E(unittest.TestCase):
                 owner_epoch=run["owner_epoch"],
                 op_type="pr_create",
                 idempotency_key="pr_create:run_resume",
-                request={"branch": "gateforge/run_resume"},
+                request={"repo_id": run["repo_id"], "head_branch": "gateforge/run_resume",
+                         "base_branch": "develop", "head_sha": "a"*40, "base_sha": "b"*40,
+                         "merge_tree_sha": "c"*40, "candidate_id": "fixture"},
                 dispatch_fn=_crash_after_dispatch,
             )
         ops = wal.list_ops("run_resume")
@@ -342,7 +345,7 @@ class TestOrchestratorE2E(unittest.TestCase):
 
         def probe(op: dict[str, Any]) -> ReconcileOutcome:
             seen.append(op)
-            return ReconcileOutcome("CONFIRMED", {"pr_number": 12})
+            return ReconcileOutcome("CONFIRMED", {**op["request"], "pr_number": 12, "state": "open", "merged": False})
 
         post = resume_run_pipeline(run_id="run_resume", state_root=self.state_root, probe_fn=probe)
         self.assertEqual(len(seen), 1)
@@ -351,7 +354,7 @@ class TestOrchestratorE2E(unittest.TestCase):
         self.assertEqual(post["pending_wal"], [])
         self.assertEqual(len(post["reconciled"]), 1)
         self.assertEqual(post["reconciled"][0]["state"], "CONFIRMED")
-        self.assertEqual(post["reconciled"][0]["result"], {"pr_number": 12})
+        self.assertEqual(post["reconciled"][0]["result"]["pr_number"], 12)
         self.assertEqual(post["run_id"], "run_resume")
         self.assertEqual(post["phase"], "SCOUT")
         self.assertEqual(post["status"], "READY")

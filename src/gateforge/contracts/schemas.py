@@ -9,6 +9,7 @@ Core contracts:
 from __future__ import annotations
 
 import hashlib
+import re
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -148,6 +149,16 @@ def validate_task_contract(data: dict[str, Any]) -> dict[str, Any]:
         _require_non_empty_str(ac, "desc")
         _require_enum(ac, "verify_type", VALID_VERIFY_TYPES)
 
+    for key in ("expected_paths", "must_change_paths"):
+        paths = data.get(key, [])
+        if not isinstance(paths, list) or any(
+            not isinstance(path, str) or not path.strip() or "\0" in path
+            or any(part in {"", ".", ".."} for part in path.removesuffix("/").split("/"))
+            for path in paths
+        ):
+            raise ContractValidationError(f"Invalid {key}")
+    if not set(data.get("must_change_paths", [])).issubset(data.get("expected_paths", [])):
+        raise ContractValidationError("Required paths must be included in expected scope")
     issue_refs = data.get("issue_refs", {})
     if not isinstance(issue_refs, dict):
         raise ContractValidationError("issue_refs must be an object")
@@ -185,8 +196,11 @@ def validate_execution_handoff(
     facts = data.get("control_plane_facts")
     if not isinstance(facts, dict):
         raise ContractValidationError("control_plane_facts must be an object")
-    if not isinstance(facts.get("changed_files"), list):
-        raise ContractValidationError("control_plane_facts.changed_files must be a list")
+    if (not isinstance(facts.get("changed_files"), list) or not facts["changed_files"]
+            or any(not isinstance(f, str) or not f.strip() for f in facts["changed_files"])
+            or data["candidate"]["head_sha"] == data["candidate"]["base_sha"]
+            or data["candidate"]["canonical_diff_sha256"] == canonical_diff_hash("")):
+        raise ContractValidationError("Empty candidate")
     if not isinstance(facts.get("secret_scan_ok"), bool):
         raise ContractValidationError("control_plane_facts.secret_scan_ok must be boolean")
     _require_enum(facts, "verification_mode", VALID_VERIFICATION_MODES)
@@ -196,12 +210,20 @@ def validate_execution_handoff(
         causal = facts.get("causal_repro")
         if not isinstance(causal, dict):
             raise ContractValidationError("bugfix handoff requires control_plane_facts.causal_repro")
-        has_pair = bool(causal.get("base_red_cas_sha256")) and bool(causal.get("head_green_cas_sha256"))
-        has_waiver = isinstance(causal.get("waiver_reason"), str) and bool(causal["waiver_reason"].strip())
-        if not (has_pair or has_waiver):
-            raise ContractValidationError(
-                "bugfix causal_repro requires both base_red_cas_sha256 & head_green_cas_sha256, or an explicit waiver_reason"
-            )
+        if "waiver_reason" in causal:
+            if set(causal) != {"waiver_reason", "actor", "approved_at", "base_sha"}:
+                raise ContractValidationError("Invalid bugfix waiver")
+            for key in causal:
+                _require_non_empty_str(causal, key)
+            if causal["base_sha"] != data["candidate"]["base_sha"]:
+                raise ContractValidationError("Waiver baseline mismatch")
+        else:
+            _require_non_empty_str(causal, "command")
+            for key in ("base_red_cas_sha256", "head_green_cas_sha256"):
+                if not re.fullmatch("[0-9a-f]{64}", _require_non_empty_str(causal, key)):
+                    raise ContractValidationError("Invalid reproduction evidence digest")
+            if causal["base_red_cas_sha256"] == causal["head_green_cas_sha256"]:
+                raise ContractValidationError("Reused reproduction evidence")
 
     claims = data.get("executor_claims")
     if not isinstance(claims, dict):
@@ -261,6 +283,17 @@ def validate_verification_verdict(data: dict[str, Any]) -> dict[str, Any]:
         raise ContractValidationError("oscillation_detected must be boolean")
     decision = _require_enum(data, "tribunal_decision", VALID_TRIBUNAL_DECISIONS)
 
+    if decision == "UPHELD":
+        coverage = data.get("review_coverage")
+        if (triage["status"] != "PASSED" or triage["category"] != "NONE"
+                or not isinstance(coverage, dict)
+                or type(coverage.get("total_files")) is not int
+                or type(coverage.get("reviewed_files")) is not int
+                or coverage["total_files"] <= 0
+                or coverage["total_files"] != coverage["reviewed_files"]
+                or any(f["severity"] == "blocking" or "rebuttal_ruling" in f for f in findings)):
+            raise ContractValidationError("UPHELD requires complete review, no blockers and successful CI")
+
     # UNKNOWN CI triage can never yield UPHELD.
     if triage["category"] == "UNKNOWN" and decision == "UPHELD":
         raise ContractValidationError("ci_triage.category == UNKNOWN cannot produce tribunal_decision == UPHELD")
@@ -294,6 +327,7 @@ def make_task_contract(
     acceptance_criteria: list[dict[str, Any]],
     task_kind: str = "feature",
     expected_paths: list[str] | None = None,
+    must_change_paths: list[str] | None = None,
     shared_domains: list[str] | None = None,
     depends_on: list[str] | None = None,
     issue_refs: dict[str, Any] | None = None,
@@ -319,6 +353,8 @@ def make_task_contract(
         "issue_refs": issue_refs or {"closes": False},
         "api_contract_diff": api_contract_diff,
     }
+    if must_change_paths:
+        doc["must_change_paths"] = must_change_paths
     if decision_evidence is not None:
         doc["decision_evidence"] = decision_evidence
     return validate_task_contract(doc)

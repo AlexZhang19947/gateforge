@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import tempfile
 import shutil
 from typing import Any, Callable
 
 from gateforge.adapters.base import EngineInvocationResult
+from gateforge.adapters.isolation import clean_env
+from gateforge.core.model_invocation import uncertain
 from gateforge.adapters.process_utils import (
     call_runner,
 )
@@ -53,8 +57,15 @@ class OrcaHostAdapter:
     ) -> EngineInvocationResult:
         self._require_available()
 
+        with tempfile.TemporaryDirectory(prefix="gf-orca-") as root:
+            return self._launch(agent_id, model, prompt, workspace, effort, timeout_seconds, clean_env(Path(root)))
+
+    def _launch(self, agent_id, model, prompt, workspace, effort, timeout_seconds, env):
+        binary = self._binary if self._runner is not None else self._which_fn(self._binary)
+        if not binary:
+            raise HostUnavailableError("orca CLI is not available on PATH")
         launch_cmd = [
-            self._binary,
+            binary,
             "agent",
             "launch",
             "--agent",
@@ -75,35 +86,35 @@ class OrcaHostAdapter:
             launch_cmd,
             cwd=workspace,
             timeout_seconds=timeout_seconds,
-            env=None,
+            env=env,
         )
         session_id = _acknowledge(launch)
 
         send = call_runner(
             self._runner,
-            [self._binary, "agent", "send", session_id, prompt, "--json"],
+            [binary, "agent", "send", session_id, prompt, "--json"],
             cwd=workspace,
             timeout_seconds=timeout_seconds,
-            env=None,
+            env=env,
         )
         request_id = _acknowledge(send, session=session_id)
 
         wait_budget = max(1, int(timeout_seconds))
         wait = call_runner(
             self._runner,
-            [self._binary, "agent", "wait", request_id, "--timeout", str(wait_budget), "--json"],
+            [binary, "agent", "wait", request_id, "--timeout", str(wait_budget), "--json"],
             cwd=workspace,
             timeout_seconds=timeout_seconds + 10.0,
-            env=None,
+            env=env,
         )
         _acknowledge(wait, session=session_id, request=request_id)
 
         read = call_runner(
             self._runner,
-            [self._binary, "agent", "read", session_id, "--json"],
+            [binary, "agent", "read", session_id, "--json"],
             cwd=workspace,
             timeout_seconds=timeout_seconds,
-            env=None,
+            env=env,
         )
         try:
             records = _records(read, terminal=True)
@@ -111,6 +122,15 @@ class OrcaHostAdapter:
                 raise ValueError
             result = records[0].get("result", records[0])
             if not isinstance(result, dict) or not any(k in result for k in SESSION_KEYS):
+                raise ValueError
+            _identity([result], REQUEST_KEYS, expected=request_id)
+            answers = [part[k] for part in _metadata(records[0])
+                       for k in ("text", "answer", "stdout", "output") if k in part]
+            answer = result.get("text")
+            if not isinstance(answer, str) or not answer.strip() or answers != [answer]:
+                raise ValueError
+            if any(part.get("model", result.get("model")) != result.get("model")
+                   for part in _metadata(records[0])):
                 raise ValueError
             usage = result.get("usage")
             if isinstance(usage, dict):
@@ -124,13 +144,14 @@ class OrcaHostAdapter:
         return EngineInvocationResult(
             exit_code=read.exit_code,
             evidence_source="orca_read" if actual_model else "unknown",
-            stdout=read.stdout if attributable else "",
+            stdout=answer if attributable else "",
             stderr=read.stderr,
             declared_model=model,
             actual_model=actual_model,
             session_id=session_id,
             usage=usage if isinstance(usage, dict) else None,
             timed_out=read.timed_out,
+            cleanup_receipt=read.cleanup_receipt,
             exit_reason=read.exit_reason if attributable else "unknown",
         )
 
@@ -158,7 +179,7 @@ _ACTIVE = {"running","accepted","created","active","started","queued","in_progre
 
 def _records(response, *, terminal=False):
     from gateforge.core.metering import unique_fields
-    if response.exit_code != 0 or response.timed_out:
+    if response.exit_code != 0 or uncertain(response):
         raise ValueError
     data = json.loads(response.stdout, object_pairs_hook=unique_fields)
     rows = data if isinstance(data, list) else [data]
@@ -178,7 +199,7 @@ def _records(response, *, terminal=False):
 def _identity(rows, keys, *, expected=None):
     ids = [part[k] for row in rows for part in _metadata(row) for k in keys if k in part]
     if expected is not None:
-        if any(item != expected for item in ids):
+        if (keys == REQUEST_KEYS and not ids) or any(item != expected for item in ids):
             raise ValueError
         return expected
     if not ids and len(rows) == 1 and "result" not in rows[0]:
@@ -197,6 +218,8 @@ def _acknowledge(response, *, session=None, request=None):
             return sid
         rid = _identity(rows, REQUEST_KEYS, expected=request)
         if request is not None:
+            if len(rows) != 1:
+                raise ValueError
             states = [str(part[k]).lower() for row in rows for part in _metadata(row)
                       for k in ("state","status") if k in part]
             if not states or any(s not in _DONE for s in states):

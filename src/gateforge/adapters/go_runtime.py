@@ -1,6 +1,7 @@
 """Dedicated OpenCode 2.x service, metadata-only preflight and bound invocation."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -12,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from gateforge.adapters.isolation import clean_env, sandbox
+from gateforge.adapters.isolation import IsolationError, clean_env, sandbox
 from gateforge.adapters.opencode_cli import GO_TITLE, OpenCodeCliAdapter
 from gateforge.adapters.process_utils import run_in_process_group
 from gateforge.core.metering import HOOK_DENIALS
@@ -33,6 +34,28 @@ def reference(identifier):
     return hashlib.sha256(identifier.encode()).hexdigest()
 
 
+def zero_budget(current, now):
+    """2.6.7 returns the active member's budgets. A rule is not a settlement receipt."""
+    rows = current.get("budgets")
+    require(isinstance(rows, list), "ZERO_BUDGET_UNVERIFIED")
+    seen = set()
+    eligible = []
+    for row in rows:
+        require(isinstance(row, dict), "ZERO_BUDGET_UNVERIFIED")
+        key = row.get("id")
+        require(isinstance(key, str) and key.strip() and key not in seen, "ZERO_BUDGET_UNVERIFIED")
+        seen.add(key)
+        if (row.get("coverage") == "all" and row.get("per") == "set"
+                and row.get("scope") == "each" and row.get("shared") is False
+                and type(row.get("limit")) in (float, int) and row["limit"] == 0
+                and row.get("models") == [] and row.get("vendors") == []
+                and row.get("picked") is False and "inputPriceAtLeast" not in row
+                and type(row.get("resetsAt")) is int and row["resetsAt"] > now * 1000):
+            eligible.append(reference(key))
+    require(eligible, "ZERO_BUDGET_UNVERIFIED")
+    return sorted(eligible)[0]
+
+
 def _access(slot, auth, usage, attestation, now):
     """Project only identifiers' hashes and bounded counters. Never echo provider output."""
     policy = slot["subscription_policy"]
@@ -45,7 +68,7 @@ def _access(slot, auth, usage, attestation, now):
     workspace = reference((current.get("workspace") or {}).get("id"))
     require(workspace == policy["workspace_ref"], "WORKSPACE_MISMATCH")
     go = current.get("go")
-    require(isinstance(go, dict) and go.get("active", True) is True, "GO_UNAVAILABLE")
+    require(isinstance(go, dict) and go.get("active") is True, "GO_UNAVAILABLE")
     windows = {}
     for name in ("rolling", "weekly", "monthly"):
         window = go.get(name) or {}
@@ -60,9 +83,14 @@ def _access(slot, auth, usage, attestation, now):
             and attestation.get("use_balance") is False, "BILLING_UNVERIFIED")
     for settings in (current, go):
         for key in ("useBalance", "allowPaidFallback", "autoPurchase"):
-            require(settings.get(key, False) is False, "PAID_FALLBACK_ENABLED")
+            require(key in settings, "BILLING_UNVERIFIED")
+            require(settings[key] is False, "PAID_FALLBACK_ENABLED")
+    budget = zero_budget(current, now)
+    reset = next(b["resetsAt"] for b in current["budgets"] if reference(b["id"]) == budget)
     return {"account_ref": account, "workspace_ref": workspace, "used_pct": windows,
-            "billing_source": "operator_attestation", "checked_at": start, "expires_at": end}
+            "zero_budget_ref": budget, "budget_reset_ms": reset,
+            "billing_source": "provider_controls_and_attestation", "settlement": "UNKNOWN",
+            "checked_at": start, "expires_at": end}
 
 
 def evaluate(slot, auth, usage, catalog, attestation, now):
@@ -107,7 +135,16 @@ export default {
       process.exit(76)
     }
     const probe = process.env.GF_MODE === 'probe'
-    let count = 0, requests = 0, transfers = 0, approved = false, session
+    let count = 0, requests = 0, transfers = 0, approved = false, session, message
+    const operation = process.env.GF_OPERATION
+    const observed = new Set()
+    const mark = (path, action, step) => {
+      if (!/^[a-f0-9]{64}$/.test(operation) || !/^ses_[A-Za-z0-9_-]+$/.test(session)
+          || typeof message !== 'string' || !message.trim()) deny()
+      const body = JSON.stringify([operation, session, step, message, action])
+      writeFileSync(path, body, {mode: 0o600, flag: 'wx'})
+    }
+    const limit = probe ? 1 : Number(process.env.GF_REQUEST_LIMIT)
     await ctx.session.hook('retry', () => deny('RETRY_DENIED'))
     await ctx.session.hook('title', e => { e.result = 'GateForge' })
     await ctx.session.hook('compaction', () => deny('AUXILIARY_REQUEST_DENIED'))
@@ -121,16 +158,25 @@ export default {
         const current = JSON.parse(execFileSync(process.execPath,
           ['api','experimental.usage.limits','--standalone','--log-level','none'], {
             timeout: 12000, maxBuffer: 65536, stdio: ['ignore','pipe','ignore'],
-            env: {...env, GF_CATALOG: '', GF_PRIMARY: '', GF_HTTP: ''}
+            env: {...env, GF_CATALOG: '', GF_PRIMARY: '', GF_HTTP: '', GF_OPERATION: '',
+                  GF_SESSIONS: '', GF_SESSIONS_HASH: ''}
           })).data
         if (connections.length !== 1 || connections[0].type !== 'credential' ||
             connections[0].method !== 'oauth' ||
             sha(connections[0].credentialID || connections[0].id) !== env.GF_ACCOUNT) deny('ACCOUNT_MISMATCH')
         if (sha(current.workspace.id) !== env.GF_WORKSPACE) deny('WORKSPACE_MISMATCH')
-        if (!current.go || ('active' in current.go && current.go.active !== true)) deny('GO_UNAVAILABLE')
+        if (current.go?.active !== true) deny('GO_UNAVAILABLE')
+        const budgets = current.budgets
+        if (!Array.isArray(budgets) || new Set(budgets.map(b => b.id)).size !== budgets.length ||
+            !budgets.every(b => typeof b.id === 'string' && b.id.trim()) ||
+            !budgets.some(b => b.coverage === 'all' && b.per === 'set' && b.scope === 'each' &&
+              b.shared === false && b.limit === 0 && b.picked === false && !('inputPriceAtLeast' in b) &&
+              Array.isArray(b.models) && b.models.length === 0 && Array.isArray(b.vendors) && !b.vendors.length &&
+              Number.isSafeInteger(b.resetsAt) && b.resetsAt > Date.now() && b.resetsAt === Number(env.GF_RESET) &&
+              sha(b.id) === env.GF_BUDGET)) deny('ZERO_BUDGET_UNVERIFIED')
         for (const settings of [current,current.go]) {
           for (const key of ['useBalance','allowPaidFallback','autoPurchase'])
-            if (key in settings && settings[key] !== false) deny('PAID_FALLBACK_ENABLED')
+            if (settings[key] !== false) deny('BILLING_UNVERIFIED')
         }
         for (const key of ['rolling','weekly','monthly']) {
           const w = current.go[key]
@@ -148,26 +194,35 @@ export default {
         if (e.kind === 'title') deny('TITLE_REQUEST_DENIED')
         if (e.kind !== 'primary') deny('AUXILIARY_REQUEST_DENIED')
         if (!dispatch || !primary(e) || !session || session !== e.sessionID ||
-            (probe && ++requests !== 1)) deny('PRIMARY_REQUEST_DENIED')
+            !Number.isSafeInteger(limit) || limit < 1 || ++requests > limit ||
+            requests !== count || transfers !== requests - 1) deny('PRIMARY_REQUEST_DENIED')
+        if (observed.has(e.messageID)) deny('PRIMARY_REQUEST_DENIED')
+        observed.add(e.messageID)
+        const prior = readFileSync(env.GF_SESSIONS)
+        if (sha(prior) !== env.GF_SESSIONS_HASH || JSON.parse(prior).includes(sha(session)))
+          deny('PRIMARY_REQUEST_DENIED')
         await check()
-        writeFileSync(env.GF_PRIMARY, 'primary', {mode: 0o600, flag: env.GF_MODE === 'probe' ? 'wx' : 'w'})
+        const marker = requests === 1 ? env.GF_PRIMARY : env.GF_PRIMARY + '.' + requests
+        message = e.messageID
+        mark(marker, 'primary', requests)
         approved = true
       } catch { deny() }
     })
     await ctx.session.hook('http.request', async e => {
       try {
-        if (!dispatch || !approved || !primary(e) || session !== e.sessionID) deny('HTTP_REQUEST_DENIED')
-        if (probe) {
-          if (++transfers !== 1) deny('HTTP_REQUEST_DENIED')
-          await check()
-          writeFileSync(process.env.GF_HTTP, 'http', {mode: 0o600, flag: 'wx'})
-        }
+        if (!dispatch || !approved || !primary(e) || session !== e.sessionID ||
+            message !== e.messageID) deny('HTTP_REQUEST_DENIED')
+        approved = false
+        await check()
+        if (++transfers !== requests) deny('HTTP_REQUEST_DENIED')
+        const marker = transfers === 1 ? process.env.GF_HTTP : process.env.GF_HTTP + '.' + transfers
+        mark(marker, 'http', transfers)
       } catch { deny() }
     })
     await ctx.session.hook('context', e => {
       if (!dispatch || !e.sessionID || (session && session !== e.sessionID)) deny('CONTEXT_DENIED')
+      if (++count > limit || count !== transfers + 1) deny('CONTEXT_DENIED')
       if (probe) {
-        if (++count > 1) deny('CONTEXT_DENIED')
         e.system.length = 0
         e.options.maxTokens = 128
       }
@@ -206,11 +261,64 @@ def require_host_custody():
     raise RoutingPolicyError("GO_HOST_CUSTODY_UNAVAILABLE")
 
 
+def _native_inventory(path):
+    """Read only session ownership and message counts, never message bodies."""
+    from gateforge.core.snapshot import snapshot
+    from gateforge.core.native_snapshot import NATIVE_TABLES
+    with snapshot(path, NATIVE_TABLES, private=True) as db:
+        sessions = {}
+        for (sid,) in db.execute("SELECT id FROM session_v2"):
+            require(isinstance(sid, str) and sid and sid not in sessions, "RUNTIME_DRIFT")
+            sessions[sid] = {}
+        for sid, kind, count in db.execute(
+                "SELECT session_id,type,count(type) FROM session_message GROUP BY session_id,type"):
+            require(sid in sessions and kind and count > 0, "RUNTIME_DRIFT")
+            sessions[sid][kind] = count
+        return sessions
+
+
 def require_route_custody(run, role):
     slot = (run.get("routing_snapshot") or {}).get("frozen_slots", {}).get(role) or {}
     if (slot.get("subscription_policy") is not None or slot.get("provider_id") == "opencode-go"
             or str(slot.get("model", "")).startswith("opencode-go/")):
         require_host_custody()
+
+
+@contextmanager
+def native_reservation(root, workspace, runtime):
+    """Local exclusion only. Host custody and durable dispatch claims remain mandatory."""
+    if os.name != "posix":
+        raise IsolationError("UNSUPPORTED: native reservations require POSIX")
+    import fcntl
+    import stat
+    import sys
+    root = root.absolute()
+    if sys.platform == "darwin" and root.parts[1:2] in (("tmp",), ("var",)):
+        root = Path("/private", *root.parts[1:])
+    require(root.resolve() == root, "UNSAFE_RESERVATION_DIRECTORY")
+    directory = root / "native-locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(directory.resolve() == directory.absolute() and directory.stat().st_uid == os.getuid()
+            and not directory.stat().st_mode & 0o077, "UNSAFE_RESERVATION_DIRECTORY")
+    with ExitStack() as stack:
+        for kind, value in (("workspace", workspace), ("runtime", runtime)):
+            path = directory / (digest([kind, value]) + ".lock")
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                    and not info.st_mode & 0o077, "INVALID_RESERVATION")
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RoutingPolicyError("GO_CONCURRENCY_LIMIT") from None
+                    time.sleep(0.02)
+            require(os.path.samestat(info, path.lstat()), "RESERVATION_CHANGED")
+        yield
 
 
 class GoRuntime:
@@ -260,7 +368,8 @@ class GoRuntime:
                 _private(path)
         _private(self.approval)
         raw = self.approval.read_bytes()
-        proof = json.loads(raw)
+        from gateforge.core.metering import unique_fields
+        proof = json.loads(raw, object_pairs_hook=unique_fields)
         require(proof.get("project_id") == self.project, "PROJECT_BINDING_REQUIRED")
         path = shutil.which("opencode")
         require(path, "OPENCODE_UNAVAILABLE")
@@ -307,6 +416,11 @@ class GoRuntime:
         config = {"enabled_providers": ["opencode-go"], "permissions": rules, "plugins": [str(plugin)],
                   "share": "disabled", "snapshot": False, "autoupdate": False, "mcp": {}}
         env = clean_env(home)
+        if self.mode != "probe":
+            _, proof, _, _ = self._binding()
+            limit = proof.get("max_model_requests")
+            require(type(limit) is int and 1 <= limit <= 128, "REQUEST_LIMIT_REQUIRED")
+            env["GF_REQUEST_LIMIT"] = str(limit)
         env.update(OPENCODE_DB=str(self.db), OPENCODE_CONFIG_DIR=str(home / "config"),
                    OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_DISABLE_AUTOUPDATE="true",
                    OPENCODE_DISABLE_PROJECT_CONFIG="true", OPENCODE_DISABLE_CLAUDE_CODE="true",
@@ -325,15 +439,27 @@ class GoRuntime:
                 and (home / "guard" / "index.js").read_text() == _PLUGIN, "NATIVE_CONTEXT_REQUIRED")
         executable, proof, _, proof_hash = self._binding()
         require(args[0] == str(executable), "UNAPPROVED_EXECUTABLE")
-        dynamic = {"GF_EXPIRY", "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
+        dynamic = {"GF_OPERATION", "GF_SESSIONS", "GF_SESSIONS_HASH", "GF_BUDGET", "GF_RESET", "GF_EXPIRY",
+                   "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
                    "GF_MIN_REMAINING", "GF_PRIMARY", "GF_HTTP", "GF_CATALOG"}
         require({k: v for k, v in env.items() if k not in dynamic} == base, "NATIVE_CONTEXT_REQUIRED")
         metadata = (["auth", "list", "--format", "json"], ["api", "experimental.usage.limits"], ["models"])
         tail = ["--standalone", "--log-level", "none"]
         prompt = None
         if args[1] == "run":
+            require(env.get("GF_BUDGET") == self.report.get("zero_budget_ref") and env.get("GF_BUDGET")
+                    and env.get("GF_RESET") == str(self.report["budget_reset_ms"]),
+                    "ZERO_BUDGET_UNVERIFIED")
             require(active_dispatch() is not None and self.identity and env.get("GF_PRIMARY")
                     and env.get("GF_HTTP") and not env.get("GF_CATALOG"), "GO_DISPATCH_NOT_BOUND")
+            owner = active_dispatch()
+            nonce = Path(env["GF_PRIMARY"]).name.removeprefix("primary-")
+            require(re.fullmatch("[a-f0-9]{32}", nonce)
+                    and env["GF_PRIMARY"] == str(home / ("primary-" + nonce))
+                    and env["GF_HTTP"] == str(home / ("http-" + nonce))
+                    and env.get("GF_SESSIONS") == str(home / ("sessions-" + nonce))
+                    and env.get("GF_OPERATION") == digest([owner.request_id, owner.attempt_id, self.identity, nonce]),
+                    "GO_DISPATCH_NOT_BOUND")
             require(env.get("GF_PROOF_HASH") == proof_hash and time.time() < proof["expires_at"],
                     "RUNTIME_DRIFT")
             expected = OpenCodeCliAdapter(binary=args[0]).build_command(
@@ -349,7 +475,8 @@ class GoRuntime:
             require((args[-3:] == tail and args[1:-3] in metadata)
                     or (lookup and active_dispatch() is not None), "INVALID_INVOCATION")
         require_quiescent_native(self.db)
-        cmd = sandbox(args, home=home, work=cwd, mode=self.mode, db=self.db)
+        mode = self.mode if args[1] == "run" else "metadata"
+        cmd = sandbox(args, home=home, work=cwd, mode=mode, db=self.db)
         self._guard()
         return run_in_process_group(cmd, cwd=str(cwd), env=env, timeout_seconds=timeout, input_text=prompt)
 
@@ -363,8 +490,16 @@ class GoRuntime:
             model = f"opencode-go/{self.slot['model_id']}#{self.slot['effort']}"
             require(args[1:-1] == ["run", "--standalone", "--format", "json", "--model", model,
                                    "--title", GO_TITLE, "--"], "FIXED_TITLE_REQUIRED")
-            require(active_dispatch() is not None, "GO_DISPATCH_NOT_BOUND")
-            env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http)}
+            owner = active_dispatch()
+            require(owner is not None, "GO_DISPATCH_NOT_BOUND")
+            self._guard()
+            operation = digest([owner.request_id, owner.attempt_id, self.identity, nonce])
+            sessions = home / ("sessions-" + nonce)
+            prior = json.dumps(sorted(reference(sid) for sid in _native_inventory(self.db))).encode()
+            sessions.touch(mode=0o600, exist_ok=False)
+            sessions.write_bytes(prior)
+            env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http), "GF_OPERATION": operation,
+                   "GF_SESSIONS": str(sessions), "GF_SESSIONS_HASH": hashlib.sha256(prior).hexdigest()}
         else:
             require(not env.get("GF_PRIMARY") and not env.get("GF_HTTP"), "METADATA_SCOPE_CONFLICT")
         self._guard()
@@ -395,10 +530,29 @@ class GoRuntime:
             markers = [(primary, "PRIMARY_HOOK_UNVERIFIED")]
             if self.mode == "probe":
                 markers.insert(0, (primary.with_suffix(".context"), "CONTEXT_UNVERIFIED"))
-                markers.append((http, "HTTP_HOOK_UNVERIFIED"))
+            markers.append((http, "HTTP_HOOK_UNVERIFIED"))
+            if self.mode != "probe" and result.exit_code == 0:
+                steps = observed_events(result.stdout).get("step_start", 0)
+                require(1 <= steps <= int(env["GF_REQUEST_LIMIT"]), "PRIMARY_REQUEST_DENIED")
+                for number in range(2, steps + 1):
+                    markers.extend([(primary.with_suffix(f".{number}"), "PRIMARY_HOOK_UNVERIFIED"),
+                                    (http.with_suffix(f".{number}"), "HTTP_HOOK_UNVERIFIED")])
+                require(not primary.with_suffix(f".{steps + 1}").exists()
+                        and not http.with_suffix(f".{steps + 1}").exists(), "HTTP_REQUEST_DENIED")
             for marker, reason in markers:
                 require(marker.is_file(), reason)
                 _private(marker)
+            if result.exit_code == 0 and not result.timed_out:
+                from gateforge.adapters.opencode_runtime import parse_stream
+                session, messages, _ = parse_stream(result.stdout)
+                require(self.mode != "probe" or len(messages) == 1, "PRIMARY_REQUEST_DENIED")
+                for step, mid in enumerate(messages, 1):
+                    for path, action, reason in ((primary, "primary", "PRIMARY_HOOK_UNVERIFIED"),
+                                                 (http, "http", "HTTP_HOOK_UNVERIFIED")):
+                        marker = path if step == 1 else path.with_suffix(f".{step}")
+                        expected = json.dumps([operation, session, step, mid, action],
+                                              ensure_ascii=False, separators=(",", ":")).encode()
+                        require(marker.stat().st_size == len(expected) and marker.read_bytes() == expected, reason)
         return result
 
     def _inspect(self, home, env, work):
@@ -406,10 +560,17 @@ class GoRuntime:
         def metadata(*args):
             raw = self._checked([str(binary), *args, "--standalone", "--log-level", "none"], home, env, work, 20)
             require(not raw.timed_out and raw.exit_code == 0, "METADATA_UNAVAILABLE")
-            return json.loads(raw.stdout)
+            from gateforge.core.metering import unique_fields
+            return json.loads(raw.stdout, object_pairs_hook=unique_fields)
         auth = metadata("auth", "list", "--format", "json")
         usage = metadata("api", "experimental.usage.limits")
-        _access(self.slot, auth, usage, proof, time.time())
+        access = _access(self.slot, auth, usage, proof, time.time())
+        budget = access["zero_budget_ref"]
+        reset = access["budget_reset_ms"]
+        require(self.report.get("zero_budget_ref", budget) == budget
+                and self.report.get("budget_reset_ms", reset) == reset, "ZERO_BUDGET_UNVERIFIED")
+        env["GF_BUDGET"] = budget
+        env["GF_RESET"] = str(reset)
         policy = self.slot["subscription_policy"]
         env.update(GF_EXPIRY=str(proof["expires_at"]), GF_PROOF=str(self.approval), GF_PROOF_HASH=proof_hash,
                    GF_ACCOUNT=policy["account_ref"], GF_WORKSPACE=policy["workspace_ref"],
@@ -430,10 +591,21 @@ class GoRuntime:
         self.report = {**report, "binding": binding, "service": "standalone", "mode": self.mode}
         return str(binary)
 
+    @contextmanager
+    def _reservation(self):
+        self._guard()
+        policy = self.slot["subscription_policy"]
+        # A rejected static snapshot must not even create a new lock directory.
+        self._binding()
+        require_quiescent_native(self.db)
+        with native_reservation(self.state_root, policy["workspace_ref"], policy["runtime_id"]):
+            self._guard()
+            yield
+
     def preflight(self):
         self._guard()
         try:
-            with tempfile.TemporaryDirectory(prefix="gf-runtime-") as root:
+            with self._reservation(), tempfile.TemporaryDirectory(prefix="gf-runtime-") as root:
                 home = Path(root).resolve()
                 self._inspect(home, self._environment(home, home), home)
             return self.report
@@ -448,7 +620,7 @@ class GoRuntime:
         require(active_dispatch() is not None, "GO_DISPATCH_NOT_BOUND")
         require(self.identity and model == self.slot["model"] and effort == self.slot["effort"]
                 and read_only == (self.mode == "review"), "RUNTIME_NOT_BOUND")
-        with tempfile.TemporaryDirectory(prefix="gf-call-") as root:
+        with self._reservation(), tempfile.TemporaryDirectory(prefix="gf-call-") as root:
             home = Path(root).resolve()
             work = home if self.mode == "probe" else Path(cwd).resolve(strict=True)
             if work != home:
@@ -460,6 +632,7 @@ class GoRuntime:
             binary = self._inspect(home, env, work)
             before = self.report.pop("used_pct")
             self.report["before_pct"] = before
+            inventory = _native_inventory(self.db)
             def guarded(args, *, timeout_seconds, **kwargs):
                 current, proof, _, proof_hash = self._binding()
                 require(str(current) == binary and time.time() < proof["expires_at"]
@@ -467,6 +640,12 @@ class GoRuntime:
                 raw = self._checked(args, home, env, work, timeout_seconds)
                 if not raw.timed_out and raw.exit_code == 0:
                     self._verify_native(args, raw.stdout)
+                    if args[1] == "run":
+                        from gateforge.adapters.opencode_runtime import parse_stream
+                        session, messages, _ = parse_stream(raw.stdout)
+                        require(session not in inventory, "RUNTIME_DRIFT")
+                        inventory[session] = {"user": 1, "assistant": len(messages)}
+                    require(_native_inventory(self.db) == inventory, "RUNTIME_DRIFT")
                 return replace(raw, stderr="")
             protocol = OpenCodeCliAdapter(binary=binary).protocol(
                 prompt=prompt, model=model, effort=effort, timeout_seconds=timeout_seconds)

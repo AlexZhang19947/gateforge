@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from gateforge.core.metering import event_counts, projection
+from gateforge.core.model_invocation import uncertain
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.opencode_runtime import selector, validate_steps
 
@@ -56,8 +57,14 @@ def verify_invocation(slot: dict[str, Any], result: EngineInvocationResult, *, r
     }
     if result.evidence_source not in sources[adapter]:
         status = "UNVERIFIED"
+    receipt = result.cleanup_receipt
+    incomplete = uncertain(result)
+    if incomplete:
+        status = "UNVERIFIED"
     return {
-        "completed": result.exit_code == 0 and not result.timed_out,
+        "completed": result.exit_code == 0 and not incomplete,
+        "cleanup_receipt": ({key: receipt.get(key) is True for key in ("reaped", "process_group_terminated")}
+                            if isinstance(receipt, dict) else None),
         "slot": role, "declared_model": model, "requested_variant": effort,
         "actual_model": result.actual_model, "session_id": result.session_id,
         "observed_events": event_counts(result.observed_events), "meter": projection(result),

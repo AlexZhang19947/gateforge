@@ -43,6 +43,7 @@ from gateforge.routing.config import (
     load_project_profile,
     resolve_crossproof_policy,
 )
+from gateforge.routing.obligations import high_risk_scope, require_assignment_policy
 from gateforge.routing.policy import build_frozen_routing_snapshot
 from gateforge.routing.quota import QuotaManager
 
@@ -61,6 +62,8 @@ def compute_dry_run_plan(
     repo_root: Path | None = None,
     github_client: Any = None,
     state_root: Path | None = None,
+    minimum_track: str | None = None,
+    assignment: dict | None = None,
 ) -> dict[str, Any]:
     """Plan locally, with an optional guarded read of issue ownership."""
     models_cfg = load_models_config(config_root=config_root)
@@ -79,12 +82,24 @@ def compute_dry_run_plan(
         expected_paths=expected_paths or [],
         high_risk_paths=profile.get("high_risk_paths", []),
     )
+    if minimum_track:
+        track = max((track, minimum_track), key=("fast", "standard", "heavy").index)
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
+    from gateforge.routing.readiness import route_readiness
+    readiness = route_readiness(routing, profile, tier, risk, heavy=track == "heavy")
+    if assignment is not None:
+        import shutil
+        selected = require_assignment_policy(assignment, profile, heavy=track == "heavy")
+        if selected["verifier"] == "crossproof" or (selected["verifier"] == "auto" and shutil.which(selected["bin"])):
+            if "CROSSPROOF_ISOLATION_REQUIRED" not in readiness["blockers"]:
+                readiness["blockers"].append("CROSSPROOF_ISOLATION_REQUIRED")
+            readiness["status"] = "BLOCKED"
     staging_applicable = len(profile.get("environments", [])) > 0
     resolved_base_branch = str(repo_cfg.get("default_base_branch") or "main")
     release_topology = profile.get("release_topology", {})
     plan: dict[str, Any] = {
         "dry_run": True,
+        "delivery_readiness": readiness,
         "side_effects": "none",
         "project_id": project_id,
         "repo_id": repo_cfg["repo_id"],
@@ -102,7 +117,7 @@ def compute_dry_run_plan(
     if gh_issue is not None:
         plan["gh_issue"] = gh_issue
         gh_enabled = bool((profile.get("integrations") or {}).get("github", {}).get("enabled", False))
-        if gh_enabled:
+        if gh_enabled and not readiness["blockers"]:
             plan["issue_claim_check"] = check_issue_claim_status(
                 repo_id=repo_cfg["repo_id"],
                 issue_number=gh_issue,
@@ -233,11 +248,22 @@ def _build_pr_dispatch_fn(
         if not expected or client.branch_sha(owner, repo, branch) != expected:
             raise RuntimeError("Remote head differs from verified candidate")
 
+        require_current()
+        if not request.get("base_sha") or client.branch_sha(owner, repo, base) != request["base_sha"]:
+            raise RuntimeError("Remote base differs from verified candidate")
+
         def validate_pr(pr):
-            if (pr.get("state") != "open" or pr.get("head", {}).get("sha") != expected
-                    or pr.get("base", {}).get("ref") != base):
-                raise RuntimeError("PR head, base or state drift")
-            return pr
+            from gateforge.core.wal import pr_number
+            require_current()
+            if (pr.get("state") != "open" or pr.get("merged", False) is not False
+                    or pr.get("merged_at") is not None or pr.get("closed_at") is not None):
+                raise RuntimeError("PR is not open")
+            for side, branch_name in (("head", branch), ("base", base)):
+                ref = pr.get(side) or {}
+                if (ref.get("sha") != request[side + "_sha"] or ref.get("ref") != branch_name
+                        or (ref.get("repo") or {}).get("full_name") != slug):
+                    raise RuntimeError("PR repository, head or base drift")
+            return {**request, "pr_number": pr_number(pr), "state": "open", "merged": False, "url": pr.get("html_url")}
 
         require_current()
         existing = client.find_pr_by_head(owner, repo, branch)
@@ -309,6 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Initialize without overwriting models.json. Live OpenCode is blocked in this build.")
     p_init.add_argument("--project", required=True)
+    p_init.add_argument("--original-route", action="store_true",
+                        help="Use the bundled Orca/Go/Codex template for NEW configurations only")
 
     invocation = sub.add_parser("invocation", help="Read invocation evidence offline")
     operations = invocation.add_subparsers(dest="operation", required=True)
@@ -339,9 +367,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Plan or start a delivery run")
     p_run.add_argument("--project", required=True)
-    p_run.add_argument("--goal", required=True)
-    p_run.add_argument("--tier", default="M", choices=["S", "M", "L"])
-    p_run.add_argument("--risk", default="normal", choices=["normal", "high"])
+    assignment = p_run.add_mutually_exclusive_group(required=True)
+    assignment.add_argument("--goal")
+    assignment.add_argument("--contract", type=Path, help="One promoted task_contract.v1 JSON object or single-item array")
+    p_run.add_argument("--tier", default=None, choices=["S", "M", "L"])
+    p_run.add_argument("--risk", default=None, choices=["normal", "high"])
     p_run.add_argument("--repo", default=None)
     p_run.add_argument("--gh-issue", type=int, default=None, help="Linked GitHub issue number for pre-check and WAL claim/linkback")
     p_run.add_argument(
@@ -352,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--task-kind",
-        default="feature",
+        default=None,
         choices=["feature", "bugfix", "refactor", "chore", "hotfix"],
     )
     run_mode = p_run.add_mutually_exclusive_group()
@@ -401,6 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_discuss.add_argument("--risk", default="normal", choices=["normal", "high"])
     p_discuss.add_argument("--must", action="append", default=[], help="Hard MUST requirement for verifier (repeatable)")
     p_discuss.add_argument("--forbid", action="append", default=[], help="Hard FORBID boundary for verifier (repeatable)")
+    p_discuss.add_argument("--must-change", action="append", default=[], help="Required changed file or directory ending in /")
     p_discuss.add_argument("--anchor", action="append", default=[], help="Workspace path anchor for verifier (repeatable)")
     p_discuss.add_argument("--repo-path", type=Path, default=None, help="Optional read-only repository path for verifier")
     p_discuss.add_argument("--crossproof-bin", default=None, help="Path or name of crossproof executable (default: profile or 'crossproof')")
@@ -410,6 +441,10 @@ def build_parser() -> argparse.ArgumentParser:
         "drive",
         help="Continuously drive an existing run across local and external phases up to --until (halts before human Done)",
     )
+    for command_parser in (p_run, p_drive):
+        repro = command_parser.add_mutually_exclusive_group()
+        repro.add_argument("--repro-command", help="Sandboxed bugfix check, exit 1 on base and 0 on head")
+        repro.add_argument("--waiver-reason", help="Explicit audited bugfix reproduction waiver")
     p_drive.add_argument("run_id")
     p_drive.add_argument(
         "--until",
@@ -424,6 +459,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Observed CI command exit code for VERIFY triage (required when driving through VERIFY)",
     )
+    p_drive.add_argument("--approve-rework", metavar="VERDICT_ID", help="Approve rework for one exact verdict")
+    p_drive.add_argument("--ci-evidence", type=json.loads, help="Candidate-bound CI observation (JSON)")
     p_drive.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
     p_drive.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_drive.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS, help="Safety cap on drive loop steps")
@@ -446,8 +483,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_promote = sub.add_parser("promote", help="Promote approved RFC items into task_contract.v1 JSON")
     p_promote.add_argument("rfc_id")
+    p_promote.add_argument("--approve-draft", action="store_true", help="Explicitly accept a local draft for planning only")
     p_promote.add_argument("--project", required=True)
     p_promote.add_argument("--repo", required=True)
+    p_promote.add_argument("--gh-issue", type=int)
+    p_promote.add_argument("--linear-id")
+    p_promote.add_argument("--closes-issue", action="store_true")
 
     p_verify = sub.add_parser("verify", help="Run the independent VERIFY reviewer loop for a run")
     p_verify.add_argument("run_id")
@@ -458,6 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Observed CI command exit code for triage (required for live verify; no optimistic default)",
     )
+    p_verify.add_argument("--ci-evidence", type=json.loads, help="Candidate-bound CI observation (JSON)")
     p_verify.add_argument("--ci-log-text", default="", help="CI log text for failure triage")
     p_verify.add_argument("--ci-log-file", type=Path, default=None, help="Read CI log text from file")
     p_verify.add_argument(
@@ -508,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
     from gateforge.core.fsm import TransitionError
     try:
         return _main(argv)
-    except (RoutingPolicyError, IsolationError, TransitionError) as exc:
+    except (RoutingPolicyError, IsolationError, TransitionError, ConfigError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
         return 1
 
@@ -525,9 +567,12 @@ def _main(argv: list[str] | None = None) -> int:
         check_unscoped_launch(args.state_root or default_state_root())
 
     if args.command == "init":
-        examples_dir = Path(__file__).resolve().parents[2] / "profiles.example"
+        from importlib.resources import files
+        examples_dir = files("gateforge").joinpath("templates")
         fallback_models = json.loads((examples_dir / "models.example.json").read_text(encoding="utf-8"))
         models_tpl, detected_tools = detect_local_models_config(fallback_template=fallback_models)
+        if args.original_route:
+            models_tpl = fallback_models
         prof_tpl = json.loads((examples_dir / "open-source-lib.json").read_text(encoding="utf-8"))
         prof_tpl["allowed_providers"] = sorted(
             {str(p.get("provider")) for p in models_tpl.get("pools", {}).values() if p.get("provider")}
@@ -598,10 +643,44 @@ def _main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "run":
+        contract = None
+        if args.contract:
+            from gateforge.contracts.schemas import validate_task_contract
+            from gateforge.core.metering import unique_fields
+            from gateforge.ops.orchestrator import validate_assignment
+            if args.tier or args.risk or args.task_kind:
+                raise ValueError("Task metadata cannot override a promoted contract")
+            if args.contract.is_symlink() or not args.contract.is_file() or args.contract.stat().st_size > 1048576:
+                raise ValueError("Invalid contract input")
+            raw = json.loads(args.contract.read_bytes(), object_pairs_hook=unique_fields)
+            if isinstance(raw, list) and len(raw) == 1:
+                raw = raw[0]
+            contract = validate_task_contract(raw)
+            profile = load_project_profile(args.project, config_root=config_root)
+            repos = profile["repos"]
+            repo_key = args.repo or next(iter(repos), None)
+            validate_assignment(contract, args.project, repos.get(repo_key, {}).get("repo_id"))
+            from gateforge.ops.discuss import require_approved_assignment
+            require_approved_assignment(contract, args.state_root or default_state_root())
+            if args.gh_issue is not None and args.gh_issue != contract["issue_refs"].get("github_issue"):
+                raise ValueError("GitHub issue differs from approved contract")
+            args.goal = contract["objective"]
+            args.tier, args.risk = contract["tier"], contract["risk"]
+            args.task_kind = contract["task_kind"]
+        args.tier = args.tier or "M"
+        args.risk = args.risk or "normal"
+        args.task_kind = args.task_kind or "feature"
+        from gateforge.verification.pre_handoff import check_repro_options
+        repro = {"command": args.repro_command} if args.repro_command is not None else None
+        check_repro_options(args.task_kind, repro, args.waiver_reason)
+        paths = contract.get("expected_paths", []) if contract else []
         if args.dry_run:
             plan = compute_dry_run_plan(
+                minimum_track=contract["track"] if contract else None,
+                assignment=contract,
                 project_id=args.project,
                 goal=args.goal,
+                expected_paths=paths,
                 tier=args.tier,
                 risk=args.risk,
                 repo_key=args.repo,
@@ -610,11 +689,19 @@ def _main(argv: list[str] | None = None) -> int:
                 config_root=config_root,
                 state_root=args.state_root,
             )
+            if contract:
+                from gateforge.core.model_invocation import digest
+                plan["contract_digest"] = digest(contract)
+                plan["acceptance_count"] = len(contract["acceptance_criteria"])
             print(json.dumps(plan, indent=2))
             return 0
         if args.execute:
             state_root = args.state_root or default_state_root()
             summary = run_delivery_pipeline(
+                assignment=contract,
+                causal_repro=repro, waiver_reason=args.waiver_reason,
+                expected_paths=paths,
+                run_id=contract["run_id"] if contract else None,
                 project_id=args.project,
                 repo_key=args.repo,
                 goal=args.goal,
@@ -725,21 +812,25 @@ def _main(argv: list[str] | None = None) -> int:
             cp_policy = resolve_crossproof_policy(
                 profile=profile,
                 stage="discuss",
+                heavy=high_risk_scope(profile, args.must_change),
                 tier=args.tier,
                 risk=args.risk,
                 cli_verifier=args.verifier,
                 cli_bin=args.crossproof_bin,
             )
             artifact = build_rfc_with_verifier(
+                profile=profile,
                 state_root=state_root,
                 external_authorization=args.external_authorization,
                 topic=args.topic,
+                risk=args.risk,
                 verifier=cp_policy["verifier"],
                 tier=args.tier,
                 repo_path=args.repo_path,
                 must=tuple(args.must or ()),
                 forbid=tuple(args.forbid or ()),
                 anchors=tuple(args.anchor or ()),
+                must_change=tuple(args.must_change),
                 crossproof_bin=cp_policy["bin"],
                 crossproof_timeout=args.crossproof_timeout,
             )
@@ -762,18 +853,24 @@ def _main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": redact_text(f"Cannot read CI log file: {exc}")}), file=sys.stderr)
                 return 1
         try:
+            if not args.dry_run and args.until in {"merge", "staging", "done"}:
+                raise ValueError("EXTERNAL_CONTROLLER_REQUIRED: CLI stops at --until pr. "
+                                 "Merge and deployment require trusted callback providers.")
             pr_dispatch = (
                 _build_pr_dispatch_fn(state_root=state_root, run_id=args.run_id)
-                if (not args.dry_run and args.until in {"pr", "merge", "staging", "done"})
+                if not args.dry_run and args.until == "pr"
                 else None
             )
             result = drive_run_pipeline(
+                approve_rework=args.approve_rework,
+                causal_repro={"command": args.repro_command} if args.repro_command is not None else None,
+                waiver_reason=args.waiver_reason,
                 run_id=args.run_id,
                 until=args.until,
                 state_root=state_root,
                 config_root=config_root,
                 repo_path=args.repo,
-                ci_exit_code=args.ci_exit_code,
+                ci_exit_code=args.ci_exit_code, ci_evidence=args.ci_evidence,
                 ci_log_text=ci_log_text,
                 max_steps=args.max_steps,
                 dry_run=bool(args.dry_run),
@@ -789,6 +886,9 @@ def _main(argv: list[str] | None = None) -> int:
                 human_prod_approved=bool(args.human_prod_approved),
                 human_hotfix_approved=bool(args.human_hotfix_approved),
             )
+            if args.dry_run:
+                result["cli_last_target"] = "pr"
+                result["external_controller_required"] = args.until in {"merge", "staging", "done"}
         except Exception as exc:
             print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 1
@@ -800,6 +900,9 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             contracts = promote_rfc_to_task_contracts(
                 rfc_id=args.rfc_id,
+                approve_draft=args.approve_draft, github_issue=args.gh_issue,
+                linear_id=args.linear_id, closes_issue=args.closes_issue,
+                config_root=config_root,
                 state_root=state_root,
                 project_id=args.project,
                 repo_id=args.repo,
@@ -825,6 +928,7 @@ def _main(argv: list[str] | None = None) -> int:
             profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
             repo_path = _resolve_repo_path(run=run, profile=profile, override=args.repo)
             handoff_info: dict[str, Any] = {}
+            task_contracts = []
             run_tier: str | None = None
             run_risk: str | None = None
             if run is not None and (state_root / "state.db").exists():
@@ -849,11 +953,9 @@ def _main(argv: list[str] | None = None) -> int:
                 track = str(run.get("track") or "standard").strip().lower()
                 run_tier = "S" if track == "fast" else ("L" if track == "heavy" else "M")
                 run_risk = "high" if track == "heavy" else "normal"
-            cp_policy = resolve_crossproof_policy(
-                profile=profile,
-                stage="verify",
-                tier=run_tier,
-                risk=run_risk,
+            cp_policy = require_assignment_policy(
+                task_contracts[-1] if task_contracts else {"tier": run_tier, "risk": run_risk},
+                profile, heavy=(run or {}).get("track") == "heavy",
                 cli_verifier=args.verifier,
                 cli_bin=args.crossproof_bin,
             )
@@ -909,7 +1011,7 @@ def _main(argv: list[str] | None = None) -> int:
                 run_id=args.run_id,
                 state_root=state_root,
                 repo_path=repo_path,
-                ci_exit_code=args.ci_exit_code,
+                ci_exit_code=args.ci_exit_code, ci_evidence=args.ci_evidence,
                 ci_log_text=ci_log_text,
                 verifier=args.verifier,
                 crossproof_trace_dir=args.crossproof_trace_dir,
@@ -924,7 +1026,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 1
         print(json.dumps(redact_obj(result), indent=2, sort_keys=True))
-        return 0
+        return 0 if result.get("passed") else 1
 
     if args.command == "open-pr":
         state_root = args.state_root or default_state_root()

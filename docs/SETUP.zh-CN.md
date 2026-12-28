@@ -1,6 +1,6 @@
 # GateForge 配置与接入指南
 
-> 本版本阻断真实 OpenCode 调用。下文的 OpenCode 示例仅说明配置结构。自动生成新配置时优先推荐已检测到的 Codex 或 Orca，保留既有选择。执行前请核对各角色的可用性。
+> 开发版在检测到三种工具时保留 Orca 主控、Go 编码、Codex 独审。普通 OpenCode、Go 和 Crossproof 的真实调用仍受限。配置示例只描述分工，详见[交付验收约定](DELIVERY.md)。
 
 
 2 分钟把你已有的 AI 订阅和本地项目接入 GateForge（支持 macOS / Linux / Windows，零业务仓污染）。
@@ -53,10 +53,10 @@ Crossproof 的 decide、verify、xray 外部执行。安装程序或传入自定
 3. 编码完成后跑 `gateforge verify <run_id> --ci-exit-code <N> [--verifier none|auto|crossproof]`（纯证据独立审查）和 `gateforge open-pr <run_id> --execute`（默认 `--dry-run`，`--execute` 取 profile 里的 `default_base_branch` 或 `--base-branch <分支>`），或用 `gateforge drive <run_id> --until pr` 连续推进（注意：`--until done` 停在 `GATE_DONE` 等待人工显式确认），把 PR 链接和审查裁决汇报给我（先不要合并）。
 ```
 
-### B. 模糊想法 / 架构方案先跨家族盲审（Stage 0）
+### B. 模糊想法 / 架构方案先起草（Stage 0）
 ```text
-先不要写代码，请用 `gateforge discuss --topic "<想法或技术方案>" --write-rfc [--verifier none|auto|crossproof]` 让多个不同家族模型彼此隔离盲审（可选接 Crossproof `decide` 预审）。
-把共识点、阻塞反对意见和盲区整理给我；我拍板后再用 `gateforge promote <rfc_id> --project <你的项目名> --repo <repo-id>` 转成正式任务契约。
+先不要写代码，请用 `gateforge discuss --topic "<想法或技术方案>" --write-rfc [--verifier none|auto|crossproof]` 起草方案，并列出约束和需要我决定的事项。
+列出草稿和约束，我拍板后再用 `gateforge promote <rfc_id> --approve-draft --project <你的项目名> --repo <repo-id>` 转成正式任务契约。
 ```
 
 ### C. 孤儿对账、崩溃续跑与人工门禁交接
@@ -326,3 +326,13 @@ SQLite 仍有未合并日志，静态查询会停止。专用恢复入口只能�
 原签发时间区间内有效，当前不支持续期，过期后阻断。即使确认响应丢失后补齐了审计，
 传输结果仍记作 `transport_outcome=UNKNOWN`。只有未中断的原执行流程取得可信回执
 才能记录已验证的结果。
+
+## 开发版原分工与兼容性
+
+新建配置可用 `gateforge init --original-route --project demo`。三个客户端都可见时也推荐该分工。已有配置仍保留。协调由当前主会话承担，不自动增加一次模型调用。模板只包含渠道、模型与权限意图，未绑定真实账户。
+
+- `doctor --project demo` 返回六种等级与风险组合。`run --dry-run` 的 `delivery_readiness` 区分静态阻断与尚未验证。两者都不授权真实调用。已知 npm 版 Codex 0.180.0 的完成事件缺少模型字段，无法作为可信独审结果。
+- `discuss` 生成的本地骨架默认是草稿。明确确认后可用 `promote <rfc_id> --approve-draft --project demo --repo <repo-id>` 输出任务合同。将单个合同或仅含一项的数组传给 `run --project demo --repo <repo-key> --contract <file> --dry-run`。仓库标识和配置中的仓库键分别使用。不能同时传入目标或覆盖风险、等级和任务类型。合同不授予执行、付费和发布权限。
+- 命中项目要求的 Crossproof 默认不可降级。只有项目所有者明确将策略定义为偏好时才使用 `required: false`。外部运行仍关闭。审查结果必须为唯一的 findings JSON 对象，禁止携带裁决字段。verify 的 passed 表示实际裁决通过。人工录入的发现不能替代发布证据。
+- 受管 Go 必须能观察到适用于当前成员、覆盖全部消费且未过期的零美元预算。实施或审查还需明确的 `max_model_requests` 整数（1 到 128）。这些校验不能证明最终实付、启动权限或历史占用已解除。现有保护仍有效，勿修改旧授权或通过重新登录、换目录规避。
+- 合并读取器必须返回原审批提交、目标提交、必需检查清单及来源和成功结果。部署证据应绑定实际合并版本及业务验证。命令行缺少对应受信回调时停止并交接，不会自动完成远端发布。

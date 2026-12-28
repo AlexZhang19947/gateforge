@@ -1,6 +1,6 @@
 # GateForge Setup & Configuration Guide
 
-> Live OpenCode is blocked in this build. The examples below describe configuration only. New automatic suggestions prefer detected Codex or Orca over OpenCode. Existing selections are preserved. Check each role’s availability before execution.
+> When all three tools are detected the development build retains Orca coordination, Go coding and Codex review. Real OpenCode, Go and Crossproof calls remain gated. See the [delivery contract](DELIVERY.md).
 
 
 Configure GateForge for your own AI subscriptions and repositories in under 2 minutes (macOS, Linux, and Windows).
@@ -57,8 +57,8 @@ Use GateForge for project `<my-project>` to implement Issue #<N> (<brief goal>):
 
 ### B. Start from a rough idea or architecture trade-off (Stage 0)
 ```text
-Before writing any code, run `gateforge discuss --topic "<idea or RFC question>" --write-rfc [--verifier none|auto|crossproof]` so multiple model families blind-review the design in isolation (optionally backed by Crossproof `decide`).
-Summarize the consensus, blockers, and blind spots for me. Once I approve, run `gateforge promote <rfc_id> --project <my-project> --repo <repo-id>` to turn it into a task contract.
+Before writing any code, run `gateforge discuss --topic "<idea or RFC question>" --write-rfc [--verifier none|auto|crossproof]` to draft the proposal, constraints and open decisions.
+Show the draft for review. Once I approve, run `gateforge promote <rfc_id> --approve-draft --project <my-project> --repo <repo-id>` to turn it into a task contract.
 ```
 
 ### C. Inspect orphans, recover after crash, or hand off to human gates
@@ -422,3 +422,13 @@ handoff. The redacted view is pinned to its original interval. Renewal is
 unsupported and expiry blocks further actions. A pending transport audit
 retains `transport_outcome=UNKNOWN` across confirmation recovery until a
 verified receipt arrives within the original uninterrupted execution.
+
+## Development build compatibility
+
+Use `gateforge init --original-route --project demo` to select Orca coordination, Go coding and Codex review for new configurations. Detection also recommends this layout when all three clients are present. Existing selections stay intact. No agent is launched for coordination. A bundled template contains no account binding.
+
+- Project doctor reports six tier/risk cases. The dry-run field `delivery_readiness` reports static blockers and unchecked roles. Neither grants permission. The npm Codex 0.180.0 completion event lacks the required response identity.
+- Local RFC skeletons start as drafts. After explicit acceptance use `promote <rfc_id> --approve-draft --project demo --repo <repo-id>`. Pass one task object or a single-item array with `run --project demo --repo <repo-key> --contract <file> --dry-run`. The repository key refers to its entry in the profile. Do not supply a second goal, tier, risk or task kind. The contract grants no execution, spending or release authority.
+- Matching Crossproof requirements are mandatory by default. Only an explicitly advisory policy uses `required: false`. External execution remains disabled. A review must return exactly one findings object without adjudication fields. The verify result separates `passed` from command processing. Manual findings cannot authorize release.
+- Go checks look for an active all-spend, per-member zero-dollar budget. Coding and review require an explicit integer `max_model_requests` from 1 to 128. These checks do not establish actual settlement, host custody or historical resolution. Do not change old approvals, accounts or roots to bypass an unresolved attempt.
+- Remote readers must supply the approved revision, base revision, required check names, expected apps and completed check evidence. Deployment receipts bind smoke results to the merged revision. Missing trusted callbacks stop automation.

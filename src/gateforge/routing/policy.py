@@ -225,6 +225,8 @@ def build_frozen_routing_snapshot(
                     project_id=project_id,
                 )
             )
+        if frozen_fallbacks and primary.get("provider_id") == "opencode":
+            raise RoutingPolicyError("OpenCode cannot switch execution channels")
         if frozen_fallbacks and primary.get("subscription_policy"):
             raise RoutingPolicyError("Subscription-only slots cannot switch pools")
         if frozen_fallbacks:
@@ -235,6 +237,7 @@ def build_frozen_routing_snapshot(
         "schema_version": "routing_snapshot.v2" if any(s.get("subscription_policy") for s in resolved.values()) else "routing_snapshot.v1",
         "track": track,
         "frozen_slots": resolved,
+        **({"verification_policy": copy.deepcopy(profile["crossproof"])} if "crossproof" in profile else {}),
         "switch_history": [],
     }
 

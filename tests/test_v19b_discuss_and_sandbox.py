@@ -56,6 +56,15 @@ class RecordingAdapter:
         )
 
 
+def discussion_profile(root, project, repo):
+    profiles = root / "profiles"
+    profiles.mkdir()
+    (profiles / f"{project}.json").write_text(json.dumps({
+        "schema_version": "profile.v1", "project_id": project, "repos": {"main": {"repo_id": repo}},
+    }))
+    return root
+
+
 class TestDiscussAndPromote(unittest.TestCase):
     def test_blind_isolation_redaction_and_promotion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,16 +152,9 @@ class TestDiscussAndPromote(unittest.TestCase):
                 rfc_id=artifact["rfc_id"],
                 state_root=state_root,
                 project_id="proj-1",
+                config_root=discussion_profile(tmp_path, "proj-1", "repo-1"),
                 repo_id="repo-1",
-                items=[
-                    {
-                        "id": "item-approved",
-                        "title": "Add sandbox",
-                        "status": "approved",
-                        "acceptance_criteria": ["sandbox blocks network"],
-                    },
-                    {"id": "item-draft", "title": "Draft idea", "status": "draft"},
-                ],
+                approve_draft=True,
             )
             self.assertEqual(len(contracts), 1)
             contract = validate_task_contract(contracts[0])
@@ -268,8 +270,10 @@ class TestCliDiscussPromote(unittest.TestCase):
                     [
                         "--state-root",
                         tmp,
+                        "--config-root", str(discussion_profile(Path(tmp), "proj-cli", "repo-cli")),
                         "promote",
                         rfc_id,
+                        "--approve-draft",
                         "--project",
                         "proj-cli",
                         "--repo",

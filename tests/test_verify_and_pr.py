@@ -309,6 +309,21 @@ class TestVerifyAndPr(unittest.TestCase):
         receipts = store.list_receipts(run_id, "model_verification")
         self.assertTrue(receipts[-1]["payload"]["verified"])
 
+    def test_runner_incident_does_not_consume_review_or_return_to_coding(self):
+        rid = "ci_incident"
+        self._start_run(rid)
+        self._submit_handoff(rid)
+        reviewer = MockReviewerAdapter()
+        args = dict(run_id=rid, state_root=self.state_root, repo_path=self.repo,
+                    reviewer_adapter_override=reviewer)
+        result = run_independent_verify(**args, ci_exit_code=1, ci_log_text="502 Bad Gateway")
+        self.assertEqual(result["stop_reason"], "CI_EVIDENCE_REQUIRED")
+        self.assertFalse(reviewer.calls)
+        self.assertEqual(self._store().get_run(rid)["phase"], "VERIFY")
+        self.assertEqual(self._store().get_contracts(rid, "verification_verdict.v1"), [])
+        self.assertTrue(run_independent_verify(**args, ci_exit_code=0)["passed"])
+        self.assertEqual(len(reviewer.calls), 1)
+
     def test_changes_requested_transitions_verify_to_implement(self) -> None:
         run_id = "run_changes"
         self._start_run(run_id)
@@ -407,9 +422,13 @@ class TestVerifyAndPr(unittest.TestCase):
             ],
             allow_findings_override=True,
         )
-        self.assertEqual(result["verdict"]["review_evidence"]["source"], "AUTHORIZED_OVERRIDE")
-        self.assertEqual(result["tribunal_decision"], "UPHELD")
-        self.assertEqual(result["phase"], "MERGE")
+        self.assertEqual(result["stop_reason"], "INDEPENDENT_REVIEW_REQUIRED")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["phase"], "VERIFY")
+        self.assertFalse(self._store().get_contracts(run_id, "verification_verdict.v1"))
+        second = run_independent_verify(run_id=run_id, state_root=self.state_root, repo_path=self.repo,
+                                        ci_exit_code=0, reviewer_adapter_override=MockReviewerAdapter(findings=[]))
+        self.assertEqual(second["phase"], "MERGE")
 
     def test_open_pr_with_wal_is_idempotent_and_records_pr_number(self) -> None:
         run_id = "run_pr_idempotent"
@@ -419,9 +438,12 @@ class TestVerifyAndPr(unittest.TestCase):
                                ci_exit_code=0, reviewer_adapter_override=MockReviewerAdapter(findings=[]))
         calls: list[dict[str, Any]] = []
 
+        from offline_release import enable_rehearsal
+        enable_rehearsal(self)
+
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             calls.append(request)
-            return {"pr_number": 321}
+            return {**request, "state": "open", "merged": False, "pr_number": 321}
 
         first = open_pr_with_wal(
             run_id=run_id,
@@ -472,9 +494,12 @@ class TestVerifyAndPr(unittest.TestCase):
         }
         calls: list[dict[str, Any]] = []
 
+        from offline_release import enable_rehearsal
+        enable_rehearsal(self)
+
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             calls.append(request)
-            return {"pr_number": 55}
+            return {**request, "state": "open", "merged": False, "pr_number": 55}
 
         with self.assertRaises(PolicyGateError):
             open_pr_with_wal(
@@ -598,6 +623,7 @@ class TestVerifyAndPr(unittest.TestCase):
             reviewer.invoke.return_value = EngineInvocationResult(
                 exit_code=0, stdout='{"findings":[]}', stderr="", declared_model="opencode-go/" + name,
                 actual_model=channel + "/" + name, session_id="ses_fixture", evidence_source="native_assistant_message",
+                cleanup_receipt={"reaped": True, "process_group_terminated": True},
                 native_steps=({"message_id": "msg_1", "provider": channel, "model": name,
                                "variant": variant, "finish": "stop"},))
             with self.assertRaises(RoutingPolicyError):

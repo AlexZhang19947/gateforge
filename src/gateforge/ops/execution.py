@@ -65,7 +65,8 @@ def _verify_coder(conn, run, handoff, proof):
 def _check_identity(slot, record, track):
     result = EngineInvocationResult(exit_code=0, stdout="", stderr="", declared_model=record["declared_model"],
                                     actual_model=record["actual_model"], session_id=record.get("session_id"),
-                                    native_steps=tuple(record["native_steps"]), evidence_source=record["source"])
+                                    native_steps=tuple(record["native_steps"]), evidence_source=record["source"],
+                                    cleanup_receipt=record.get("cleanup_receipt"))
     if (record["requested_variant"] != slot["effort"]
             or not verify_invocation(slot, result, role=record["slot"], track=track)["verified"]):
         raise TransitionError("Stored identity differs from frozen route")
@@ -124,6 +125,71 @@ def check_binding(conn, run, handoff):
     _verify_coder(conn, run, handoff, proof)
 
 
+def _require_native(record):
+    if (record.get("origin") != "native" or not record.get("session_id")
+            or record.get("source") not in {"codex_turn", "orca_read", "native_assistant_message"}):
+        raise TransitionError("Rehearsal or unverified session cannot authorize release")
+
+
+def _match_review(conn, run, handoff, proof, verdict):
+    verification = proof["verification"]
+    cid = run["active_candidate_id"]
+    row = conn.execute(
+        "SELECT * FROM model_invocations WHERE run_id=? AND owner_epoch=? AND phase='VERIFY' "
+        "AND role='slot:auditor' AND round=? AND candidate=? AND state='APPLIED' "
+        "AND attempt_id=? AND request_id=?",
+        (run["run_id"], run["owner_epoch"], run["round"], cid, verification.get("invocation_id"),
+         verification.get("request_id"))).fetchone()
+    if not row:
+        raise TransitionError("Independent review invocation missing")
+    data = json.loads(row["checkpoint"])
+    inputs = data["input"]
+    task = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND schema_version='task_contract.v1' "
+                        "ORDER BY contract_id DESC LIMIT 1", (run["run_id"],)).fetchone()
+    if (not task or inputs.get("task") != digest(json.loads(task[0]))
+            or (inputs.get("verifier") == "crossproof" and (verdict.get("crossproof_evidence") or {}).get("ok") is not True)):
+        raise TransitionError("Task or verification evidence changed")
+    receipts = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND candidate_id=? "
+                            "AND receipt_type='model_verification'", (run["run_id"], cid))
+    records = [json.loads(r[0]) for r in receipts]
+    expected = digest([run["routing_snapshot"], run["repo_id"], run["branch_name"], run["worktree_path"], inputs])
+    if (records.count(verification) != 1 or data.get("verification") != verification
+            or inputs.get("origin") != verification.get("origin")
+            or data.get("verdict_id") != verdict["verdict_id"] or row["fingerprint"] != expected
+            or inputs.get("head") != handoff["candidate"]["head_sha"]
+            or inputs.get("ci") != proof.get("ci_digest") or not inputs.get("ci")
+            or not isinstance(data.get("answer"), dict)
+            or verification.get("answer_digest") != digest(data.get("answer"))
+            or data["answer"].get("findings") != data.get("findings")
+            or verification.get("findings_digest") != digest(data.get("findings"))
+            or verification.get("coverage_digest") != digest(sorted(handoff["control_plane_facts"]["changed_files"]))):
+        raise TransitionError("Review result or candidate binding changed")
+    from gateforge.ops.verify_and_pr import _review_response
+    previous = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND "
+                            "schema_version='verification_verdict.v1' AND round < ? ORDER BY contract_id DESC LIMIT 1",
+                            (run["run_id"], run["round"])).fetchone()
+    prior_ids = [f["finding_id"] for f in json.loads(previous[0])["findings"]
+                 if f["severity"] == "blocking"] if previous else []
+    _review_response(json.dumps(data["answer"]), handoff["control_plane_facts"]["changed_files"],
+                     prior_ids, verification["origin"] == "rehearsal")
+    _require_native(verification)
+    if "slot:coder" in run["routing_snapshot"]["frozen_slots"]:
+        binding = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND candidate_id=? "
+                               "AND receipt_type='execution_binding' ORDER BY receipt_id DESC LIMIT 1",
+                               (run["run_id"], cid)).fetchone()
+        original = json.loads(binding[0])
+        coder = conn.execute("SELECT checkpoint FROM model_invocations WHERE run_id=? AND phase='IMPLEMENT' "
+                             "AND role='slot:coder' AND round=? AND state='APPLIED' AND attempt_id=?",
+                             (run["run_id"], run["round"], original["invocation_id"])).fetchone()
+        if not coder:
+            raise TransitionError("Original implementation invocation missing")
+        record = json.loads(coder[0])["verification"]
+        if (digest(record) != original["verification_digest"]
+                or record.get("session_id") and record["session_id"] == verification.get("session_id")):
+            raise TransitionError("Implementation and review not independent")
+        _require_native(record)
+
+
 def require_release(conn, run, *, head=None):
     def latest(schema):
         row = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND schema_version=? "
@@ -131,6 +197,8 @@ def require_release(conn, run, *, head=None):
         if not row:
             raise TransitionError("Missing " + schema)
         return json.loads(row[0])
+    if "verification_policy" not in run["routing_snapshot"]:
+        raise TransitionError("Legacy release has no frozen verification policy")
     handoff = latest("execution_handoff.v1")
     check_binding(conn, run, handoff)
     verdict = latest("verification_verdict.v1")
@@ -146,13 +214,21 @@ def require_release(conn, run, *, head=None):
             or proof.get("source") != verdict["review_evidence"].get("source")
             or proof.get("candidate_id") != run["active_candidate_id"]
             or (proof.get("source") == "NATIVE_MODEL_REVIEW" and (proof.get("verification") or {}).get("verified") is not True)
-            or (proof.get("source") == "AUTHORIZED_OVERRIDE" and not proof.get("authorization"))
-            or proof.get("source") not in {"NATIVE_MODEL_REVIEW", "AUTHORIZED_OVERRIDE"}
+            or proof.get("source") not in {"NATIVE_MODEL_REVIEW", "REHEARSAL"}
             or proof.get("routing_digest") != digest(run["routing_snapshot"])):
         raise TransitionError("Missing trusted review authority")
-    if proof["source"] == "NATIVE_MODEL_REVIEW":
-        verification = proof["verification"]
-        if verification["slot"] != "slot:auditor" or verification["completed"] is not True:
-            raise TransitionError("Invalid review verification")
-        _check_identity(run["routing_snapshot"]["frozen_slots"]["slot:auditor"], verification, run["track"])
+    changes = handoff["control_plane_facts"]["changed_files"]
+    coverage = verdict.get("review_coverage") or {}
+    if (proof.get("verdict_digest") != digest({k: v for k, v in verdict.items() if k != "review_evidence"})
+            or proof.get("files_digest") != digest(changes)
+            or not changes or coverage.get("total_files") != len(changes)
+            or coverage.get("reviewed_files") != len(changes)):
+        raise TransitionError("Missing, incomplete or changed review binding")
+    verification = proof.get("verification") or {}
+    if (verification.get("slot") != "slot:auditor" or verification.get("completed") is not True
+            or verification.get("verified") is not True
+            or proof["source"] != ("NATIVE_MODEL_REVIEW" if verification.get("origin") == "native" else "REHEARSAL")):
+        raise TransitionError("Invalid review verification")
+    _check_identity(run["routing_snapshot"]["frozen_slots"]["slot:auditor"], verification, run["track"])
+    _match_review(conn, run, handoff, proof, verdict)
     return handoff["candidate"]

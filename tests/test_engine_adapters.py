@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,8 @@ class RecordingRunner:
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
+        if response.cleanup_receipt is None:
+            return replace(response, cleanup_receipt={"reaped": True, "process_group_terminated": True})
         return response
 
 
@@ -89,14 +92,14 @@ class TestCodexCliAdapter(unittest.TestCase):
         self.assertEqual(result.session_id, "thr_123")
         self.assertEqual(result.usage, {"input_tokens": 12, "output_tokens": 8})
 
-    def test_read_only_flag_is_omitted_when_false_and_missing_metadata_is_none(self) -> None:
+    def test_writer_uses_explicit_workspace_and_missing_metadata_is_none(self) -> None:
         runner = RecordingRunner([ProcessResult(0, "plain text response without metadata", "", False)])
         adapter = CodexCliAdapter(runner=runner)
 
         result = adapter.invoke(prompt="hello", cwd="/tmp/project", model="gpt-5-codex", effort="medium")
 
         cmd = runner.calls[0]["cmd"]
-        self.assertNotIn("-s", cmd)
+        self.assertEqual(cmd[cmd.index("-s") + 1], "workspace-write")
         self.assertNotIn("read-only", cmd)
         self.assertIsNone(result.actual_model)
         self.assertIsNone(result.session_id)
@@ -208,10 +211,11 @@ class TestOrcaHostAdapter(unittest.TestCase):
         responses = [
             ProcessResult(0, json.dumps({"session_id": "sess_42"}), "", False),
             ProcessResult(0, json.dumps({"request_id": "req_99"}), "", False),
-            ProcessResult(0, json.dumps({"status": "done"}), "", False),
+            ProcessResult(0, json.dumps({"status": "done", "request_id": "req_99"}), "", False),
             ProcessResult(
                 0,
-                json.dumps({"session_id": "sess_42", "model": "gpt-5-codex", "text": "result text"}),
+                json.dumps({"result": {"session_id": "sess_42", "request_id": "req_99",
+                                       "model": "gpt-5-codex", "text": "result text"}}),
                 "",
                 False,
             ),
@@ -248,7 +252,7 @@ class TestOrcaHostAdapter(unittest.TestCase):
         self.assertEqual(result.session_id, "sess_42")
         self.assertEqual(result.declared_model, "gpt-5-codex")
         self.assertEqual(result.actual_model, "gpt-5-codex")
-        self.assertIn("result text", result.stdout)
+        self.assertEqual("result text", result.stdout)
 
 
 class TestProcessGroupRunner(unittest.TestCase):

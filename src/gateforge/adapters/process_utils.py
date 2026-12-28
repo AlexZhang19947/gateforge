@@ -61,7 +61,8 @@ def _is_process_group_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        # Only ESRCH proves that the group is gone.
+        return True
 
 
 def _terminate_process_group(
@@ -100,7 +101,15 @@ def _terminate_process_group(
                 proc.kill()
             except (ProcessLookupError, OSError):
                 pass
-            out, err = proc.communicate()
+            # An escaped descendant can retain a pipe indefinitely.
+            out, err = exc.stdout, exc.stderr
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
         out_text = _as_text(out) or _as_text(exc.stdout)
         err_text = _as_text(err) or _as_text(exc.stderr)
 
@@ -109,7 +118,7 @@ def _terminate_process_group(
         if _signal_process_group(proc.pid, signal.SIGKILL):
             signals_sent.append("SIGKILL_SWEEP")
 
-    pg_terminated = (not _is_process_group_alive(proc.pid)) if hasattr(os, "killpg") else (proc.poll() is not None)
+    pg_terminated = hasattr(os, "killpg") and not _is_process_group_alive(proc.pid)
     receipt = {
         "pgid": proc.pid,
         "signals_sent": signals_sent,
@@ -151,7 +160,7 @@ def run_in_process_group(
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout_seconds)
         exit_code = int(proc.returncode if proc.returncode is not None else -1)
-        pg_terminated = (not _is_process_group_alive(proc.pid)) if hasattr(os, "killpg") else (proc.poll() is not None)
+        pg_terminated = hasattr(os, "killpg") and not _is_process_group_alive(proc.pid)
         receipt = {
             "pgid": proc.pid,
             "signals_sent": [],

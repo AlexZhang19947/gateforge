@@ -26,17 +26,21 @@ from gateforge.adapters.crossproof import (
 from gateforge.contracts.schemas import make_task_contract
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.metering import tokens
+from gateforge.core.model_invocation import digest
 from gateforge.core.store import utc_now_iso
 from gateforge.core.fsm import TransitionError
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.routing.identity import verify_invocation
+from gateforge.routing.config import load_project_profile, resolve_crossproof_policy
+from gateforge.routing.obligations import high_risk_scope, local_actor, require_assignment_policy, verification_fingerprint
 
-APPROVED_STATUSES = frozenset({"approved", "accepted", "ready", "promote", "promoted"})
 VALID_VERIFIERS = frozenset({"none", "auto", "crossproof"})
 
 
 def _rfc_path(state_root: Path, rfc_id: str) -> Path:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", rfc_id):
+        raise ValueError("Invalid RFC id")
     return Path(state_root) / "rfcs" / f"{rfc_id}.json"
 
 
@@ -227,16 +231,7 @@ def _invoke_participant(
             },
         )
     elif hasattr(adapter, "launch_agent"):
-        raw = _call_with_supported_kwargs(
-            adapter.launch_agent,
-            {
-                "agent_id": "slot:rfc_participant",
-                "model": model,
-                "prompt": prompt,
-                "workspace": str(cwd),
-                "effort": effort,
-            },
-        )
+        raise RuntimeError("ORCA_READ_ONLY_AUTHORITY_REQUIRED")
     else:
         raise TypeError(f"Participant adapter {type(adapter).__name__} exposes neither invoke() nor launch_agent()")
 
@@ -433,7 +428,7 @@ def apply_crossproof_decision_to_rfc(
                     "title": title,
                     "objective": proposal,
                     "root_cause": root_cause,
-                    "status": "approved" if is_winner else "reserve",
+                    "status": "draft" if is_winner else "reserve",
                     "tier": tier,
                     "risk": "normal",
                     "track": "heavy" if tier == "L" else ("fast" if tier == "S" else "standard"),
@@ -538,10 +533,64 @@ def _run_optional_crossproof(
         executable=crossproof_bin,
         runner=crossproof_runner,
     )
-    from gateforge.core.model_invocation import digest
     return result, {"mode": mode, "used": "crossproof", "reason": "ok",
+                    "bin_sha256": digest(crossproof_bin),
                     "authorization_digest": digest(external_authorization),
                     "billing_scope": "external", "cash_increment": None}
+
+
+def _constraints(must, forbid, anchors, must_change):
+    result = {}
+    for key, values in (("must", must), ("forbid", forbid), ("anchors", anchors), ("must_change", must_change)):
+        if isinstance(values, str) or any(not isinstance(x, str) or not x.strip() for x in values):
+            raise ValueError(f"Invalid {key}")
+        result[key] = [redact_text(x) for x in values]
+    return result
+
+
+def _draft_digest(artifact):
+    return digest({k: v for k, v in artifact.items()
+                   if k not in {"draft_sha256", "approvals", "promoted_contract_ids", "rfc_path"}})
+
+
+def _seal_draft(artifact, constraints):
+    artifact["constraints"] = constraints
+    for index, item in enumerate(artifact["proposed_items"], 1):
+        if isinstance(item, str):
+            item = {"title": item}
+            artifact["proposed_items"][index - 1] = item
+        if not isinstance(item, dict):
+            raise ValueError("Invalid discussion proposal")
+        if artifact.get("verifier", {}).get("used") != "crossproof":
+            for key in ("approved", "decision", "approval", "decision_evidence", "run_id", "issue_refs"):
+                item.pop(key, None)
+            item["status"] = "draft"
+            item["item_id"] = f"item-{index}"
+        if item.get("risk", "normal") not in ("normal", "high"):
+            raise ValueError("Invalid proposed risk")
+        item["tier"] = max(artifact["tier"], item.get("tier") or "S", key=("S", "M", "L").index)
+        item["risk"] = "high" if "high" in (artifact["risk"], item.get("risk")) else "normal"
+        item["track"] = ("heavy" if item["risk"] == "high" or item["tier"] == "L"
+                         else "standard" if item["tier"] == "M" else "fast")
+    artifact = _redact_artifact(artifact)
+    artifact["draft_sha256"] = _draft_digest(artifact)
+    return artifact
+
+
+def require_approved_assignment(contract, state_root):
+    """An exported JSON file cannot authorize itself or change approved terms."""
+    approval = contract.get("approval")
+    if not isinstance(approval, dict) or not isinstance(approval.get("rfc_id"), str):
+        raise ValueError("Missing RFC approval")
+    try:
+        artifact = json.loads(_rfc_path(state_root, approval["rfc_id"]).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError("Original approved RFC unavailable") from exc
+    receipt = artifact.get("approvals", {}).get(contract["run_id"])
+    if (artifact.get("draft_sha256") != approval.get("draft_sha256")
+            or _draft_digest(artifact) != approval.get("draft_sha256")
+            or receipt != {**approval, "contract_sha256": digest(contract)}):
+        raise ValueError("Approved draft or contract changed")
 
 
 def run_discuss(
@@ -553,9 +602,11 @@ def run_discuss(
     adapter_factory: Callable[..., Any] | None = None,
     verifier: str = "none",
     tier: str = "M",
+    risk: str = "normal",
     must: Sequence[str] = (),
     forbid: Sequence[str] = (),
     anchors: Sequence[str] = (),
+    must_change: Sequence[str] = (),
     crossproof_bin: str = "crossproof",
     crossproof_timeout: float = 300.0,
     crossproof_runner: Callable[..., Any] | None = None,
@@ -564,7 +615,10 @@ def run_discuss(
     """Run a blind multi-family Stage 0 review and persist a redacted RFC artifact."""
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
+    constraints = _constraints(must, forbid, anchors, must_change)
     verifier_mode = _normalize_verifier_mode(verifier)
+    if tier not in ("S", "M", "L") or risk not in ("normal", "high"):
+        raise ValueError("Invalid tier or risk")
     from gateforge.routing.quota import check_unscoped_launch
     state = Path(state_root)
     check_unscoped_launch(state)
@@ -575,6 +629,7 @@ def run_discuss(
     cwd = Path(repo_path) if repo_path is not None else state
     prompt = _build_discuss_prompt(topic=topic, repo_path=repo_path)
 
+    prompt += "\nUser constraints: " + json.dumps(constraints, sort_keys=True)
     rfc_id = "rfc_" + uuid.uuid4().hex[:12]
     reports: list[dict[str, Any]] = []
     consensus: list[Any] = []
@@ -676,6 +731,8 @@ def run_discuss(
     artifact: dict[str, Any] = {
         "schema_version": "rfc.v1",
         "rfc_id": rfc_id,
+        "tier": tier,
+        "risk": risk,
         "topic": redact_text(topic),
         "created_at": utc_now_iso(),
         "families": sorted({str(r.get("family")) for r in reports if r["ok"]}),
@@ -692,7 +749,7 @@ def run_discuss(
         verifier=verifier_mode,
         tier=tier,
         repo_path=repo_path,
-        must=must,
+        must=[*must, *(f"Required change: {path}" for path in must_change)],
         forbid=forbid,
         anchors=anchors,
         crossproof_bin=crossproof_bin,
@@ -708,7 +765,7 @@ def run_discuss(
     elif verifier_mode != "none":
         artifact["verifier"] = verifier_meta
 
-    sanitized = _redact_artifact(artifact)
+    sanitized = _seal_draft(artifact, constraints)
     path = write_rfc_artifact(artifact=sanitized, state_root=state)
     return {**sanitized, "rfc_path": str(path)}
 
@@ -717,21 +774,34 @@ def build_rfc_with_verifier(
     *,
     state_root: Path | None = None,
     topic: str,
+    profile: dict | None = None,
     rfc_id: str | None = None,
+    risk: str = "normal",
     verifier: str = "none",
     tier: str = "M",
     repo_path: Path | None = None,
     must: Sequence[str] = (),
     forbid: Sequence[str] = (),
     anchors: Sequence[str] = (),
+    must_change: Sequence[str] = (),
     crossproof_bin: str = "crossproof",
     crossproof_timeout: float = 300.0,
     crossproof_runner: Callable[..., Any] | None = None,
     external_authorization: str | None = None,
 ) -> dict[str, Any]:
     """Create an RFC skeleton and optionally enrich it via Crossproof `decide`."""
+    constraints = _constraints(must, forbid, anchors, must_change)
     verifier_mode = _normalize_verifier_mode(verifier)
-    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier)
+    artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier, risk=risk)
+    if profile:
+        heavy = high_risk_scope(profile, must_change)
+        resolve_crossproof_policy(profile=profile, stage="discuss", tier=tier, risk=risk, heavy=heavy,
+                                  cli_verifier=verifier_mode, cli_bin=crossproof_bin)
+        artifact["discussion_profile"] = {
+            "project_id": profile["project_id"],
+            "policy_sha256": verification_fingerprint(profile),
+            "heavy": heavy,
+        }
     from gateforge.routing.config import default_state_root
     from gateforge.routing.quota import check_unscoped_launch
     if verifier != "none":
@@ -741,7 +811,7 @@ def build_rfc_with_verifier(
         verifier=verifier_mode,
         tier=tier,
         repo_path=repo_path,
-        must=must,
+        must=[*must, *(f"Required change: {path}" for path in must_change)],
         forbid=forbid,
         anchors=anchors,
         crossproof_bin=crossproof_bin,
@@ -756,17 +826,19 @@ def build_rfc_with_verifier(
         artifact["verifier"].update(verifier_meta)
     elif verifier_mode != "none":
         artifact["verifier"] = verifier_meta
-    return _redact_artifact(artifact)
+    return _seal_draft(artifact, constraints)
 
 
-def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M") -> dict[str, Any]:
+def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M", risk: str = "normal") -> dict[str, Any]:
     """Create a structured, promotable RFC skeleton (zero model invocations)."""
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
     norm_tier = str(tier or "M").strip().upper()
     if norm_tier not in {"S", "M", "L"}:
         raise ValueError(f"Unsupported tier {tier!r}; allowed: ['S', 'M', 'L']")
-    track = "heavy" if norm_tier == "L" else ("fast" if norm_tier == "S" else "standard")
+    if risk not in {"normal", "high"}:
+        raise ValueError("Invalid risk")
+    track = "heavy" if risk == "high" or norm_tier == "L" else ("fast" if norm_tier == "S" else "standard")
     rid = rfc_id or ("rfc_" + uuid.uuid4().hex[:12])
     clean_topic = redact_text(topic)
     item = {
@@ -774,9 +846,9 @@ def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M")
         "title": clean_topic,
         "objective": clean_topic,
         "root_cause": f"Stage 0 discussion topic: {clean_topic}",
-        "status": "approved",
+        "status": "draft",
         "tier": norm_tier,
-        "risk": "normal",
+        "risk": risk,
         "track": track,
         "task_kind": "feature",
         "acceptance_criteria": [
@@ -794,6 +866,8 @@ def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M")
     artifact = {
         "schema_version": "rfc.v1",
         "rfc_id": rid,
+        "tier": norm_tier,
+        "risk": risk,
         "topic": clean_topic,
         "created_at": utc_now_iso(),
         "families": [],
@@ -804,20 +878,7 @@ def make_rfc_skeleton(*, topic: str, rfc_id: str | None = None, tier: str = "M")
         "proposed_items": [item],
         "promoted_contract_ids": [],
     }
-    return _redact_artifact(artifact)
-
-
-def _is_approved_item(item: dict[str, Any], *, explicit: bool) -> bool:
-    approved = item.get("approved")
-    if isinstance(approved, bool):
-        return approved
-    status = item.get("status")
-    if isinstance(status, str) and status.strip():
-        return status.strip().lower() in APPROVED_STATUSES
-    decision = item.get("decision")
-    if isinstance(decision, str) and decision.strip():
-        return decision.strip().lower() in APPROVED_STATUSES
-    return explicit
+    return _seal_draft(artifact, _constraints((), (), (), ()))
 
 
 def _normalize_acceptance_criteria(raw: Any, *, fallback: str) -> list[dict[str, Any]]:
@@ -844,6 +905,11 @@ def promote_rfc_to_task_contracts(
     project_id: str,
     repo_id: str,
     items: list[dict] | None = None,
+    approve_draft: bool = False,
+    github_issue: int | None = None,
+    linear_id: str | None = None,
+    closes_issue: bool = False,
+    config_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Promote approved RFC items into validated task_contract.v1 dicts.
 
@@ -854,10 +920,28 @@ def promote_rfc_to_task_contracts(
     if not path.exists():
         raise FileNotFoundError(f"RFC artifact not found: {path}")
     artifact = json.loads(path.read_text(encoding="utf-8"))
-    explicit_items = items is not None
-    raw_items: Any = items if explicit_items else (artifact.get("proposed_items") or artifact.get("items") or [])
-    if not isinstance(raw_items, list):
-        raise ValueError("RFC items must be a list")
+    revision = _draft_digest(artifact)
+    if artifact.get("rfc_id") != rfc_id or artifact.get("draft_sha256") != revision:
+        raise ValueError("Legacy or changed RFC requires a fresh draft")
+    if approve_draft is not True:
+        return []
+    proposals = artifact["proposed_items"]
+    raw_items = proposals if items is None else items
+    if not isinstance(raw_items, list) or any(item not in proposals for item in raw_items):
+        raise ValueError("Approval must refer to stored drafts")
+    if (type(closes_issue) is not bool or (closes_issue and github_issue is None and linear_id is None)
+            or (github_issue is not None and (type(github_issue) is not int or github_issue <= 0))
+            or (linear_id is not None and (not isinstance(linear_id, str) or not linear_id.strip()
+                                          or linear_id != linear_id.strip()))):
+        raise ValueError("Invalid issue authorization")
+    refs = {"closes": closes_issue}
+    if github_issue is not None:
+        refs["github_issue"] = github_issue
+    if linear_id is not None:
+        refs["linear_id"] = linear_id
+    if len(refs) > 1 and len(raw_items) != 1:
+        raise ValueError("Approve one task per external issue binding")
+    constraints = artifact["constraints"]
 
     top_verifier = artifact.get("verifier")
     rfc_used_crossproof = isinstance(top_verifier, dict) and top_verifier.get("used") == "crossproof"
@@ -868,24 +952,18 @@ def promote_rfc_to_task_contracts(
             or str(top_verifier.get("disposition") or "").upper() != "ADOPT"
             or not str(top_verifier.get("winner_cid") or "").strip()
         ):
-            # Refuse promoting any item from a Crossproof-verified RFC that did not reach ADOPT.
-            approved_present = any(
-                isinstance(raw, dict) and _is_approved_item(dict(raw), explicit=explicit_items)
-                for raw in raw_items
-            )
-            if approved_present:
-                raise ValueError(
-                    "Refusing to promote items from Crossproof RFC without verified ok=True, exit_code=0, disposition=ADOPT"
-                )
             return []
 
+    profile = load_project_profile(project_id, config_root=config_root)
+    source = artifact.get("discussion_profile")
+    target_sha = verification_fingerprint(profile)
+    if source and (source["project_id"] != project_id or source["policy_sha256"] != target_sha):
+        raise ValueError("RFC_VERIFICATION_POLICY_CHANGED: refresh the draft for the target project")
     contracts: list[dict[str, Any]] = []
     for idx, raw in enumerate(raw_items):
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or raw.get("status") != "draft":
             continue
         item = dict(raw)
-        if not _is_approved_item(item, explicit=explicit_items):
-            continue
         item_id = str(item.get("item_id") or item.get("id") or f"item-{idx + 1}")
         objective = str(
             item.get("objective")
@@ -905,6 +983,10 @@ def promote_rfc_to_task_contracts(
             item.get("acceptance_criteria", item.get("acceptance")),
             fallback=objective,
         )
+        for role, values in constraints.items():
+            for number, value in enumerate(values, 1):
+                acceptance_criteria.append({"id": f"USER-{role.upper()}-{number}",
+                                            "desc": f"[{role}] {value}", "verify_type": "manual"})
         decision_evidence = item.get("decision_evidence")
         if rfc_used_crossproof:
             # Never synthesize or copy winner evidence onto an item whose decision_evidence was stripped/emptied.
@@ -918,7 +1000,7 @@ def promote_rfc_to_task_contracts(
                 )
             top_winner = str(top_verifier.get("winner_cid") or "").strip()
             ev_cid = str(decision_evidence.get("candidate_cid") or "").strip()
-            if not ev_cid or (ev_cid.lower() != item_id.lower() and ev_cid != top_winner):
+            if not ev_cid or ev_cid.lower() != item_id.lower():
                 raise ValueError(
                     f"Refusing to promote item {item_id!r}: candidate_cid {ev_cid!r} does not match item"
                 )
@@ -939,25 +1021,44 @@ def promote_rfc_to_task_contracts(
                 raise ValueError(
                     "Refusing to promote item with non-ADOPT or incomplete Crossproof decision_evidence"
                 )
-        run_id = str(item.get("run_id") or f"{rfc_id}-{item_id}")
+        run_id = f"{rfc_id}-{item_id}"
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id) or any(c["run_id"] == run_id for c in contracts):
+            raise ValueError("Invalid or duplicate promoted id")
+        risk = "high" if "high" in (item.get("risk"), artifact.get("risk")) else str(item.get("risk") or "normal")
+        if not isinstance(item.get("expected_paths", []), list):
+            raise ValueError("Invalid proposed paths")
         contract = make_task_contract(
             run_id=run_id,
             project_id=project_id,
             repo_id=repo_id,
             tier=str(item.get("tier") or "M"),
-            risk=str(item.get("risk") or "normal"),
-            track=str(item.get("track") or "standard"),
+            risk=risk,
+            track="heavy" if risk == "high" else str(item.get("track") or "standard"),
             task_kind=str(item.get("task_kind") or "feature"),
             objective=objective,
             root_cause=root_cause,
             acceptance_criteria=acceptance_criteria,
-            expected_paths=list(item.get("expected_paths") or []),
+            expected_paths=list(dict.fromkeys([*(item.get("expected_paths") or []), *constraints["must_change"]])),
+            must_change_paths=constraints["must_change"],
             shared_domains=list(item.get("shared_domains") or []),
             depends_on=list(item.get("depends_on") or []),
-            issue_refs=item.get("issue_refs") or {"closes": False},
+            issue_refs=refs,
             api_contract_diff=item.get("api_contract_diff"),
             decision_evidence=decision_evidence if isinstance(decision_evidence, dict) else None,
         )
+        contract["constraints"] = constraints
+        heavy = bool((source or {}).get("heavy")) or high_risk_scope(profile, contract["expected_paths"])
+        if heavy:
+            contract["track"] = "heavy"
+        contract["rfc_policy"] = {
+            "tier": artifact["tier"], "risk": artifact["risk"], "heavy": heavy,
+            "target_policy_sha256": target_sha,
+            "discuss_bin_sha256": (top_verifier or {}).get("bin_sha256"),
+        }
+        require_assignment_policy(contract, profile)
+        contract["approval"] = {"rfc_id": rfc_id, "draft_sha256": revision,
+                                "approved_at": utc_now_iso(), "actor": local_actor()}
+        artifact.setdefault("approvals", {})[run_id] = {**contract["approval"], "contract_sha256": digest(contract)}
         contracts.append(contract)
 
     promoted = list(artifact.get("promoted_contract_ids") or [])

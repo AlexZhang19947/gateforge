@@ -286,7 +286,10 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
         self.assertEqual(res_sh["verifier"], "crossproof")
         self.assertEqual(res_sh["source"], "profile")
 
-        # CLI explicit override always wins
+        # Explicitly advisory policies permit an override
+        with self.assertRaisesRegex(ConfigError, "CROSSPROOF_REQUIRED"):
+            resolve_crossproof_policy(profile=prof, stage="verify", tier="L", risk="high", cli_verifier="none")
+        prof["crossproof"]["required"] = False
         res_cli_none = resolve_crossproof_policy(
             profile=prof, stage="verify", tier="L", risk="high", cli_verifier="none"
         )
@@ -364,6 +367,8 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
             )
             _make_fake_trace_dir(repo, "run_other_newer")
             run_trace = _make_fake_trace_dir(repo, "run_m_normal")
+            from offline_adapters import bind_trace_fixture
+            bind_trace_fixture(run_trace, state_root, "run_m_normal")
             cmds_m: list[list[str]] = []
             res_m = run_independent_verify(
                 run_id="run_m_normal",
@@ -391,6 +396,7 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
                 base_sha=base_sha,
                 head_sha=head_sha,
             )
+            profile["crossproof"]["required"] = False
             cmds_ov: list[list[str]] = []
             res_ov = run_independent_verify(
                 run_id="run_m_override",
@@ -518,6 +524,8 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
                 head_sha=head_sha,
             )
             run_trace = _make_fake_trace_dir(repo, "run_drv_high")
+            from offline_adapters import bind_trace_fixture
+            bind_trace_fixture(run_trace, state_root, "run_drv_high")
             dry_h = drive_run_pipeline(
                 run_id="run_drv_high",
                 until="verify",
@@ -607,7 +615,7 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
             self.assertEqual(rc_m, 1)
             self.assertIn("unavailable", err_m.getvalue().lower())
 
-            # 3) discuss --project demo --tier M --verifier none -> CLI override wins, exits 0
+            # 3) discuss --project demo --tier M --verifier none -> cannot bypass required policy
             out_ov = io.StringIO()
             with redirect_stdout(out_ov):
                 rc_ov = cli_main(
@@ -627,7 +635,7 @@ class TestProfileCrossproofPolicy(unittest.TestCase):
                         "Medium design with override",
                     ]
                 )
-            self.assertEqual(rc_ov, 0)
+            self.assertNotEqual(rc_ov, 0)
 
             # 4) verify --dry-run reflects profile policy & auto_trace_dir binding
             _setup_run_in_verify(
