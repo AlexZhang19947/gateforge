@@ -154,17 +154,48 @@ class GitHubClient:
                                          body: str, *, before_write=None) -> dict[str, Any]:
         tag = f"{LINKBACK_MARKER} <!-- run:{run_id} -->"
         full_body = f"{tag}\n{body}"
-        comments = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}/comments")
+        existing_id: int | str | None = None
+        page = 1
+        max_pages = 100
+        seen_comment_ids: set[int | str] = set()
+        while True:
+            if page > max_pages:
+                raise GitHubAPIError(
+                    f"Comments pagination exceeded {max_pages} pages for {owner}/{repo}#{issue_number}"
+                )
+            comments = self._request(
+                "GET",
+                f"/repos/{owner}/{repo}/issues/{issue_number}/comments?per_page=100&page={page}",
+            )
+            if not isinstance(comments, list):
+                raise GitHubAPIError(
+                    f"Unexpected comments payload for {owner}/{repo}#{issue_number} (page {page})"
+                )
+            page_ids: set[int | str] = set()
+            for c in comments:
+                if isinstance(c, dict):
+                    cid = c.get("id")
+                    if isinstance(cid, (int, str)):
+                        page_ids.add(cid)
+                    if tag in str(c.get("body", "")):
+                        existing_id = cid
+                        break
+            if existing_id is not None or len(comments) < 100:
+                break
+            if page_ids and page_ids.issubset(seen_comment_ids):
+                raise GitHubAPIError(
+                    f"Stalled comments pagination for {owner}/{repo}#{issue_number} (page {page})"
+                )
+            seen_comment_ids.update(page_ids)
+            page += 1
         if before_write is not None:
             before_write()
-        if isinstance(comments, list):
-            for c in comments:
-                if tag in str(c.get("body", "")):
-                    return self._request(
-                        "PATCH",
-                        f"/repos/{owner}/{repo}/issues/comments/{c['id']}",
-                        {"body": full_body},
-                    )
+        if existing_id is not None:
+            return self._request(
+                "PATCH",
+                f"/repos/{owner}/{repo}/issues/comments/{existing_id}",
+                {"body": full_body},
+            )
         return self._request(
             "POST",
             f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
