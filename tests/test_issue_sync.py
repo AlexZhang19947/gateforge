@@ -187,7 +187,7 @@ class TestIssueSync(unittest.TestCase):
                     goal="Fix #42",
                     gh_issue=42,
                     config_root=cfg,
-                    github_client=gh, state_root=self.state_root,
+                    github_client=gh, state_root=self.state_root, lookup_issue=True,
                 )
             self.assertEqual(plan["target_base_branch"], "develop")
             self.assertEqual(plan["gh_issue"], 42)

@@ -36,11 +36,18 @@ class RecoveryTests(unittest.TestCase):
         return run_independent_verify(run_id=self.run_id, repo_path=wt, state_root=self.state, ci_exit_code=0,
                                       reviewer_adapter_override=self.reviewer)
 
+    def assert_readable_checkpoint(self):
+        from gateforge.ops.inspection import inventory
+        model = inventory(self.state, details=True)[2][self.run_id][-1]
+        self.assertEqual(model["action"], "CONTINUE_ORIGINAL", model)
+        self.assertFalse(model["may_redispatch"])
+
     def test_review_result_survives_downstream_crash(self):
         self.assertTrue(self.drive()["ok"])
         with patch("gateforge.ops.verify_and_pr._run_post_verify_crossproof", side_effect=LostProcess):
             with self.assertRaises(LostProcess):
                 self.verify()
+        self.assert_readable_checkpoint()
         with patch("gateforge.ops.verify_and_pr.delivery_adapter", side_effect=AssertionError("reopened")):
             self.assertEqual(self.verify()["phase"], "MERGE")
         self.assertEqual(self.reviewer.calls, 1)
@@ -49,8 +56,36 @@ class RecoveryTests(unittest.TestCase):
         with patch("gateforge.ops.drive._collect_git_facts", side_effect=LostProcess):
             with self.assertRaises(LostProcess):
                 self.drive()
+        self.assert_readable_checkpoint()
         with patch("gateforge.ops.drive.delivery_adapter", side_effect=AssertionError("reopened")):
             self.assertEqual(self.drive()["phase"], "VERIFY")
+        self.assertEqual(self.coder.calls, 1)
+
+    def test_truncated_checked_handoff_is_manual(self):
+        from gateforge.core.model_invocation import pending, summary
+        with patch("gateforge.ops.drive.execution.bind_execution", side_effect=LostProcess):
+            with self.assertRaises(LostProcess):
+                self.drive()
+        self.assert_readable_checkpoint()
+        checkpoint = json.loads(pending(self.store, self.run_id)["checkpoint"])
+        from copy import deepcopy
+        from gateforge.ops.inspection import inventory
+        for field in ("source", "native_steps", "meter"):
+            broken = deepcopy(checkpoint)
+            del broken["verification"][field]
+            with self.store.transaction(run_id=self.run_id) as db:
+                db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(broken),))
+            self.assertEqual(summary(self.store, self.store.get_run(self.run_id))["action"],"MANUAL_REQUIRED")
+            self.assertEqual(inventory(self.state,details=True)[2][self.run_id][-1]["action"],"MANUAL_REQUIRED")
+        checkpoint["verification"]["completed"] = False
+        with self.store.transaction(run_id=self.run_id) as db:
+            db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(checkpoint),))
+        self.assertEqual(summary(self.store, self.store.get_run(self.run_id))["action"],"MANUAL_REQUIRED")
+        checkpoint["verification"]["completed"] = True
+        checkpoint["handoff"] = {"run_id":self.run_id}
+        with self.store.transaction(run_id=self.run_id) as db:
+            db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(checkpoint),))
+        self.assertEqual(summary(self.store, self.store.get_run(self.run_id))["action"],"MANUAL_REQUIRED")
         self.assertEqual(self.coder.calls, 1)
 
     def test_ac77_prepared_but_not_dispatched(self):
@@ -58,6 +93,7 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(Attempt, "dispatch", side_effect=LostProcess):
             with self.assertRaises(LostProcess):
                 self.drive()
+        self.assert_readable_checkpoint()
         self.assertEqual(pending(self.store, self.run_id)["state"], "PREPARED")
         self.assertEqual(self.coder.calls, 0)
         self.assertTrue(self.drive()["ok"])

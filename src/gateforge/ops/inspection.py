@@ -242,7 +242,7 @@ def _inventory_db(path, details):
 
 
 def _business_facts(db, run):
-    from gateforge.core.model_invocation import pending_summary
+    from gateforge.core.model_invocation import pending_row, pending_summary
     from gateforge.core.store import ControlPlaneStore
     from gateforge.core.wal import WAL_NON_TERMINAL_FOR_RESUME
     rid = run["run_id"]
@@ -251,15 +251,7 @@ def _business_facts(db, run):
     manual = [s for s in states if s == "MANUAL_REQUIRED"]
     receipts = ControlPlaneStore.decode_receipts(db.execute(
         "SELECT * FROM receipts WHERE run_id=? ORDER BY receipt_id", (rid,)))
-    try:
-        row = db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch "
-                         "FROM model_invocations WHERE run_id=? AND state NOT IN "
-                         "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
-    except sqlite3.OperationalError as exc:
-        if str(exc) != "no such table: model_invocations":
-            raise
-        row = None
-    return pending, manual, receipts, pending_summary(row, run)
+    return pending, manual, receipts, pending_summary(pending_row(db, rid), run, db=db)
 
 
 def probe_view(db, rid, status, seals, conflicts):
@@ -310,11 +302,26 @@ def inventory(state_root: Path, project_id=None, run_id=None, *, details=False, 
                 runs = ControlPlaneStore.decode_runs(db.execute("SELECT *" + query + " ORDER BY created_at DESC", args))
                 facts = {r["run_id"]:_business_facts(db, r) for r in runs if details and r["status"] == "RUNNING"}
                 return {}, runs, facts
-            conflicts = conflicting_runs(db)
+            try:
+                conflicts = conflicting_runs(db)
+            except sqlite3.OperationalError as exc:
+                if str(exc) not in {"no such column: m." + k for k in ("candidate", "checkpoint", "fingerprint")}:
+                    raise
+                # Historical projection only. Incomplete protocol data can
+                # never release a reservation, invoke a callback or prove a seal.
+                for rid, _, status in rows:
+                    result[rid] = {"run_ref": digest(rid), "action": "MANUAL_REQUIRED",
+                                   "reason": "INCOMPLETE_LEDGER", "capacity_held": True,
+                                   "may_redispatch": False, "status": status if status in VALID_STATUSES else "UNKNOWN"}
+                return result, list(result.values()), {}
             for rid, repo, status in rows:
                 if not reserved(rid, repo, status):
                     result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",
                                    "status": status if status in VALID_STATUSES else "UNKNOWN"}
+                    if rid in conflicts or db.execute(
+                            "SELECT 1 FROM model_invocations WHERE run_id=? AND state NOT IN "
+                            "('APPLIED','FAILED_CONFIRMED','REJECTED') LIMIT 1", (rid,)).fetchone():
+                        result[rid].update(action="MANUAL_REQUIRED", may_redispatch=False, capacity_held=True)
                     continue
                 result[rid] = probe_view(db, rid, status, seals, conflicts)
         return result, list(result.values()), {}

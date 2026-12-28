@@ -147,7 +147,7 @@ def conflicting_runs(conn):
             conflicts.add(rid)
     rows = conn.execute(
         "SELECT m.run_id,m.owner_epoch,m.attempt_id,m.request_id,m.phase,m.role,m.round,m.candidate,"
-        "m.state,m.checkpoint,m.fingerprint,r.repo_id,r.branch_name,r.worktree_path,r.routing_snapshot_json "
+        "m.state,CAST(m.checkpoint AS BLOB),m.fingerprint,r.repo_id,r.branch_name,r.worktree_path,r.routing_snapshot_json "
         "FROM model_invocations m LEFT JOIN runs r ON r.run_id=m.run_id")
     for rid, epoch, aid, req, phase, role, n, candidate, state, raw, fp, repo, branch, work, route in rows:
         try:

@@ -33,6 +33,8 @@
 
 > **Current development build** · Live Go operations require independent host custody. External Crossproof execution is disabled on every platform pending verified isolation. The commands below describe supported interfaces and tagged releases. See [setup and current limits](docs/SETUP.md).
 
+[Passive local handoffs](docs/LOCAL.md) support reports, patches, independent commits and sequential review without launching any agent.
+
 > Development builds offer `init --original-route` for Orca coordination, Go coding and independent Codex review. Inspect the six cases in project doctor and `delivery_readiness` in the plan. Templates grant no execution rights. Accept a draft explicitly before passing one contract with `run --contract`.
 
 ## Why Developers Switch to GateForge

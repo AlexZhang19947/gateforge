@@ -217,6 +217,10 @@ def reconcile_runs_readonly(
                 "running_runs": sum(r["status"] == "RUNNING" for r in probes.values()),
                 "sealed_runs": [r for r in probes.values() if r["action"] == "SEALED"],
                 "scope": "STATIC_ONLY", "orphan_candidates": manual, "runs": list(probes.values())}
+    for run in runs:
+        model = facts.get(run["run_id"], (None,))[-1]
+        if model:
+            run["model_invocation"] = model
     if os.name != "posix":
         return {"read_only":True, "side_effects":"none", "db_exists":True, "total_runs":count,
                 "running_runs":sum(r["status"] == "RUNNING" for r in runs),

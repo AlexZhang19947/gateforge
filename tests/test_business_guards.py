@@ -233,6 +233,9 @@ class BusinessGuards(unittest.TestCase):
         with patch("gateforge.ops.issue_sync._build_client",return_value=gh) as client, \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(main(args),0)
+            client.assert_not_called()
+            args.append("--lookup-issue")
+            self.assertEqual(main(args),0)
             self.assertEqual(gh.get_issue.call_count,1)
             seed_ledger(state)
             before={f:f.read_bytes() for f in state.iterdir() if f.is_file()}
@@ -390,8 +393,8 @@ class BusinessGuards(unittest.TestCase):
         client=Mock()
         client.branch_sha.side_effect=after
         fn=_build_pr_dispatch_fn(state_root=self.root,run_id="business")
-        with patch("gateforge.cli.resolve_github_token",return_value="synthetic"), \
-             patch("gateforge.cli.GitHubClient",return_value=client), self.assertRaises(TransitionError):
+        with patch("gateforge.adapters.integrations.github.resolve_github_token",return_value="synthetic"), \
+             patch("gateforge.adapters.integrations.github.GitHubClient",return_value=client), self.assertRaises(TransitionError):
             fn({"run_id":"business","owner_epoch":1,"repo_id":"github:org/sample",
                 "branch_name":"topic","head_sha":"a"*40})
         client.branch_sha.assert_called_once()
@@ -631,8 +634,8 @@ class BusinessGuards(unittest.TestCase):
                             "head_branch":"topic","base_sha":"b"*40,"merge_tree_sha":"c"*40,
                             "candidate_id":"fixture"},
                         dispatch_fn=lambda r:fn({**r,"owner_epoch":1}))
-                with patch("gateforge.cli.resolve_github_token",return_value="synthetic"), \
-                     patch("gateforge.cli.GitHubClient",return_value=client):
+                with patch("gateforge.adapters.integrations.github.resolve_github_token",return_value="synthetic"), \
+                     patch("gateforge.adapters.integrations.github.GitHubClient",return_value=client):
                     if outcome=="normal":
                         self.assertEqual(send()["state"],"CONFIRMED")
                         client.create_pull_request.assert_called_once()

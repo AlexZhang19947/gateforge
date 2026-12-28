@@ -145,19 +145,128 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
         from gateforge.ops.inspection import probe_index
         entries, _ = probe_index(store.db_path.parent, run_id=run["run_id"])
         return entries.get(run["run_id"])
-    return pending_summary(pending(store, run["run_id"]), run)
+    with closing(store._connect()) as db:
+        return pending_summary(pending_row(db, run["run_id"]), run, db=db)
 
 
-def pending_summary(row, run):
+def pending_row(db, rid):
+    columns = {"candidate":"candidate", "fingerprint":"fingerprint",
+               "checkpoint":"CAST(checkpoint AS BLOB) AS checkpoint"}
+    def current():
+        return db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch," + ",".join(columns.values()) +
+                          " FROM model_invocations WHERE run_id=? AND state NOT IN "
+                          "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
+    while True:
+        try:
+            row = current()
+            break
+        except sqlite3.OperationalError as exc:
+            if str(exc) == "no such table: model_invocations":
+                row = None
+                break
+            missing = str(exc).removeprefix("no such column: ")
+            if missing not in columns or columns[missing].startswith("NULL"):
+                raise
+            columns[missing] = "NULL AS " + missing
+    return row
+
+
+def _recoverable(row, run, saved, inputs, db):
+    """A hint for the original controller only. Never grants a new dispatch."""
+    phase, state = row["phase"], row["state"]
+    implementation = phase == "IMPLEMENT"
+    route = run["routing_snapshot"]
+    current = run["active_candidate_id"] or ""
+    key = digest([run["run_id"], phase, row["role"], row["round"], current,
+                  len(route.get("switch_history", []))])
+    if (row["request_id"] != key or row["round"] != run["round"] + int(implementation)
+            or phase != run["phase"] or row["candidate"] != current
+            or row["role"] != ("slot:coder" if implementation else "slot:auditor")
+            or row["fingerprint"] != digest([route, run["repo_id"], run["branch_name"],
+                                             run["worktree_path"], inputs])):
+        return False
+    required = ("base_sha", "input_head", "checks", "profile") if implementation else ("ci", "head", "task")
+    if not all(isinstance(inputs.get(k), str) and inputs[k] for k in (*required, "prompt")):
+        return False
+    if state == "PREPARED":
+        return True
+    proof = saved["verification"]
+    slot = route["frozen_slots"][row["role"]]
+    if (not isinstance(proof.get("source"), str) or not proof["source"]
+            or not isinstance(proof.get("native_steps"), list)
+            or proof.get("completed") is not True or proof.get("slot") != row["role"]
+            or proof.get("identity_status") != "VERIFIED" or proof.get("track") != run["track"]
+            or proof.get("actual_model") != slot["model"] or proof.get("declared_model") != slot["model"]
+            or proof.get("requested_variant") != slot.get("effort", "medium")
+            or proof.get("verified") is not True or proof.get("request_id") != key
+            or proof.get("invocation_id") != row["attempt_id"] or proof.get("origin") != inputs["origin"]):
+        return False
+    # RESULT can precede the receipt write. Once one exists, a changed
+    # checkpoint cannot be projected over the original receipt.
+    if db is not None:
+        from gateforge.core.metering import unique_fields
+        rows = db.execute("SELECT CAST(payload_json AS BLOB) FROM receipts WHERE run_id=? "
+                          "AND receipt_type='model_verification'", (run["run_id"],))
+        matches = [r for raw, in rows if (r := json.loads(raw, object_pairs_hook=unique_fields)).get(
+            "invocation_id") == row["attempt_id"]]
+        if matches and (len(matches) != 1 or digest(matches[0]) != digest(redact_obj(proof))):
+            return False
+        if not matches and state != "RESULT":
+            return False
+    if not implementation:
+        return (state == "RESULT" and isinstance(saved["findings"], list)
+                and saved["answer"]["findings"] == saved["findings"]
+                and proof["answer_digest"] == digest(saved["answer"])
+                and proof["findings_digest"] == digest(saved["findings"]))
+    if (proof.get("round") != row["round"] or proof.get("owner_epoch") != row["owner_epoch"]
+            or proof.get("input_head") != inputs["input_head"] or proof.get("routing_digest") != digest(route)
+            or proof.get("request_digest") != inputs["prompt"]):
+        return False
+    import re
+    if (not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved["tree"])
+            or not re.fullmatch(r"[a-f0-9]{64}", saved["paths_digest"]) or type(saved["changed"]) is not bool):
+        return False
+    if state in ("RESULT", "COMMITTING"):
+        return True
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved["head"]):
+        return False
+    if state == "CHECKED":
+        from gateforge.contracts.schemas import validate_execution_handoff
+        handoff = saved["handoff"]
+        validate_execution_handoff(handoff, task_kind=run["task_kind"])
+        return (handoff["run_id"] == run["run_id"] and handoff["owner_epoch"] == run["owner_epoch"]
+                and handoff["round"] == row["round"] and handoff["candidate"]["head_sha"] == saved["head"]
+                and handoff["candidate"]["base_sha"] == inputs["base_sha"]
+                and handoff["control_plane_facts"]["secret_scan_ok"] is True)
+    return state == "COMMITTED"
+
+
+def pending_summary(row, run, *, db=None):
     if not row:
         return None
-    stored = json.loads(row["checkpoint"] or "{}")
-    inputs = stored.get("input", {})
-    legacy = ("origin" not in inputs or row["phase"] == "IMPLEMENT" and "format_version" not in inputs
-              or row["phase"] == "VERIFY" and "ci" not in inputs)
+    from gateforge.core.metering import unique_fields
+    try:
+        stored = json.loads(row["checkpoint"], object_pairs_hook=unique_fields)
+        inputs = stored.get("input", {})
+        if not isinstance(inputs, dict):
+            raise ValueError("Invalid invocation input")
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
+                "action": "MANUAL_REQUIRED", "reason": "INVALID_CHECKPOINT", "may_redispatch": False}
+    legacy = (inputs.get("origin") not in ("native", "rehearsal")
+              or row["phase"] == "IMPLEMENT" and (type(inputs.get("format_version")) is not int
+                                                  or inputs["format_version"] != 2)
+              or row["phase"] == "VERIFY" and (not isinstance(inputs.get("ci"), str) or not inputs["ci"])
+              or row["phase"] not in {"IMPLEMENT", "VERIFY"} or row["state"] not in TRANSITIONS)
     uncertain = legacy or stored.get("protected_output") or row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]
+    if not uncertain:
+        try:
+            uncertain = not _recoverable(row, run, stored, inputs, db)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
+            uncertain = True
     return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
             "action": "MANUAL_REQUIRED" if uncertain else "CONTINUE_ORIGINAL",
+            **({"reason": "INCOMPLETE_CHECKPOINT"} if uncertain and row["state"] not in UNRESOLVED else {}),
             **({"reason": "LEGACY_CHECKPOINT_REQUIRES_MANUAL_REVIEW"} if legacy else {}),
             **({"reason": "PROTECTED_OUTPUT_REQUIRES_REVIEW"} if stored.get("protected_output") else {}),
             "may_redispatch": False}

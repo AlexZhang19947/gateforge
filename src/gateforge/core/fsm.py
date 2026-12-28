@@ -314,7 +314,13 @@ class RunStateMachine:
         high_risk_paths: list[str] | None = None,
         extra_pre_commit_check: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
+        return self._accept_handoff(run_id, expected_epoch, handoff, high_risk_paths, extra_pre_commit_check)
+
+    def _accept_handoff(self, run_id, expected_epoch, handoff, high_risk_paths,
+                        extra_pre_commit_check=None, *, handback=False):
         run = self.store.business_run(run_id)
+        if handback and (run["status"] != "TAKEN_OVER" or run["owner_epoch"] != expected_epoch):
+            raise TransitionError("Handback owner changed")
         validate_execution_handoff(handoff, task_kind=run["task_kind"], control_plane_verified=True)
         from gateforge.verification.pre_handoff import validate_handoff_scope
         tasks = self.store.get_contracts(run_id, "task_contract.v1")
@@ -342,7 +348,7 @@ class RunStateMachine:
 
         def _save_handoff_in_tx(conn: Any) -> None:
             row = conn.execute(
-                "SELECT phase, status, phase_results_json FROM runs WHERE run_id = ?",
+                "SELECT phase, status, phase_results_json, round, track, active_candidate_id FROM runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
             if row is None:
@@ -351,7 +357,19 @@ class RunStateMachine:
                 raise TransitionError(
                     f"Cannot submit handoff when run {run_id} is in phase {row['phase']!r}"
                 )
-            if row["status"] in HALTING_STATUSES:
+            if handback:
+                if (row["status"] != "TAKEN_OVER" or row["round"] + 1 != handoff["round"]
+                        or any(row[key] != run[key] for key in ("phase", "track", "active_candidate_id"))
+                        or json.loads(row["phase_results_json"]) != run["phase_results"]):
+                    raise TransitionError("Handback input changed")
+                originals = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? "
+                                         "AND schema_version='task_contract.v1'", (run_id,))
+                if [json.loads(r[0]) for r in originals] != tasks:
+                    raise TransitionError("Handback contract changed")
+                from gateforge.contracts.local import digest
+                self.store._append_event_tx(conn, run_id, expected_epoch + 1, "HUMAN_HANDBACK",
+                                            {"input": digest([handoff, high_risk_paths or []])})
+            elif row["status"] in HALTING_STATUSES:
                 raise TransitionError(
                     f"Cannot submit handoff when run {run_id} is in halting status {row['status']!r}"
                 )
@@ -394,6 +412,7 @@ class RunStateMachine:
             phase_results=results,
             require_no_blocking_wal=True,
             pre_commit_check=_save_handoff_in_tx,
+            increment_epoch=handback, include_result=handback,
             event_type="HANDOFF_ACCEPTED",
             event_payload={
                 "candidate_id": cid,
@@ -591,31 +610,36 @@ class RunStateMachine:
     ) -> dict[str, Any]:
         """Return control from human to FSM: increments epoch, preserves round, validates PreHandoffHook output."""
         run = self.store.business_run(run_id)
-        if run["status"] != "TAKEN_OVER":
-            raise TransitionError(f"handback requires TAKEN_OVER status, got {run['status']}")
-        if (run.get("phase_results") or {}).get("HIGH_RISK_GATE") == "WAITING_HUMAN":
-            raise TransitionError(
-                f"HIGH_RISK_GATE_REQUIRED: run {run_id} has pending HIGH_RISK_GATE; approve gate before handback"
-            )
-        if not handoff.get("human_authored", False):
-            raise ContractValidationError("handback execution_handoff must set human_authored=True")
-        if handoff.get("round") != max(1, int(run["round"]) + 1 if int(run["round"]) > 0 else 1):
-            # Preserve monotonic round progression without resetting to 1 when round > 0.
-            if int(run["round"]) > 0 and int(handoff.get("round", 0)) < int(run["round"]):
-                raise TransitionError(f"handback cannot reset round from {run['round']} to {handoff.get('round')}")
+        if (type(expected_epoch) is not int or not isinstance(handoff, dict)
+                or handoff.get("human_authored") is not True or handoff.get("run_id") != run_id
+                or type(handoff.get("round")) is not int or type(handoff.get("owner_epoch")) is not int
+                or handoff["owner_epoch"] != expected_epoch):
+            raise TransitionError("Human handback must match the original task and owner")
+        from copy import deepcopy
+        from gateforge.contracts.local import digest
+        material, paths = deepcopy((handoff, high_risk_paths or []))
+        original = digest([material, paths])
+        material["owner_epoch"] = expected_epoch + 1
 
-        bumped = self.store.update_run_cas(
-            run_id,
-            expected_epoch,
-            increment_epoch=True,
-            expected_phase=run["phase"], expected_status="TAKEN_OVER",
-            status="RUNNING",
-            event_type="HUMAN_HANDBACK",
-        )
-        new_epoch = bumped["owner_epoch"]
-        handoff = dict(handoff)
-        handoff["owner_epoch"] = new_epoch
-        return self.submit_handoff(run_id, new_epoch, handoff, high_risk_paths=high_risk_paths)
+        def unchanged(conn):
+            if digest([handoff, high_risk_paths or []]) != original:
+                raise TransitionError("Human submission changed before acceptance")
+        if run["status"] != "TAKEN_OVER":
+            # Only the exact accepted submission may be retried after a lost response.
+            events = self.store.list_events(run_id)
+            for first, second in zip(events, events[1:]):
+                if (first["owner_epoch"] == second["owner_epoch"] == expected_epoch + 1
+                        and first["event_type"] == "HUMAN_HANDBACK"
+                        and first["payload"].get("input") == digest([material, paths])
+                        and second["event_type"] == "HANDOFF_ACCEPTED"
+                        and second["payload"].get("result")):
+                    return second["payload"]["result"]
+            raise TransitionError("Handback requires a current takeover")
+        if run["round"] + 1 != material["round"]:
+            raise TransitionError("Handback must advance exactly one round")
+        # update_run_cas executes the handoff guard, contract, epoch and events
+        # inside one transaction, including the final pending-WAL check.
+        return self._accept_handoff(run_id, expected_epoch, material, paths, unchanged, handback=True)
 
     def abort(self, run_id: str, expected_epoch: int, reason: str = "") -> dict[str, Any]:
         return self.transition(
