@@ -1,6 +1,6 @@
 # GateForge Setup & Configuration Guide
 
-> When all three tools are detected the development build retains Orca coordination, Go coding and Codex review. Real OpenCode, Go and Crossproof calls remain gated. See the [delivery contract](DELIVERY.md).
+> **v3.0.0 note**: GateForge v3.0.0 replaces the legacy v2 `run`/`drive`/`discuss`/`verify`/`open-pr` CLI commands with the passive local coordination core ([`LOCAL.md`](LOCAL.md)) and pluggable `gateforge.agents` layer ([`ARCHITECTURE.md`](ARCHITECTURE.md)). Sections below that reference v2 commands are kept for historical reference (full v2 stack is archived at tag `v2-legacy-archive`).
 
 
 Configure GateForge for your own AI subscriptions and repositories in under 2 minutes (macOS, Linux, and Windows).
