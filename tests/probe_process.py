@@ -14,8 +14,8 @@ sys.path[:0] = [str(ROOT), str(ROOT.parent / "src")]
 from gateforge.core.resolution import Refused
 from gateforge.core.resolution_audit import _chain
 from gateforge.core.snapshot import UnstableSnapshot
-from gateforge.ops.probe_lab import _Controller, rehearse
-from gateforge.ops.resolution_lab import OfflineLedger
+from labs.probe_lab import _Controller, rehearse
+from labs.resolution_lab import OfflineLedger
 from resolution_fixtures import Authorities, Witness, historical, paired, proposal
 
 

@@ -7,11 +7,11 @@ import time
 
 from gateforge.adapters.opencode_cli import GO_TITLE
 from gateforge.core.model_invocation import FENCE, digest
-from gateforge.core.probe_plan import PairedGrant, eligible
+from labs.probe_plan import PairedGrant, eligible
 from gateforge.core.resolution import Refused, reference, require
 from gateforge.core.resolution_audit import STAGES, _chain, _event, step_snapshot
 from gateforge.core.store import utc_now_iso
-from gateforge.ops.resolution_lab import OfflineLedger, _append
+from labs.resolution_lab import OfflineLedger, _append
 
 _ROLE = "slot:coder"
 _MODEL = "opencode-go/deepseek-v4.1-flash"

@@ -18,14 +18,14 @@ import time
 from typing import Callable, ContextManager, Protocol
 
 from gateforge.core.model_invocation import digest
-from gateforge.core.probe_plan import require_unused
+from labs.probe_plan import require_unused
 from gateforge.core.probe_origin import CustodyView, Origin
 from gateforge.core.resolution import (
     Approval, DECISIONS, RISK, Verifier, classify, evidence,
     reference, require, validate_approval,
 )
 from gateforge.core.resolution_audit import _chain, _event, _seal_ref
-from gateforge.core.resolution_schema import VERSION, _install
+from labs.resolution_schema import VERSION, _install
 from gateforge.core.snapshot import UnstableSnapshot, _exclude_local_handles, pinned_connection
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.resolution import Target, target
@@ -125,8 +125,9 @@ class OfflineLedger:
         self._path = self._root / "state.db"
         self._origin = self._path
         self._root_id = secrets.token_hex(32)
-        from gateforge.core import resolution, resolution_schema, resolution_audit, probe_plan, probe_origin
-        from gateforge.ops import resolution as review, probe_lab
+        from gateforge.core import resolution, resolution_audit, probe_origin
+        from gateforge.ops import resolution as review
+        from labs import resolution_schema, probe_plan, probe_lab
         self._build = digest([hashlib.sha256(Path(name).read_bytes()).hexdigest()
                               for name in (__file__, resolution.__file__, resolution_schema.__file__, review.__file__,
                                            resolution_audit.__file__, probe_plan.__file__, probe_origin.__file__,

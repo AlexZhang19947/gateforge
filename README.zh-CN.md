@@ -33,7 +33,7 @@
 
 > **当前开发版** · 真实 Go 操作需要独立宿主证明。跨平台隔离通过验收前，所有平台均禁用真实 Crossproof 执行。下文保留接口说明和已发布版本用法，详见[配置与当前限制](docs/SETUP.zh-CN.md)。
 
-[本地交接指南](docs/LOCAL.md)介绍如何接收报告、补丁和自主提交，按顺序完成独审与返工。此流程不启动智能体。
+[本地交接指南](docs/LOCAL.md)介绍如何接收报告、补丁和自主提交，按顺序完成独审与返工。此流程不启动智能体。[GateForge 3.0 架构说明](docs/ARCHITECTURE.md)列出了可插拔 `agents/` 层、已退役/外置模块与 M5 验收清单。
 
 > 开发版支持 `init --original-route` 保留 Orca 协调、Go 编码、Codex 独审。请先看 `doctor --project` 的六种组合和预览中的 `delivery_readiness`。模板不授予执行权限。讨论草稿须经明确确认，单个合同可用 `run --contract` 传入。
 

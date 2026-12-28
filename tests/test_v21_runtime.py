@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.adapters.codex_cli import CodexCliAdapter, codex_preflight
-from gateforge.adapters.go_authority import Grant, Observation, OfflineReservations, Scope, offline_store
+from labs.go_authority import Grant, Observation, OfflineReservations, Scope, offline_store
 from gateforge.adapters.go_runtime import require_host_custody
 from gateforge.adapters.process_utils import ProcessResult
 from gateforge.core.model_invocation import digest, uncertain

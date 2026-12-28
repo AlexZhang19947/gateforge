@@ -50,7 +50,7 @@ def _forbid(db, table, action, when=""):
 
 def _install(db, lab, backup_ref):
     """All DDL runs within the caller's transaction. No implicit executescript commit."""
-    from gateforge.ops.resolution_lab import OfflineLedger
+    from labs.resolution_lab import OfflineLedger
     require(type(lab) is OfflineLedger, "LAB_ONLY")
     lab._owned()
     files = db.execute("PRAGMA database_list").fetchall()

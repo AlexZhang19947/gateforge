@@ -21,9 +21,9 @@ from gateforge.core.wal import ExternalWAL
 from gateforge.ops.drive import drive_run_pipeline
 from gateforge.ops.inspection import inspect_invocation, probe_index
 from gateforge.ops.orchestrator import resume_run_pipeline
-from gateforge.ops.probe_lab import rehearse, _Controller
+from labs.probe_lab import rehearse, _Controller
 from gateforge.ops.reconcile import reconcile_runs_readonly
-from gateforge.ops.resolution_lab import OfflineLedger
+from labs.resolution_lab import OfflineLedger
 from gateforge.ops.usage import usage_report
 from gateforge.routing.quota import check_capacity
 from resolution_fixtures import Authorities, Witness, historical, paired, proposal
@@ -467,7 +467,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(report["dispatched"],0)
         self.assertEqual(report["probe"]["probe_stage"],"REGISTERED")
         self.assertTrue(report["probe"]["capacity_held"])
-        with patch("gateforge.ops.resolution_lab._append",side_effect=OSError), self.assertRaises(OSError):
+        with patch("labs.resolution_lab._append",side_effect=OSError), self.assertRaises(OSError):
             self.lab.stop(self.old.attempt_id,"REVOKED","e"*64)
         self.assertFalse(self.lab.receipt(self.old.attempt_id)["witness_current"])
         stopped = self.lab.stop(self.old.attempt_id,"REVOKED","e"*64)

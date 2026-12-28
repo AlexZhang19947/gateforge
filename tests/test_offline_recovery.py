@@ -10,8 +10,8 @@ from gateforge.core.probe_origin import C8, V769
 from gateforge.core.resolution import Refused, TERMINAL
 from gateforge.core.resolution_audit import _chain, _event
 from gateforge.ops.inspection import inspect_invocation, probe_index
-from gateforge.ops.probe_lab import rehearse
-from gateforge.ops.resolution_lab import OfflineLedger
+from labs.probe_lab import rehearse
+from labs.resolution_lab import OfflineLedger
 from resolution_fixtures import Authorities, Witness, historical, paired, proposal
 from test_invocation_inspection import native, seed_ledger
 
