@@ -23,6 +23,6 @@ body:
     id: env
     attributes:
       label: Environment
-      placeholder: "macOS / Linux, Python 3.12, gateforge 1.8.x"
+      placeholder: "macOS / Linux, Python 3.12, gateforge --version output"
     validations:
       required: true
