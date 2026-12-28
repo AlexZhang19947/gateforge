@@ -226,9 +226,11 @@ class OpenCodeAgentAdapter:
             raw_metadata=meta,
         )
 
-    def build_session_lookup_command(self, session_id: str) -> list[str]:
+    def build_session_lookup_command(self, session_id: str, *, limit: int = 100) -> list[str]:
         if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
             raise ValueError(f"Invalid OpenCode session_id: {session_id!r}")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError(f"Invalid session lookup limit: {limit!r}")
         return [
             self._binary,
             "api",
@@ -242,6 +244,8 @@ class OpenCodeAgentAdapter:
             "type=assistant",
             "--param",
             "order=asc",
+            "--param",
+            f"limit={limit}",
         ]
 
     @staticmethod
@@ -249,21 +253,32 @@ class OpenCodeAgentAdapter:
         payload: str,
         *,
         session_id: str,
+        limit: int = 100,
     ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
-        """Extract verified model/variant identity from OpenCode 2.x `session.message.list`."""
+        """Extract verified model/variant identity from OpenCode 2.x `session.message.list`.
+
+        OpenCode 2.6.7 returns non-null boundary cursors (`previous`/`next`) even on
+        single-row pages and omits `sessionID` on rows returned for a session query.
+        Fail closed only when the returned page fills `limit` with a `next` cursor
+        or when an explicit `sessionID` disagrees with the requested session.
+        """
         page = json.loads(payload)
         if not isinstance(page, dict) or not isinstance(page.get("data"), list):
             raise ValueError("Unexpected session.message.list payload")
+        rows = page["data"]
         cursor = page.get("cursor")
-        if isinstance(cursor, dict) and any(cursor.get(k) is not None for k in ("next", "previous")):
+        if isinstance(cursor, dict) and cursor.get("next") is not None and len(rows) >= limit:
             raise ValueError("Incomplete paginated session.message.list response")
 
         steps: list[dict[str, Any]] = []
         identities: set[tuple[str, str | None]] = set()
-        for row in page["data"]:
+        for row in rows:
             if not isinstance(row, dict):
                 raise ValueError("Invalid message row in session.message.list")
-            if row.get("sessionID") != session_id or row.get("type") != "assistant":
+            row_session = row.get("sessionID")
+            if row_session is not None and row_session != session_id:
+                raise ValueError("Unrelated message row in session.message.list")
+            if row.get("type") != "assistant":
                 raise ValueError("Unrelated message row in session.message.list")
             if row.get("retry") is not None or row.get("error") is not None:
                 raise ValueError("Native assistant step reported retry or error")
