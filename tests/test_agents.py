@@ -367,6 +367,61 @@ class TestM3NativeAdapters(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Mixed model identities"):
             adapter.parse_session_messages(mixed_payload, session_id="ses_go_2")
 
+        # Real OpenCode 2.6.7 single-page response: non-null boundary cursors and omitted sessionID.
+        v267_payload = json.dumps(
+            {
+                "cursor": {"previous": "prev_tok", "next": "next_tok"},
+                "data": [
+                    {
+                        "id": "msg_real",
+                        "type": "assistant",
+                        "finish": "stop",
+                        "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high"},
+                        "retry": None,
+                        "error": None,
+                    }
+                ],
+            }
+        )
+        m2, v2, s2 = adapter.parse_session_messages(v267_payload, session_id="ses_go_2")
+        self.assertEqual(m2, "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(v2, "high")
+        self.assertEqual(len(s2), 1)
+
+        # Still fail closed when page fills limit and has a next cursor.
+        full_page = json.dumps(
+            {
+                "cursor": {"previous": "p", "next": "n"},
+                "data": [
+                    {
+                        "id": f"m{i}",
+                        "type": "assistant",
+                        "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high"},
+                    }
+                    for i in range(2)
+                ],
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "Incomplete paginated"):
+            adapter.parse_session_messages(full_page, session_id="ses_go_2", limit=2)
+
+        # Still fail closed when explicit sessionID disagrees.
+        wrong_sid = json.dumps(
+            {
+                "cursor": {"previous": "p", "next": "n"},
+                "data": [
+                    {
+                        "id": "m1",
+                        "sessionID": "ses_other",
+                        "type": "assistant",
+                        "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high"},
+                    }
+                ],
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "Unrelated message row"):
+            adapter.parse_session_messages(wrong_sid, session_id="ses_go_2")
+
     def test_opencode_retry_error_stays_unknown_but_preserves_observability(self) -> None:
         adapter = OpenCodeAgentAdapter(binary="opencode")
         req = _req("/tmp/ws", model="opencode-go/deepseek-v4.1-flash", effort="high")
