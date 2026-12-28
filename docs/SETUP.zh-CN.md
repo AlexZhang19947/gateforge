@@ -1,6 +1,6 @@
 # GateForge 配置与接入指南
 
-> 开发版在检测到三种工具时保留 Orca 主控、Go 编码、Codex 独审。普通 OpenCode、Go 和 Crossproof 的真实调用仍受限。配置示例只描述分工，详见[交付验收约定](DELIVERY.md)。
+> **v3.0.0 说明**：GateForge v3.0.0 已将旧 v2 的 `run`/`drive`/`discuss`/`verify`/`open-pr` 命令替换为本地被动协调核心（[`LOCAL.md`](LOCAL.md)）与可插拔 `gateforge.agents` 层（[`ARCHITECTURE.md`](ARCHITECTURE.md)）。下文涉及旧 v2 命令的段落仅作历史参考（完整 v2 实现存档于 tag `v2-legacy-archive`）。
 
 
 2 分钟把你已有的 AI 订阅和本地项目接入 GateForge（支持 macOS / Linux / Windows，零业务仓污染）。
