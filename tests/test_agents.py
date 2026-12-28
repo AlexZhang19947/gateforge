@@ -367,6 +367,41 @@ class TestM3NativeAdapters(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Mixed model identities"):
             adapter.parse_session_messages(mixed_payload, session_id="ses_go_2")
 
+    def test_opencode_retry_error_stays_unknown_but_preserves_observability(self) -> None:
+        adapter = OpenCodeAgentAdapter(binary="opencode")
+        req = _req("/tmp/ws", model="opencode-go/deepseek-v4.1-flash", effort="high")
+        stream = "\n".join(
+            [
+                json.dumps({"type": "step_start", "sessionID": "ses_retry_1", "part": {"messageID": "m1"}}),
+                json.dumps({"type": "retry", "sessionID": "ses_retry_1", "error": {"name": "APIError", "message": "secret-ish provider detail"}}),
+                json.dumps({"type": "step_start", "sessionID": "ses_retry_1", "part": {"messageID": "m2"}}),
+                json.dumps({"type": "text", "sessionID": "ses_retry_1", "part": {"messageID": "m2", "text": "recovered"}}),
+                json.dumps({"type": "step_finish", "sessionID": "ses_retry_1", "part": {"messageID": "m2", "reason": "stop"}}),
+            ]
+        )
+        res = adapter.parse_output(stdout=stream, stderr="", exit_code=0, request=req)
+        self.assertEqual(res.status, "unknown")
+        self.assertEqual(res.output, "")
+        self.assertEqual(res.session_id, "ses_retry_1")
+        self.assertTrue(res.raw_metadata["had_retry"])
+        self.assertEqual(res.raw_metadata["error_kinds"], ["APIError"])
+        self.assertEqual(
+            res.raw_metadata["event_counts"],
+            {"step_start": 2, "retry": 1, "text": 1, "step_finish": 1},
+        )
+        self.assertNotIn("secret-ish", json.dumps(res.to_dict()))
+
+        mixed_stream = "\n".join(
+            [
+                json.dumps({"type": "step_start", "sessionID": "ses_a"}),
+                json.dumps({"type": "text", "sessionID": "ses_b", "part": {"text": "x"}}),
+            ]
+        )
+        mixed = adapter.parse_output(stdout=mixed_stream, stderr="", exit_code=0, request=req)
+        self.assertEqual(mixed.status, "unknown")
+        self.assertIsNone(mixed.session_id)
+        self.assertIn("Mixed sessionID", mixed.raw_metadata["parse_error"])
+
     def test_agy_direct_cli_no_orca_and_honest_read_only(self) -> None:
         adapter = AgyAgentAdapter(binary="agy")
         req = _req(
