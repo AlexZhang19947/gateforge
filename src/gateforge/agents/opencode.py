@@ -40,23 +40,45 @@ def _channel_of(model: str | None) -> str | None:
     return model.split("/", 1)[0]
 
 
+def _safe_error_kind(event: dict[str, Any]) -> str:
+    err = event.get("error")
+    if isinstance(err, dict):
+        name = err.get("name") or err.get("type") or err.get("code")
+        if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+            return name
+    return str(event.get("type") or "error")
+
+
 def _parse_opencode_stream(
     stdout: str,
-) -> tuple[str | None, str | None, dict[str, Any] | None, str, dict[str, int]]:
+) -> tuple[str | None, str | None, dict[str, Any] | None, str, dict[str, int], dict[str, Any]]:
+    """Parse OpenCode JSONL events while preserving partial observability on error/retry.
+
+    Returns (session_id, actual_model, usage, text, counts, diagnostics).
+    Never emits raw error payload text to avoid leaking provider secrets.
+    """
     session_id: str | None = None
+    mixed_session = False
     actual_model: str | None = None
     usage: dict[str, Any] | None = None
     text_parts: list[str] = []
     counts: dict[str, int] = {}
-
+    error_kinds: list[str] = []
     saw_json = False
+    parse_error: str | None = None
+
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            parse_error = f"JSONDecodeError: {exc.msg}"
+            break
         if not isinstance(event, dict):
-            raise ValueError("Expected JSON object event in OpenCode stream")
+            parse_error = "Expected JSON object event in OpenCode stream"
+            break
         saw_json = True
         etype = str(event.get("type") or "unknown")
         counts[etype] = counts.get(etype, 0) + 1
@@ -64,11 +86,18 @@ def _parse_opencode_stream(
         sid = event.get("sessionID") or event.get("session_id")
         if isinstance(sid, str) and sid.strip():
             if session_id is not None and sid != session_id:
-                raise ValueError("Mixed sessionID in OpenCode stream")
-            session_id = sid
+                mixed_session = True
+                parse_error = "Mixed sessionID in OpenCode stream"
+            elif not mixed_session:
+                session_id = sid
 
         if etype == "error" or event.get("error") is not None:
-            raise ValueError("Error event in OpenCode stream")
+            kind = _safe_error_kind(event)
+            if kind not in error_kinds:
+                error_kinds.append(kind)
+            if parse_error is None:
+                parse_error = "Error event in OpenCode stream"
+            continue
 
         part = event.get("part") if isinstance(event.get("part"), dict) else event
         if etype == "text" and isinstance(part.get("text"), str):
@@ -87,9 +116,15 @@ def _parse_opencode_stream(
         elif isinstance(part.get("tokens"), dict):
             usage = part["tokens"]
 
-    if not saw_json:
-        raise ValueError("Empty OpenCode JSON event stream")
-    return session_id, actual_model, usage, "".join(text_parts), counts
+    if not saw_json and parse_error is None:
+        parse_error = "Empty OpenCode JSON event stream"
+
+    diagnostics: dict[str, Any] = {
+        "had_retry": counts.get("retry", 0) > 0,
+        "error_kinds": error_kinds,
+        "parse_error": parse_error,
+    }
+    return (None if mixed_session else session_id), actual_model, usage, "".join(text_parts), counts, diagnostics
 
 
 class OpenCodeAgentAdapter:
@@ -156,19 +191,26 @@ class OpenCodeAgentAdapter:
                 session_id=request.session_id,
                 raw_metadata={"channel": _channel_of(request.model)},
             )
-        try:
-            session_id, actual_model, usage, text, counts = _parse_opencode_stream(stdout)
-        except (ValueError, json.JSONDecodeError) as exc:
+        session_id, actual_model, usage, text, counts, diag = _parse_opencode_stream(stdout)
+        meta: dict[str, Any] = {
+            "channel": _channel_of(request.model),
+            "event_counts": counts,
+            "had_retry": diag["had_retry"],
+        }
+        if diag["error_kinds"]:
+            meta["error_kinds"] = diag["error_kinds"]
+        if diag["parse_error"]:
+            meta["parse_error"] = diag["parse_error"]
             status = "failed" if (exit_code not in (None, 0)) else "unknown"
             return AgentResult(
                 agent=self.capability.name,
                 status=status,
                 exit_code=exit_code,
                 output="",
-                stderr=stderr or str(exc),
+                stderr=stderr or diag["parse_error"],
                 declared_model=request.model,
-                session_id=request.session_id,
-                raw_metadata={"channel": _channel_of(request.model), "parse_error": str(exc)},
+                session_id=session_id or request.session_id,
+                raw_metadata=meta,
             )
         status = "completed" if exit_code == 0 else "failed"
         return AgentResult(
@@ -181,7 +223,7 @@ class OpenCodeAgentAdapter:
             actual_model=actual_model,
             session_id=session_id,
             usage=usage,
-            raw_metadata={"channel": _channel_of(request.model), "event_counts": counts},
+            raw_metadata=meta,
         )
 
     def build_session_lookup_command(self, session_id: str) -> list[str]:
