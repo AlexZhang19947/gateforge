@@ -1,6 +1,6 @@
 # GateForge Setup & Configuration Guide
 
-> Live OpenCode is blocked in this build. The examples below describe configuration only. New automatic suggestions prefer detected Codex or Orca over OpenCode. Existing selections are preserved. Check each role’s availability before execution.
+> When all three tools are detected the development build retains Orca coordination, Go coding and Codex review. Real OpenCode, Go and Crossproof calls remain gated. See the [delivery contract](DELIVERY.md).
 
 
 Configure GateForge for your own AI subscriptions and repositories in under 2 minutes (macOS, Linux, and Windows).
@@ -57,8 +57,8 @@ Use GateForge for project `<my-project>` to implement Issue #<N> (<brief goal>):
 
 ### B. Start from a rough idea or architecture trade-off (Stage 0)
 ```text
-Before writing any code, run `gateforge discuss --topic "<idea or RFC question>" --write-rfc [--verifier none|auto|crossproof]` so multiple model families blind-review the design in isolation (optionally backed by Crossproof `decide`).
-Summarize the consensus, blockers, and blind spots for me. Once I approve, run `gateforge promote <rfc_id> --project <my-project> --repo <repo-id>` to turn it into a task contract.
+Before writing any code, run `gateforge discuss --topic "<idea or RFC question>" --write-rfc [--verifier none|auto|crossproof]` to draft the proposal, constraints and open decisions.
+Show the draft for review. Once I approve, run `gateforge promote <rfc_id> --approve-draft --project <my-project> --repo <repo-id>` to turn it into a task contract.
 ```
 
 ### C. Inspect orphans, recover after crash, or hand off to human gates

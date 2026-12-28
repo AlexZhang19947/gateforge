@@ -67,7 +67,7 @@
 
 ```mermaid
 flowchart LR
-    IN["Issue / 需求想法<br/>(可选 GateForge Intake)"] --> S0["Stage 0：跨家族盲审<br/>与拆单 (RFC -> Contract)"]
+    IN["Issue / 需求想法<br/>(可选 GateForge Intake)"] --> S0["Stage 0：方案草稿<br/>与拆单 (RFC -> Contract)"]
     S0 --> EXEC["隔离 Worktree 编码<br/>Coder 槽位 + PreHandoffHook"]
     EXEC --> VER["纯证据独立裁判 VERIFY<br/>Auditor + 容器反例沙箱"]
     VER -->|"打回返工 / 反例否决"| EXEC
@@ -112,7 +112,7 @@ gateforge shadow-eval --project my-app --repo main --base HEAD~1 --head HEAD
 | `gateforge discuss --topic "<q>" [--project <id>] [--tier S\|M\|L] [--risk normal\|high] [--write-rfc] [--verifier {none,auto,crossproof}] [--must ...] [--forbid ...] [--anchor ...] [--must-change ...]` | 建立待批准的草稿。显式参数不能取消强制验证。真实外部验证仍受隔离门禁限制。 |
 | `gateforge promote <rfc_id> [--approve-draft] --project <id> --repo <repo>` | 将拍板的 RFC 项转为 `task_contract.v1` JSON。 |
 | `gateforge run --project <id> --goal "<g>" [--repo <k>] [--gh-issue <N>] [--tier S\|M\|L] [--risk normal\|high] [--timeout <sec>] (--dry-run \| --execute)` | 零副作用预演（`--dry-run`）或在隔离 worktree 启动真实交付（`--execute`），支持 WAL 保护的 Issue 认领与幂等 linkback。 |
-| `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | 连续驱动已有 run 推进本地与外部阶段（默认 `--until verify`）。**`--until done` 仅推进至 `GATE_DONE` 并强制停在 `WAITING_HUMAN` / `PENDING_DONE`**，绝不自动置 `human_confirmed=True` 或直接进入 `CLOSED`。通过 SQLite 独占 lease（`drive:<run_id>`）防并发双驱动；等 CI/人工审批绝不持有 merge 锁；入锁前重新核验远端 live `head_sha`、`base_branch`、approver、Required CI 与锁 TTL。 |
+| `gateforge drive <run_id> [--until {scout,route_pre_review,implement,verify,pr,merge,staging,done}] [--ci-exit-code <N>] [--verifier {none,auto,crossproof}] [--max-steps <N>] [--dry-run]` | 连续驱动已有 run 推进本地与外部阶段（默认 `--until verify`）。命令行最远支持 `--until pr`，合并及部署由具备相应权限的 Python 控制器负责。**`--until done` 仅推进至 `GATE_DONE` 并强制停在 `WAITING_HUMAN` / `PENDING_DONE`**，绝不自动置 `human_confirmed=True` 或直接进入 `CLOSED`。通过 SQLite 独占 lease（`drive:<run_id>`）防并发双驱动；等 CI/人工审批绝不持有 merge 锁；入锁前重新核验远端 live `head_sha`、`base_branch`、approver、Required CI 与锁 TTL。 |
 | `gateforge verify <run_id> --ci-exit-code <N> [--ci-log-file <path>] [--verifier {none,auto,crossproof}] [--crossproof-trace-dir <dir>] [--crossproof-xray-target <path>] [--dry-run]` | 独立纯证据 `VERIFY` 裁判（实时校验必须显式传 `--ci-exit-code`，不做乐观默认）。可选接 Crossproof `verify --offline` / `xray` 事后取证（`crossproof` 模式下 fail-closed）。 |
 | `gateforge open-pr <run_id> [--dry-run \| --execute] [--base-branch <br>] [--title ...] [--body ...] [--human-prod-approved] [--human-hotfix-approved]` | 默认 `--dry-run`（零远端写入、零 WAL 变更）；`--execute` 经外部 WAL 幂等创建 PR，并强制执行分支与生产门禁校验。 |
 | `gateforge status [--project <id>] [--reconcile]` | 查看 `state.db` 中的运行记录。`--reconcile` 执行**纯只读孤儿对账**（检查 PID、worktree 与 WAL 状态，绝不修改 `state.db` 或删除 worktree）。 |

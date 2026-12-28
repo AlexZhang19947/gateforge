@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +14,7 @@ from gateforge.core.cas import RedactedCAS
 from gateforge.core.fsm import RunStateMachine
 from gateforge.ops.drive import drive_run_pipeline
 from gateforge.routing.policy import build_frozen_routing_snapshot
+from gateforge.routing.obligations import require_assignment_policy, local_actor
 from gateforge.core.store import ControlPlaneStore
 from gateforge.ops.discuss import promote_rfc_to_task_contracts, require_approved_assignment, run_discuss
 from gateforge.ops.orchestrator import run_delivery_pipeline
@@ -27,7 +28,7 @@ class ContractTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         _, self.cfg, self.state, models, profile = _setup_workspace(Path(temp.name))
         self.routing = build_frozen_routing_snapshot(models_cfg=models, profile=profile, track="standard")
-        self.params = dict(project_id=profile["project_id"], state_root=self.state,
+        self.params = dict(project_id=profile["project_id"], state_root=self.state, config_root=self.cfg,
                            repo_id=profile["repos"]["main"]["repo_id"])
         self.run_args = dict(project_id=profile["project_id"], repo_key="main", goal="fix",
                              config_root=self.cfg, state_root=self.state)
@@ -45,7 +46,7 @@ class ContractTests(unittest.TestCase):
         contract, = self.cli("promote", artifact["rfc_id"], "--approve-draft",
                              "--project", self.params["project_id"], "--repo", self.params["repo_id"])
         self.assertEqual(contract["approval"]["draft_sha256"], artifact["draft_sha256"])
-        self.assertIn("local-uid:", contract["approval"]["actor"])
+        self.assertEqual(local_actor(), contract["approval"]["actor"])
         self.assertEqual(contract["must_change_paths"], ["app.py"])
         self.assertEqual(contract["expected_paths"], ["app.py"])
         coder = _StubCoderAdapter()
@@ -86,6 +87,75 @@ class ContractTests(unittest.TestCase):
         original.pop("draft_sha256")
         path.write_text(json.dumps(original))
         with self.assertRaises(ValueError):
+            promote_rfc_to_task_contracts(**args)
+
+    def configure(self, **fields):
+        path = self.cfg / "profiles" / "proj-drive.json"
+        profile = dict(json.loads(path.read_text()), **fields)
+        path.write_text(json.dumps(profile))
+        return profile
+
+    def test_actor_uses_windows_identity_api_without_uid(self):
+        import ctypes
+        from types import SimpleNamespace
+        def get_name(name, size):
+            name.value = "sample"
+            return True
+        windows = SimpleNamespace(advapi32=SimpleNamespace(GetUserNameW=get_name))
+        with patch("gateforge.routing.obligations.os", SimpleNamespace(name="nt")), patch.object(
+                ctypes, "windll", windows, create=True):
+            self.assertEqual(local_actor(), "local-user:sample")
+
+    def test_required_path_escalation_and_projectless_promotion(self):
+        self.configure(high_risk_paths=["db/"], crossproof={"enabled_tiers": [], "enabled_risks": ["high"],
+                                                            "discuss_verifier": "crossproof"})
+        args = ["discuss", "--topic", "db", "--tier", "S", "--must-change", "db/app.py", "--verifier", "none"]
+        errors = io.StringIO()
+        with redirect_stderr(errors), patch("gateforge.cli.build_rfc_with_verifier") as build:
+            self.assertNotEqual(main(["--state-root", str(self.state), "--config-root", str(self.cfg),
+                                      *args, "--project", "proj-drive"]), 0)
+        build.assert_not_called()
+        self.assertIn("CROSSPROOF_REQUIRED", errors.getvalue())
+        draft = self.cli(*args, "--write-rfc")
+        with self.assertRaisesRegex(ValueError, "CROSSPROOF_REQUIRED"):
+            promote_rfc_to_task_contracts(**self.params, rfc_id=draft["rfc_id"], approve_draft=True)
+        self.assertNotIn("approvals", json.loads(Path(draft["rfc_path"]).read_text()))
+
+    def test_original_risk_and_tier_survive_upgrade_in_both_stages(self):
+        class Participant:
+            def invoke(self, **kwargs):
+                proposal = {"title": "upgrade", "tier": "L", "risk": "high"}
+                return {"actual_model": "sample", "exit_code": 0, "stdout": json.dumps({"proposed_items": [proposal]})}
+        for tiers, risks in [(["S"], []), ([], ["normal"])]:
+            draft = run_discuss(topic="topic", participants=[{"model": "sample"}], state_root=self.state,
+                                adapter_factory=Participant(), tier="S", risk="normal")
+            match = {"enabled_tiers": tiers, "enabled_risks": risks}
+            self.configure(crossproof={**match, "discuss_verifier": "crossproof"})
+            args = dict(self.params, rfc_id=draft["rfc_id"], approve_draft=True)
+            with self.assertRaisesRegex(ValueError, "CROSSPROOF_REQUIRED"):
+                promote_rfc_to_task_contracts(**args)
+            profile = self.configure(crossproof={**match, "verify_verifier": "crossproof"})
+            contract, = promote_rfc_to_task_contracts(**args)
+            self.assertEqual(require_assignment_policy(contract, profile)["verifier"], "crossproof")
+            with self.assertRaisesRegex(ValueError, "CROSSPROOF_REQUIRED"):
+                require_assignment_policy(contract, profile, cli_verifier="none")
+            with self.assertRaisesRegex(ValueError, "POLICY_CHANGED"):
+                require_assignment_policy(contract, dict(profile, crossproof=None))
+            export = self.state / "contract.json"
+            export.write_text(json.dumps(contract))
+            plan = self.cli("run", "--project", "proj-drive", "--contract", str(export), "--dry-run")
+            self.assertIn("CROSSPROOF_ISOLATION_REQUIRED", plan["delivery_readiness"]["blockers"])
+
+    def test_protected_required_path_rejected_before_approval_and_if_policy_changes(self):
+        draft = self.cli("discuss", "--topic", "update", "--must-change", "tests/app.py", "--write-rfc")
+        args = dict(self.params, rfc_id=draft["rfc_id"], approve_draft=True)
+        contract, = promote_rfc_to_task_contracts(**args)
+        profile = self.configure()
+        profile["repos"]["main"]["verification"]["protected_test_paths"] = ["tests/"]
+        profile = self.configure(repos=profile["repos"])
+        with self.assertRaisesRegex(ValueError, "REQUIRED_CHANGE_PROTECTED"):
+            require_assignment_policy(contract, profile)
+        with self.assertRaisesRegex(ValueError, "REQUIRED_CHANGE_PROTECTED"):
             promote_rfc_to_task_contracts(**args)
 
     def test_empty_and_unrelated_changes_stop_before_handoff(self):

@@ -43,6 +43,7 @@ from gateforge.routing.config import (
     load_project_profile,
     resolve_crossproof_policy,
 )
+from gateforge.routing.obligations import high_risk_scope, require_assignment_policy
 from gateforge.routing.policy import build_frozen_routing_snapshot
 from gateforge.routing.quota import QuotaManager
 
@@ -62,6 +63,7 @@ def compute_dry_run_plan(
     github_client: Any = None,
     state_root: Path | None = None,
     minimum_track: str | None = None,
+    assignment: dict | None = None,
 ) -> dict[str, Any]:
     """Plan locally, with an optional guarded read of issue ownership."""
     models_cfg = load_models_config(config_root=config_root)
@@ -85,6 +87,13 @@ def compute_dry_run_plan(
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
     from gateforge.routing.readiness import route_readiness
     readiness = route_readiness(routing, profile, tier, risk, heavy=track == "heavy")
+    if assignment is not None:
+        import shutil
+        selected = require_assignment_policy(assignment, profile, heavy=track == "heavy")
+        if selected["verifier"] == "crossproof" or (selected["verifier"] == "auto" and shutil.which(selected["bin"])):
+            if "CROSSPROOF_ISOLATION_REQUIRED" not in readiness["blockers"]:
+                readiness["blockers"].append("CROSSPROOF_ISOLATION_REQUIRED")
+            readiness["status"] = "BLOCKED"
     staging_applicable = len(profile.get("environments", [])) > 0
     resolved_base_branch = str(repo_cfg.get("default_base_branch") or "main")
     release_topology = profile.get("release_topology", {})
@@ -246,14 +255,15 @@ def _build_pr_dispatch_fn(
         def validate_pr(pr):
             from gateforge.core.wal import pr_number
             require_current()
-            if pr.get("state") != "open":
+            if (pr.get("state") != "open" or pr.get("merged", False) is not False
+                    or pr.get("merged_at") is not None or pr.get("closed_at") is not None):
                 raise RuntimeError("PR is not open")
             for side, branch_name in (("head", branch), ("base", base)):
                 ref = pr.get(side) or {}
                 if (ref.get("sha") != request[side + "_sha"] or ref.get("ref") != branch_name
                         or (ref.get("repo") or {}).get("full_name") != slug):
                     raise RuntimeError("PR repository, head or base drift")
-            return {**request, "pr_number": pr_number(pr), "state": "open", "url": pr.get("html_url")}
+            return {**request, "pr_number": pr_number(pr), "state": "open", "merged": False, "url": pr.get("html_url")}
 
         require_current()
         existing = client.find_pr_by_head(owner, repo, branch)
@@ -662,6 +672,7 @@ def _main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             plan = compute_dry_run_plan(
                 minimum_track=contract["track"] if contract else None,
+                assignment=contract,
                 project_id=args.project,
                 goal=args.goal,
                 expected_paths=paths,
@@ -796,12 +807,14 @@ def _main(argv: list[str] | None = None) -> int:
             cp_policy = resolve_crossproof_policy(
                 profile=profile,
                 stage="discuss",
+                heavy=high_risk_scope(profile, args.must_change),
                 tier=args.tier,
                 risk=args.risk,
                 cli_verifier=args.verifier,
                 cli_bin=args.crossproof_bin,
             )
             artifact = build_rfc_with_verifier(
+                profile=profile,
                 state_root=state_root,
                 external_authorization=args.external_authorization,
                 topic=args.topic,
@@ -835,9 +848,12 @@ def _main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": redact_text(f"Cannot read CI log file: {exc}")}), file=sys.stderr)
                 return 1
         try:
+            if not args.dry_run and args.until in {"merge", "staging", "done"}:
+                raise ValueError("EXTERNAL_CONTROLLER_REQUIRED: CLI stops at --until pr. "
+                                 "Merge and deployment require trusted callback providers.")
             pr_dispatch = (
                 _build_pr_dispatch_fn(state_root=state_root, run_id=args.run_id)
-                if (not args.dry_run and args.until in {"pr", "merge", "staging", "done"})
+                if not args.dry_run and args.until == "pr"
                 else None
             )
             result = drive_run_pipeline(
@@ -865,6 +881,9 @@ def _main(argv: list[str] | None = None) -> int:
                 human_prod_approved=bool(args.human_prod_approved),
                 human_hotfix_approved=bool(args.human_hotfix_approved),
             )
+            if args.dry_run:
+                result["cli_last_target"] = "pr"
+                result["external_controller_required"] = args.until in {"merge", "staging", "done"}
         except Exception as exc:
             print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
             return 1
@@ -877,6 +896,7 @@ def _main(argv: list[str] | None = None) -> int:
             contracts = promote_rfc_to_task_contracts(
                 rfc_id=args.rfc_id,
                 approve_draft=args.approve_draft,
+                config_root=config_root,
                 state_root=state_root,
                 project_id=args.project,
                 repo_id=args.repo,
@@ -902,6 +922,7 @@ def _main(argv: list[str] | None = None) -> int:
             profile = _load_profile_best_effort(run.get("project_id") if run else None, config_root)
             repo_path = _resolve_repo_path(run=run, profile=profile, override=args.repo)
             handoff_info: dict[str, Any] = {}
+            task_contracts = []
             run_tier: str | None = None
             run_risk: str | None = None
             if run is not None and (state_root / "state.db").exists():
@@ -926,11 +947,9 @@ def _main(argv: list[str] | None = None) -> int:
                 track = str(run.get("track") or "standard").strip().lower()
                 run_tier = "S" if track == "fast" else ("L" if track == "heavy" else "M")
                 run_risk = "high" if track == "heavy" else "normal"
-            cp_policy = resolve_crossproof_policy(
-                profile=profile,
-                stage="verify",
-                tier=run_tier,
-                risk=run_risk, heavy=(run or {}).get("track") == "heavy",
+            cp_policy = require_assignment_policy(
+                task_contracts[-1] if task_contracts else {"tier": run_tier, "risk": run_risk},
+                profile, heavy=(run or {}).get("track") == "heavy",
                 cli_verifier=args.verifier,
                 cli_bin=args.crossproof_bin,
             )

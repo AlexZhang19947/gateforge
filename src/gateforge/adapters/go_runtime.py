@@ -135,7 +135,15 @@ export default {
       process.exit(76)
     }
     const probe = process.env.GF_MODE === 'probe'
-    let count = 0, requests = 0, transfers = 0, approved = false, session
+    let count = 0, requests = 0, transfers = 0, approved = false, session, message
+    const operation = process.env.GF_OPERATION
+    const observed = new Set()
+    const mark = (path, action, step) => {
+      if (!/^[a-f0-9]{64}$/.test(operation) || !/^ses_[A-Za-z0-9_-]+$/.test(session)
+          || typeof message !== 'string' || !message.trim()) deny()
+      const body = JSON.stringify([operation, session, step, message, action])
+      writeFileSync(path, body, {mode: 0o600, flag: 'wx'})
+    }
     const limit = probe ? 1 : Number(process.env.GF_REQUEST_LIMIT)
     await ctx.session.hook('retry', () => deny('RETRY_DENIED'))
     await ctx.session.hook('title', e => { e.result = 'GateForge' })
@@ -150,7 +158,8 @@ export default {
         const current = JSON.parse(execFileSync(process.execPath,
           ['api','experimental.usage.limits','--standalone','--log-level','none'], {
             timeout: 12000, maxBuffer: 65536, stdio: ['ignore','pipe','ignore'],
-            env: {...env, GF_CATALOG: '', GF_PRIMARY: '', GF_HTTP: ''}
+            env: {...env, GF_CATALOG: '', GF_PRIMARY: '', GF_HTTP: '', GF_OPERATION: '',
+                  GF_SESSIONS: '', GF_SESSIONS_HASH: ''}
           })).data
         if (connections.length !== 1 || connections[0].type !== 'credential' ||
             connections[0].method !== 'oauth' ||
@@ -187,20 +196,27 @@ export default {
         if (!dispatch || !primary(e) || !session || session !== e.sessionID ||
             !Number.isSafeInteger(limit) || limit < 1 || ++requests > limit ||
             requests !== count || transfers !== requests - 1) deny('PRIMARY_REQUEST_DENIED')
+        if (observed.has(e.messageID)) deny('PRIMARY_REQUEST_DENIED')
+        observed.add(e.messageID)
+        const prior = readFileSync(env.GF_SESSIONS)
+        if (sha(prior) !== env.GF_SESSIONS_HASH || JSON.parse(prior).includes(sha(session)))
+          deny('PRIMARY_REQUEST_DENIED')
         await check()
         const marker = requests === 1 ? env.GF_PRIMARY : env.GF_PRIMARY + '.' + requests
-        writeFileSync(marker, 'primary', {mode: 0o600, flag: 'wx'})
+        message = e.messageID
+        mark(marker, 'primary', requests)
         approved = true
       } catch { deny() }
     })
     await ctx.session.hook('http.request', async e => {
       try {
-        if (!dispatch || !approved || !primary(e) || session !== e.sessionID) deny('HTTP_REQUEST_DENIED')
+        if (!dispatch || !approved || !primary(e) || session !== e.sessionID ||
+            message !== e.messageID) deny('HTTP_REQUEST_DENIED')
         approved = false
         await check()
         if (++transfers !== requests) deny('HTTP_REQUEST_DENIED')
         const marker = transfers === 1 ? process.env.GF_HTTP : process.env.GF_HTTP + '.' + transfers
-        writeFileSync(marker, 'http', {mode: 0o600, flag: 'wx'})
+        mark(marker, 'http', transfers)
       } catch { deny() }
     })
     await ctx.session.hook('context', e => {
@@ -243,6 +259,22 @@ def require_host_custody():
     There is intentionally no runtime option, callback or environment override.
     """
     raise RoutingPolicyError("GO_HOST_CUSTODY_UNAVAILABLE")
+
+
+def _native_inventory(path):
+    """Read only session ownership and message counts, never message bodies."""
+    from gateforge.core.snapshot import snapshot
+    from gateforge.core.native_snapshot import NATIVE_TABLES
+    with snapshot(path, NATIVE_TABLES, private=True) as db:
+        sessions = {}
+        for (sid,) in db.execute("SELECT id FROM session_v2"):
+            require(isinstance(sid, str) and sid and sid not in sessions, "RUNTIME_DRIFT")
+            sessions[sid] = {}
+        for sid, kind, count in db.execute(
+                "SELECT session_id,type,count(type) FROM session_message GROUP BY session_id,type"):
+            require(sid in sessions and kind and count > 0, "RUNTIME_DRIFT")
+            sessions[sid][kind] = count
+        return sessions
 
 
 def require_route_custody(run, role):
@@ -407,7 +439,8 @@ class GoRuntime:
                 and (home / "guard" / "index.js").read_text() == _PLUGIN, "NATIVE_CONTEXT_REQUIRED")
         executable, proof, _, proof_hash = self._binding()
         require(args[0] == str(executable), "UNAPPROVED_EXECUTABLE")
-        dynamic = {"GF_BUDGET", "GF_RESET", "GF_EXPIRY", "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
+        dynamic = {"GF_OPERATION", "GF_SESSIONS", "GF_SESSIONS_HASH", "GF_BUDGET", "GF_RESET", "GF_EXPIRY",
+                   "GF_PROOF", "GF_PROOF_HASH", "GF_ACCOUNT", "GF_WORKSPACE",
                    "GF_MIN_REMAINING", "GF_PRIMARY", "GF_HTTP", "GF_CATALOG"}
         require({k: v for k, v in env.items() if k not in dynamic} == base, "NATIVE_CONTEXT_REQUIRED")
         metadata = (["auth", "list", "--format", "json"], ["api", "experimental.usage.limits"], ["models"])
@@ -419,6 +452,14 @@ class GoRuntime:
                     "ZERO_BUDGET_UNVERIFIED")
             require(active_dispatch() is not None and self.identity and env.get("GF_PRIMARY")
                     and env.get("GF_HTTP") and not env.get("GF_CATALOG"), "GO_DISPATCH_NOT_BOUND")
+            owner = active_dispatch()
+            nonce = Path(env["GF_PRIMARY"]).name.removeprefix("primary-")
+            require(re.fullmatch("[a-f0-9]{32}", nonce)
+                    and env["GF_PRIMARY"] == str(home / ("primary-" + nonce))
+                    and env["GF_HTTP"] == str(home / ("http-" + nonce))
+                    and env.get("GF_SESSIONS") == str(home / ("sessions-" + nonce))
+                    and env.get("GF_OPERATION") == digest([owner.request_id, owner.attempt_id, self.identity, nonce]),
+                    "GO_DISPATCH_NOT_BOUND")
             require(env.get("GF_PROOF_HASH") == proof_hash and time.time() < proof["expires_at"],
                     "RUNTIME_DRIFT")
             expected = OpenCodeCliAdapter(binary=args[0]).build_command(
@@ -449,8 +490,16 @@ class GoRuntime:
             model = f"opencode-go/{self.slot['model_id']}#{self.slot['effort']}"
             require(args[1:-1] == ["run", "--standalone", "--format", "json", "--model", model,
                                    "--title", GO_TITLE, "--"], "FIXED_TITLE_REQUIRED")
-            require(active_dispatch() is not None, "GO_DISPATCH_NOT_BOUND")
-            env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http)}
+            owner = active_dispatch()
+            require(owner is not None, "GO_DISPATCH_NOT_BOUND")
+            self._guard()
+            operation = digest([owner.request_id, owner.attempt_id, self.identity, nonce])
+            sessions = home / ("sessions-" + nonce)
+            prior = json.dumps(sorted(reference(sid) for sid in _native_inventory(self.db))).encode()
+            sessions.touch(mode=0o600, exist_ok=False)
+            sessions.write_bytes(prior)
+            env = {**env, "GF_PRIMARY": str(primary), "GF_HTTP": str(http), "GF_OPERATION": operation,
+                   "GF_SESSIONS": str(sessions), "GF_SESSIONS_HASH": hashlib.sha256(prior).hexdigest()}
         else:
             require(not env.get("GF_PRIMARY") and not env.get("GF_HTTP"), "METADATA_SCOPE_CONFLICT")
         self._guard()
@@ -493,6 +542,17 @@ class GoRuntime:
             for marker, reason in markers:
                 require(marker.is_file(), reason)
                 _private(marker)
+            if result.exit_code == 0 and not result.timed_out:
+                from gateforge.adapters.opencode_runtime import parse_stream
+                session, messages, _ = parse_stream(result.stdout)
+                require(self.mode != "probe" or len(messages) == 1, "PRIMARY_REQUEST_DENIED")
+                for step, mid in enumerate(messages, 1):
+                    for path, action, reason in ((primary, "primary", "PRIMARY_HOOK_UNVERIFIED"),
+                                                 (http, "http", "HTTP_HOOK_UNVERIFIED")):
+                        marker = path if step == 1 else path.with_suffix(f".{step}")
+                        expected = json.dumps([operation, session, step, mid, action],
+                                              ensure_ascii=False, separators=(",", ":")).encode()
+                        require(marker.stat().st_size == len(expected) and marker.read_bytes() == expected, reason)
         return result
 
     def _inspect(self, home, env, work):
@@ -572,6 +632,7 @@ class GoRuntime:
             binary = self._inspect(home, env, work)
             before = self.report.pop("used_pct")
             self.report["before_pct"] = before
+            inventory = _native_inventory(self.db)
             def guarded(args, *, timeout_seconds, **kwargs):
                 current, proof, _, proof_hash = self._binding()
                 require(str(current) == binary and time.time() < proof["expires_at"]
@@ -579,6 +640,12 @@ class GoRuntime:
                 raw = self._checked(args, home, env, work, timeout_seconds)
                 if not raw.timed_out and raw.exit_code == 0:
                     self._verify_native(args, raw.stdout)
+                    if args[1] == "run":
+                        from gateforge.adapters.opencode_runtime import parse_stream
+                        session, messages, _ = parse_stream(raw.stdout)
+                        require(session not in inventory, "RUNTIME_DRIFT")
+                        inventory[session] = {"user": 1, "assistant": len(messages)}
+                    require(_native_inventory(self.db) == inventory, "RUNTIME_DRIFT")
                 return replace(raw, stderr="")
             protocol = OpenCodeCliAdapter(binary=binary).protocol(
                 prompt=prompt, model=model, effort=effort, timeout_seconds=timeout_seconds)

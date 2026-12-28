@@ -181,7 +181,7 @@ class TestIssueSync(unittest.TestCase):
             )
             gh = FakeGitHubClient(login="dev-a", assignees=["colleague-b"])
             from unittest.mock import patch
-            with patch("gateforge.routing.readiness.shutil.which", return_value="recording"):
+            with patch("gateforge.adapters.codex_cli.codex_preflight", return_value=None):
                 plan = compute_dry_run_plan(
                     project_id="demo",
                     goal="Fix #42",

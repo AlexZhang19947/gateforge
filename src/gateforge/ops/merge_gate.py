@@ -94,6 +94,8 @@ def _validate_approval_policy(
             raise PolicyGateError(
                 f"APPROVAL_POLICY_VIOLATION: policy={effective_policy!r} requires human approval, got bot {approver!r}"
             )
+        if str(approver_type).lower() not in {"human", "user"}:
+            raise MergeGateError("Unknown human approver type")
         pr_author = str(remote_state.get("pr_author") or "").strip()
         if not pr_author:
             raise MergeGateError(
@@ -250,7 +252,10 @@ def confirmed_pr(conn, run, base_branch=None):
     if (request.get("run_id") != run["run_id"] or request.get("task_kind") != run["task_kind"]
             or run["external_pr_number"] not in (None, number)):
         raise MergeGateError("PR operation drift")
-    return {**{field: request[field] for field in PR_FIELDS}, "pr_number": number}
+    if "staging_target" not in request:
+        raise MergeGateError("Missing original staging policy")
+    return {**{field: request[field] for field in PR_FIELDS}, "pr_number": number,
+            "staging_target": request["staging_target"]}
 
 
 def validate_remote(remote, identity):
@@ -259,6 +264,17 @@ def validate_remote(remote, identity):
         validate_merge_evidence(remote, identity)
     except WALReconcileRequiredError as exc:
         raise MergeGateError(str(exc)) from exc
+
+
+def staging_target(profile, base):
+    environments = profile.get("environments") or []
+    if not environments:
+        return None
+    matches = [env for env in environments if isinstance(env, dict) and env.get("name") == "staging"
+               and env.get("branch", base) == base]
+    if len(matches) != 1:
+        raise MergeGateError("Missing or ambiguous staging environment")
+    return {k: matches[0][k] for k in ("name", "branch", "version_url", "url") if k in matches[0]}
 
 
 def confirmed_merge(conn, run, base_branch=None, profile=None, *, record=False):
@@ -270,7 +286,10 @@ def confirmed_merge(conn, run, base_branch=None, profile=None, *, record=False):
     validate_remote(request, identity)
     if (run["external_pr_number"] != identity["pr_number"] or request.get("run_id") != rid
             or type(request.get("staging_required")) is not bool or not isinstance(request.get("approval_policy"), dict)
-            or (profile is not None and (request["approval_policy"] != (profile.get("approval_policy") or {})
+            or not same_record(identity["staging_target"], request["staging_target"])
+            or bool(request["staging_target"]) != request["staging_required"]
+            or (profile is not None and (request["staging_target"] != staging_target(profile, identity["base_branch"])
+                                        or request["approval_policy"] != (profile.get("approval_policy") or {})
                                         or request["staging_required"] != bool(profile.get("environments"))))):
         raise MergeGateError("Merge operation drift")
     _validate_approval_policy(profile=request, approval_receipt={}, remote_state=request,
@@ -306,9 +325,16 @@ def validate_deployment(evidence, merge):
             or build.get("repo_id") != target["repo_id"] or build.get("candidate_id") != merge["candidate_id"]
             or type(build.get("build_id")) is not int or build["build_id"] < 1):
         raise DeploymentMismatchError("Missing build provenance")
+    environment = target.get("staging_target") or {}
+    if (environment.get("name") != "staging" or evidence.get("environment") != environment["name"]
+            or evidence.get("ok", True) is not True):
+        raise DeploymentMismatchError("Wrong deployment environment")
+    endpoint = environment.get("version_url") or environment.get("url")
     for name in ("probe_before", "probe_after"):
         probe = evidence.get(name)
         if (not isinstance(probe, dict) or probe.get("deployed_sha") != revision
+                or probe.get("ok") is not True or probe.get("environment") != environment["name"]
+                or (endpoint and probe.get("url") != endpoint)
                 or probe.get("runtime_artifact_digest") != digest):
             raise DeploymentMismatchError("Deployment changed or missing " + name)
 
@@ -489,14 +515,19 @@ def execute_serial_merge(
                     or run["external_pr_number"] != identity["pr_number"] or head_sha != identity["head_sha"]):
                 raise MergeGateError("Merge target drift")
             validate_remote(remote, identity)
-            for key in ("approval_id", "pr_number", "repo_id"):
+            if pr_number(approval_receipt) != pr_number(remote):
+                raise ApprovalStaleError("Approval PR drift")
+            for key in ("approval_id", "repo_id"):
                 if not same_record(approval_receipt.get(key), remote.get(key)):
                     raise ApprovalStaleError("Approval identity drift")
             if expected_remote is not None:
                 validate_remote(expected_remote, identity)
                 if any(not same_record(remote[k], expected_remote[k]) for k in APPROVAL_FIELDS):
                     raise MergeGateError("Remote approval or CI changed inside merge lock")
-            request.update(identity, run_id=run_id, staging_required=bool(profile.get("environments")),
+            if not same_record(identity["staging_target"], staging_target(profile, base_branch)):
+                raise MergeGateError("Staging policy changed after PR creation")
+            request.update(identity, run_id=run_id, state="open", merged=False,
+                           staging_required=bool(profile.get("environments")),
                            approval_policy=deepcopy(profile.get("approval_policy") or {}))
             request.update({key: remote[key] for key in APPROVAL_FIELDS})
             if extra_pre_dispatch_check is not None:
@@ -560,6 +591,7 @@ def verify_staging_deployment(
         "probe_after": probe_after,
         "smoke_passed": smoke_passed,
         "artifact": artifact,
+        "environment": "staging",
     }
 
     # If another deployment landed mid-verification, mark SUPERSEDED rather than product failure.
@@ -570,6 +602,7 @@ def verify_staging_deployment(
         return StagingVerifyOutcome("FAILED", "staging smoke verification failed", receipt)
     if not isinstance(artifact, dict) or not artifact.get("repo_id") or not artifact.get("candidate_id"):
         raise DeploymentMismatchError("Missing build identity")
-    validate_deployment(receipt, {"payload": {"merge_sha": merge_sha, "repo_id": artifact["repo_id"]},
+    validate_deployment(receipt, {"payload": {"merge_sha": merge_sha, "repo_id": artifact["repo_id"],
+                                               "staging_target": {"name": "staging"}},
                                   "candidate_id": artifact["candidate_id"]})
     return StagingVerifyOutcome("PASSED", "staging ancestry, digest, and smoke verified", receipt)

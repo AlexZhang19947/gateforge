@@ -41,6 +41,77 @@ class AuthorityTests(unittest.TestCase):
                            state_root=self.state, reviewer_adapter_override=self.reviewer)
         return self.store.get_run("run")
 
+    def test_coordinator_is_never_an_executor(self):
+        from gateforge.ops.drive import drive_run_pipeline
+        from test_batch3_drive_and_crossproof import _seed_scout_run
+        from gateforge.adapters.base import EngineInvocationResult
+        self.models["slots"]["slot:coordinator"] = dict(self.models["slots"]["slot:auditor"])
+        _seed_scout_run(state_root=self.state, models_cfg=self.models, profile=self.profile, run_id="three")
+
+        def inert(**kw):
+            (Path(kw["cwd"]) / "app.py").write_text("VALUE = 4")
+            return EngineInvocationResult(exit_code=0, stdout="done", stderr="", declared_model=kw["model"],
+                                          actual_model=kw["model"], session_id="offline-coder",
+                                          evidence_source="codex_turn",
+                                          cleanup_receipt={"reaped": True, "process_group_terminated": True})
+        with patch("gateforge.adapters.codex_cli.codex_preflight", return_value=None), patch(
+                "gateforge.adapters.codex_cli.CodexCliAdapter.invoke", side_effect=inert) as transport:
+            result = drive_run_pipeline(run_id="three", config_root=self.cfg, state_root=self.state,
+                                        until="implement")
+        self.assertEqual(result["phase"], "VERIFY", result)
+        transport.assert_called_once()
+
+    def test_rehearsal_never_claims_real_issue(self):
+        self.profile["integrations"] = {"github": {"enabled": True}}
+        (self.cfg / "profiles/proj-drive.json").write_text(json.dumps(self.profile))
+        with patch("gateforge.ops.orchestrator.claim_github_issue") as claim, self.assertRaisesRegex(
+                RoutingPolicyError, "REHEARSAL_EXTERNAL_WRITE_DENIED"):
+            run_delivery_pipeline(**self.args, gh_issue=7, adapter_override=self.coder)
+        claim.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_external_git_policy_cannot_be_silently_removed(self):
+        import os
+        from gateforge.ops.reconcile import inspect_worktree_readonly
+        from gateforge.ops.closeout import check_worktree_clean
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "organization-policy"}):
+            with self.assertRaisesRegex(TransitionError, "GIT_POLICY_SOURCE"):
+                run_delivery_pipeline(**self.args, adapter_override=self.coder)
+            self.assertIsNone(inspect_worktree_readonly(str(self.repo))["dirty"])
+            self.assertFalse(check_worktree_clean(self.repo))
+        self.assertFalse(self.state.exists())
+
+    def test_approved_failure_rework_has_a_stable_problem(self):
+        self.implement()
+        result = run_independent_verify(**self.verify, ci_exit_code=1,
+                                        ci_log_text="AssertionError: expected five")
+        issue, = result["findings"]
+        self.assertTrue(issue["finding_id"].startswith("CHECK-"))
+        self.assertIn("expected five", issue["summary"])
+        self.assertEqual(result["tribunal_decision"], "CHANGES_REQUESTED")
+
+    def test_protected_output_requires_manual_review_without_reissue(self):
+        from gateforge.ops.orchestrator import resume_run_pipeline
+        self.profile["protected_test_paths"] = ["app.py"]
+        (self.cfg / "profiles/proj-drive.json").write_text(json.dumps(self.profile))
+        with self.assertRaisesRegex(TransitionError, "PROTECTED_OUTPUT"):
+            self.implement()
+        result = resume_run_pipeline(run_id="run", state_root=self.state)
+        self.assertEqual(result["model_invocation"]["action"], "MANUAL_REQUIRED")
+        self.assertEqual(result["model_invocation"]["reason"], "PROTECTED_OUTPUT_REQUIRES_REVIEW")
+        self.assertEqual(self.coder.calls, 1)
+
+    def test_cli_cannot_start_an_unreachable_delivery(self):
+        from gateforge.cli import main
+        import contextlib
+        import io
+        err = io.StringIO()
+        with patch("gateforge.cli.drive_run_pipeline") as driver, contextlib.redirect_stderr(err):
+            rc = main(["--state-root", str(self.state), "drive", "run", "--until", "done"])
+        driver.assert_not_called()
+        self.assertEqual(rc, 1)
+        self.assertIn("EXTERNAL_CONTROLLER_REQUIRED", err.getvalue())
+
     def test_before_lock(self):
         with patch("gateforge.routing.readiness.shutil.which", return_value=None):
             self.assertIn("CODEX_NOT_INSTALLED", compute_dry_run_plan(**self.args)["delivery_readiness"]["blockers"])
@@ -115,7 +186,7 @@ class AuthorityTests(unittest.TestCase):
 
     def test_coverage_and_resolution(self):
         answer = dict(findings=[], reviewed_files=["a"], resolved_ids=["F"])
-        self.assertEqual(_review_response(json.dumps(answer), ["a"], ["F"], False), [])
+        self.assertEqual(_review_response(json.dumps(answer), ["a"], ["F"], False), answer)
         for bad in (dict(answer, reviewed_files=[]), dict(answer, resolved_ids=[]),
                     dict(answer, reviewed_files=["a", "a"]), {"findings": []}):
             with self.assertRaises(ReviewerOutputParseError):

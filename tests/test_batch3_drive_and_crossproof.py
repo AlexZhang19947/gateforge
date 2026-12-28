@@ -835,7 +835,14 @@ class TestBatch3CrossproofAdapter(unittest.TestCase):
 
             # Persist and promote -> task_contract.v1 carries mapped ACs, expected_paths, and decision_evidence.
             write_rfc_artifact(artifact=artifact, state_root=state_root)
+            (tmp_path / "profiles").mkdir()
+            (tmp_path / "profiles/proj-1.json").write_text(json.dumps({
+                "schema_version": "profile.v1", "project_id": "proj-1",
+                "crossproof": {"discuss_verifier": "crossproof"},
+                "repos": {"main": {"repo_id": "github:demo/repo"}},
+            }))
             contracts = promote_rfc_to_task_contracts(
+                config_root=tmp_path,
                 approve_draft=True,
                 rfc_id=artifact["rfc_id"],
                 state_root=state_root,

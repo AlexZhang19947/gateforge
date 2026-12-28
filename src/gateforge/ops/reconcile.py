@@ -52,10 +52,16 @@ def inspect_worktree_readonly(worktree_path: str | None) -> dict[str, Any]:
             "branch": None,
         }
 
+    from gateforge.adapters.local_git import check_local_git, local_git_env
+    try:
+        check_local_git(wt)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return {"path": str(wt), "exists": True, "git_status_ok": False, "dirty": None,
+                "changed_files": [], "changed_files_count": 0, "head_sha": None, "branch": None}
     changed_files: list[str] = []
     status_proc = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain"],
-        capture_output=True,
+        capture_output=True, env=local_git_env(), stdin=subprocess.DEVNULL,
         text=True,
         check=False,
     )
@@ -75,13 +81,13 @@ def inspect_worktree_readonly(worktree_path: str | None) -> dict[str, Any]:
 
     head_proc = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(wt), "rev-parse", "HEAD"],
-        capture_output=True,
+        capture_output=True, env=local_git_env(), stdin=subprocess.DEVNULL,
         text=True,
         check=False,
     )
     branch_proc = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
+        capture_output=True, env=local_git_env(), stdin=subprocess.DEVNULL,
         text=True,
         check=False,
     )

@@ -150,7 +150,7 @@ class Admission(unittest.TestCase):
         self.assertEqual(item["status"], "draft")
         self.assertEqual(doc["constraints"]["must"], ["Additional check"])
         write_rfc_artifact(artifact=doc, state_root=state)
-        args = dict(rfc_id=doc["rfc_id"], state_root=state, project_id=project, repo_id=repo)
+        args = dict(rfc_id=doc["rfc_id"], state_root=state, project_id=project, repo_id=repo, config_root=cfg)
         self.assertEqual(promote_rfc_to_task_contracts(**args), [])
         contracts = promote_rfc_to_task_contracts(**args, approve_draft=True)
         contract, = contracts

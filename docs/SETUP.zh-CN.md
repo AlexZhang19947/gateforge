@@ -1,6 +1,6 @@
 # GateForge 配置与接入指南
 
-> 本版本阻断真实 OpenCode 调用。下文的 OpenCode 示例仅说明配置结构。自动生成新配置时优先推荐已检测到的 Codex 或 Orca，保留既有选择。执行前请核对各角色的可用性。
+> 开发版在检测到三种工具时保留 Orca 主控、Go 编码、Codex 独审。普通 OpenCode、Go 和 Crossproof 的真实调用仍受限。配置示例只描述分工，详见[交付验收约定](DELIVERY.md)。
 
 
 2 分钟把你已有的 AI 订阅和本地项目接入 GateForge（支持 macOS / Linux / Windows，零业务仓污染）。
@@ -53,10 +53,10 @@ Crossproof 的 decide、verify、xray 外部执行。安装程序或传入自定
 3. 编码完成后跑 `gateforge verify <run_id> --ci-exit-code <N> [--verifier none|auto|crossproof]`（纯证据独立审查）和 `gateforge open-pr <run_id> --execute`（默认 `--dry-run`，`--execute` 取 profile 里的 `default_base_branch` 或 `--base-branch <分支>`），或用 `gateforge drive <run_id> --until pr` 连续推进（注意：`--until done` 停在 `GATE_DONE` 等待人工显式确认），把 PR 链接和审查裁决汇报给我（先不要合并）。
 ```
 
-### B. 模糊想法 / 架构方案先跨家族盲审（Stage 0）
+### B. 模糊想法 / 架构方案先起草（Stage 0）
 ```text
-先不要写代码，请用 `gateforge discuss --topic "<想法或技术方案>" --write-rfc [--verifier none|auto|crossproof]` 让多个不同家族模型彼此隔离盲审（可选接 Crossproof `decide` 预审）。
-把共识点、阻塞反对意见和盲区整理给我；我拍板后再用 `gateforge promote <rfc_id> --project <你的项目名> --repo <repo-id>` 转成正式任务契约。
+先不要写代码，请用 `gateforge discuss --topic "<想法或技术方案>" --write-rfc [--verifier none|auto|crossproof]` 起草方案，并列出约束和需要我决定的事项。
+列出草稿和约束，我拍板后再用 `gateforge promote <rfc_id> --approve-draft --project <你的项目名> --repo <repo-id>` 转成正式任务契约。
 ```
 
 ### C. 孤儿对账、崩溃续跑与人工门禁交接

@@ -80,7 +80,7 @@ def validate_pr_identity(record, expected):
     for field in PR_FIELDS:
         value = record.get(field)
         if (not isinstance(value, str) or not value.strip() or value != expected.get(field)
-                or (field.endswith("_sha") and not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value))):
+                or (field.endswith("_sha") and (not value.strip("0") or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value)))):
             raise WALReconcileRequiredError("Missing or conflicting " + field)
     for alias in ("branch", "branch_name"):
         if record.get(alias, record["head_branch"]) != record["head_branch"]:
@@ -98,7 +98,8 @@ def validate_pr_identity(record, expected):
 
 def validate_check_evidence(remote, candidate):
     """The remote reader must supply evidence for the protected, tested revision."""
-    if remote.get("base_sha") != candidate["base_sha"] or remote.get("head_sha") != candidate["head_sha"]:
+    if (remote.get("base_sha") != candidate["base_sha"] or remote.get("head_sha") != candidate["head_sha"]
+            or remote.get("superseded", False) is not False):
         raise WALReconcileRequiredError("Remote base or head revision changed")
     required = remote.get("required_checks")
     reported = remote.get("check_runs")
@@ -116,6 +117,9 @@ def validate_check_evidence(remote, candidate):
     for row in reported:
         if (not isinstance(row, dict) or row.get("name") not in required
                 or row["name"] in accepted or row.get("head_sha") != candidate["head_sha"]
+                or row.get("superseded", False) is not False or row.get("base_sha") != candidate["base_sha"]
+                or any(row.get(k, candidate.get(k)) != candidate.get(k)
+                       for k in ("candidate_id", "merge_tree_sha", "repo_id", "head_branch", "base_branch"))
                 or row.get("conclusion") != "success" or row.get("status") != "completed"
                 or type(row.get("id")) is not int or row["id"] < 1
                 or type(row.get("app_id")) is not int or row["app_id"] < 1
@@ -129,7 +133,18 @@ def validate_check_evidence(remote, candidate):
         raise WALReconcileRequiredError("Incomplete required checks")
 
 
+def validate_open_pr(remote):
+    if (not isinstance(remote, dict) or remote.get("state") != "open" or remote.get("merged") is not False
+            or remote.get("closed", False) is not False or remote.get("merged_at") is not None
+            or remote.get("closed_at") is not None or remote.get("superseded", False) is not False
+            or remote.get("pr_state", "open") != "open"):
+        raise WALReconcileRequiredError("Missing live open, unmerged PR")
+    if "pr" in remote:
+        validate_open_pr(remote["pr"])
+
+
 def validate_merge_evidence(remote, identity):
+    validate_open_pr(remote)
     validate_pr_identity(remote, identity)
     if pr_number(remote) != pr_number(identity):
         raise WALReconcileRequiredError("Remote PR number drift")
@@ -141,6 +156,8 @@ def validate_merge_evidence(remote, identity):
             or any(not isinstance(remote.get(k), str) or not remote[k].strip()
                    for k in ("approver", "approver_type", "pr_author"))):
         raise WALReconcileRequiredError("Missing remote conditional merge, approval or CI evidence")
+    if remote["approver_type"].lower() not in {"user", "human", "bot"}:
+        raise WALReconcileRequiredError("Unknown approver type")
     validate_check_evidence(remote, identity)
 
 
@@ -151,6 +168,23 @@ def validate_external_result(op_type: str, result: Any, request: dict | None = N
     if isinstance(result, dict) and (result.get("error") or str(result.get("status", "")).lower() in
                                      {"failed", "error", "cancelled", "pending", "rejected"}):
         raise WALReconcileRequiredError("Unconfirmed remote operation: " + op_type)
+    if op_type in {"github_issue_sync", "linear_issue_sync"} and request and request.get("action") in {
+            "close_issue", "mark_done", "comment_progress"}:
+        action = request["action"]
+        positive = {"close_issue": "closed", "mark_done": "done", "comment_progress": "commented"}[action]
+        github = op_type == "github_issue_sync"
+        if (not isinstance(result, dict) or result.get(positive) is not True
+                or (github and (action == "mark_done" or type(request.get("issue_number")) is not int
+                                or request["issue_number"] < 1
+                                or any(not same_record(result.get(key, request["issue_number"]), request["issue_number"])
+                                       for key in ("number", "github_issue"))))
+                or (not github and (action == "close_issue" or not isinstance(request.get("linear_id"), str)
+                                    or not request["linear_id"].strip()))
+                or (action != "comment_progress" and str(result.get("state", "closed")).lower() not in {"closed", "done"})
+                or any(k not in result or not same_record(result[k], v) for k, v in request.items())
+                or (action == "comment_progress" and any(result.get(k, False) is not False for k in ("closed", "done")))
+                or (action != "comment_progress" and any(result.get(k, True) is not True for k in ("closed", "done")))):
+            raise WALReconcileRequiredError("Missing or conflicting issue acknowledgement")
     if op_type in {"pr_create", "pr_merge"}:
         validate_pr_identity(request, request)
         validate_pr_identity(result, request)
@@ -158,22 +192,28 @@ def validate_external_result(op_type: str, result: Any, request: dict | None = N
         if "run_id" in request and result.get("run_id") != request["run_id"]:
             raise WALReconcileRequiredError("Remote run identity drift")
         if op_type == "pr_create":
-            if (result.get("state", "open") != "open" or result.get("merged", False) is not False
-                    or str(result.get("status", "open")).lower() not in {"open", "success", "created", "ok"}):
+            validate_open_pr(result)
+            if str(result.get("status", "open")).lower() not in {"open", "success", "created", "ok"}:
                 raise WALReconcileRequiredError("PR not open")
         else:
             validate_merge_evidence(request, request)
             if (pr_number(request) != number or result.get("merged") is not True
                     or result.get("preconditions_enforced") is not True
                     or result.get("actual_tree_sha") != request["merge_tree_sha"]
+                    or result.get("actual_parent_sha") != request["base_sha"]
+                    or result.get("parent_sha", request["base_sha"]) != request["base_sha"]
+                    or result.get("tree_sha", request["merge_tree_sha"]) != request["merge_tree_sha"]
+                    or result.get("parents", [request["base_sha"]]) != [request["base_sha"]]
+                    or result.get("state") != "closed" or result.get("superseded", False) is not False
                     or str(result.get("status", "merged")).lower() not in {"merged", "success", "ok"}
                     or request.get("atomic_merge") is not True):
                 raise WALReconcileRequiredError("Missing conditional merge receipt")
-            for field in APPROVAL_FIELDS + ("staging_required", "approval_policy"):
-                if field not in request or not same_record(result.get(field), request[field]):
+            for field in APPROVAL_FIELDS + ("staging_required", "staging_target", "approval_policy"):
+                if field not in request or field not in result or not same_record(result[field], request[field]):
                     raise WALReconcileRequiredError("Missing or conflicting merge evidence: " + field)
             sha = result.get("merge_sha")
             if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha)
+                    or not sha.strip("0") or sha == request["base_sha"] or len(sha) != len(request["base_sha"])
                     or any(result.get(k, sha) != sha for k in ("merge_commit_sha", "sha"))):
                 raise WALReconcileRequiredError("Missing or conflicting merged revision")
     if result is None or result is False or result == {}:

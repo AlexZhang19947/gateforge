@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -35,18 +36,19 @@ def codex_incompatibility(binary="codex"):
 
 def route_readiness(route, profile, tier, risk, *, heavy=False):
     """Report all known blockers without implying runtime or billing authorization."""
+    from gateforge.routing.identity import resolve_adapter
+    from gateforge.adapters.codex_cli import codex_preflight
     roles = {}
     blockers = []
     for role in ("slot:coordinator", "slot:coder", "slot:auditor"):
         slot = route["frozen_slots"].get(role, {})
-        from gateforge.routing.identity import resolve_adapter
         try:
             adapter = resolve_adapter(slot) if slot else None
         except ValueError:
             adapter = None
         problems = []
         if role == "slot:coordinator":
-            roles[role] = {"adapter": adapter, "state": "COORDINATION_ONLY"}
+            roles[role] = {"adapter": adapter, "state": "COORDINATION_ONLY", "reasons": []}
             continue
         if not slot:
             problems.append("SLOT_REQUIRED")
@@ -57,12 +59,16 @@ def route_readiness(route, profile, tier, risk, *, heavy=False):
                 problems.append("GO_HOST_CUSTODY_UNAVAILABLE")
             else:
                 problems.append("OPENCODE_ISOLATION_REQUIRED")
+        elif not hasattr(os, "killpg"):
+            problems.append("PROCESS_GROUP_PROOF_UNAVAILABLE")
         elif adapter == "codex_cli":
             if problem := codex_incompatibility():
                 problems.append(problem)
-            elif not shutil.which("codex"):
-                problems.append("CODEX_NOT_INSTALLED")
+            elif problem := codex_preflight():
+                problems.append(problem)
         elif adapter == "orca_host":
+            if role == "slot:auditor":
+                problems.append("ORCA_READ_ONLY_AUTHORITY_REQUIRED")
             if not shutil.which("orca"):
                 problems.append("ORCA_NOT_INSTALLED")
         else:
@@ -82,13 +88,16 @@ def require_roles(route, *, rehearsal=False, roles=("slot:coder", "slot:auditor"
     for role in roles:
         for problem in report["roles"][role]["reasons"]:
             if rehearsal and problem in {"CODEX_NOT_INSTALLED", "CODEX_TURN_MODEL_UNAVAILABLE",
+                                         "CODEX_NATIVE_BINARY_REQUIRED", "CODEX_SANDBOX_UNAVAILABLE",
+                                         "CODEX_DEDICATED_LOGIN_REQUIRED", "PROCESS_GROUP_PROOF_UNAVAILABLE",
                                          "ORCA_NOT_INSTALLED"}:
                 continue
             raise RoutingPolicyError(problem)
 
 
 def check_codex_route(route):
-    require_roles(route, roles=tuple(route["frozen_slots"]))
+    require_roles(route, roles=tuple(role for role in ("slot:coder", "slot:auditor")
+                                     if role in route["frozen_slots"]))
 
 
 def check_frozen_policy(run, profile):

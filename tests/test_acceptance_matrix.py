@@ -132,9 +132,9 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             run = self.fsm.transition(run_id, run["owner_epoch"], phase="IMPLEMENT", status="RUNNING")
         return run
 
-    def _advance_to_gate_done(self, run_id: str) -> dict:
+    def _advance_to_gate_done(self, run_id: str, issue_refs=None) -> dict:
         from test_batch4_external_drive_and_crossproof_verify import _rehearse
-        self.store, _, _, _ = _rehearse(self, run_id, until="merge")
+        self.store, _, _, _ = _rehearse(self, run_id, until="merge", issue_refs=issue_refs)
         self.wal = ExternalWAL(self.store)
         return self.store.get_run(run_id)
 
@@ -172,7 +172,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         reconciled = self.wal.reconcile_pending(
             run_id=run["run_id"],
             owner_epoch=run["owner_epoch"],
-            probe_fn=lambda op: ReconcileOutcome("CONFIRMED", {**request, "pr_number": 42}),
+            probe_fn=lambda op: ReconcileOutcome("CONFIRMED", {**request, "pr_number": 42, "state": "open", "merged": False}),
         )
         self.assertEqual(reconciled[0]["state"], "CONFIRMED")
         self.assertEqual(reconciled[0]["result"]["pr_number"], 42)
@@ -198,7 +198,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         self.store, profile, _, _ = _rehearse(self, "run_a02")
         self.wal = ExternalWAL(self.store)
         run = self.store.get_run("run_a02")
-        request = {**_check_evidence(self.store, "run_a02"), "staging_required": False,
+        request = {**_check_evidence(self.store, "run_a02"), "staging_required": False, "staging_target": None,
                    "approval_policy": profile["approval_policy"]}
         with self.assertRaises(TimeoutError):
             self.wal.execute_with_wal(
@@ -394,7 +394,7 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         self.assertEqual(updated["status"], "WAITING_HUMAN")
 
     def test_A16_partial_delivery_keeps_parent_issue_open(self) -> None:
-        run = self._advance_to_gate_done("run_a16")
+        run = self._advance_to_gate_done("run_a16", {"closes": False, "github_issue": 55, "linear_id": "ISS-55"})
         actions_seen: list[str] = []
         res = confirm_done(
             store=self.store,
@@ -404,20 +404,20 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
             closes_issue=False,
             human_confirmed=True,
             github_issue=55,
-            github_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {"ok": True}),
+            github_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {**req, "commented": True}),
             linear_id="ISS-55",
-            linear_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {"ok": True}),
+            linear_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {**req, "commented": True}),
         )
         self.assertEqual(actions_seen, ["comment_progress", "comment_progress"])
         self.assertFalse(res["closes_issue"])
 
     def test_A17_github_done_succeeds_linear_fails_reconciles_only_linear(self) -> None:
-        run = self._advance_to_gate_done("run_a17")
+        run = self._advance_to_gate_done("run_a17", {"closes": True, "github_issue": 77, "linear_id": "ISS-77"})
         gh_calls = 0
         def _gh(req):
             nonlocal gh_calls
             gh_calls += 1
-            return {"closed": True}
+            return {**req, "closed": True}
         with self.assertRaises(ConnectionError):
             confirm_done(
                 store=self.store,

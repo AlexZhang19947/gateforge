@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from gateforge.core.redactor import redact_obj
 from gateforge.core.store import BlockingWALError, ControlPlaneStore, PhaseConflictError, utc_now_iso
-from gateforge.core.wal import ExternalWAL
+from gateforge.core.wal import ExternalWAL, same_record, validate_external_result
 
 
 class CleanupSafetyError(RuntimeError):
@@ -131,7 +131,37 @@ def confirm_done(
     if human_confirmed is not True:
         raise PermissionError("confirm-done requires explicit human_confirmed=True")
 
-    _validate_closeout_preconditions(store=store, wal=wal, run_id=run_id)
+    run = _validate_closeout_preconditions(store=store, wal=wal, run_id=run_id)
+    if (type(closes_issue) is not bool
+            or (github_issue is not None and (type(github_issue) is not int or github_issue < 1))
+            or (linear_id is not None and (not isinstance(linear_id, str) or not linear_id.strip()
+                                           or linear_id != linear_id.strip()))
+            or (closes_issue and github_issue is None and linear_id is None)):
+        raise CloseoutPreconditionError("Invalid closeout scope")
+    expected = {"closes": closes_issue}
+    for name, target, callback in (("github_issue", github_issue, github_dispatch_fn),
+                                   ("linear_id", linear_id, linear_dispatch_fn)):
+        if (target is None and callback is not None) or (target is not None and not callable(callback)):
+            raise CloseoutPreconditionError("Missing or unexpected callback for " + name)
+        if target is not None:
+            expected[name] = target
+
+    def check_targets(conn):
+        _validate_closeout_in_tx(conn, run_id)
+        tasks = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? "
+                             "AND schema_version='task_contract.v1'", (run_id,)).fetchall()
+        current = conn.execute("SELECT active_candidate_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if not tasks or current[0] != run["active_candidate_id"]:
+            raise CloseoutPreconditionError("Missing task or changed delivery")
+        for row in tasks:
+            task = json.loads(row[0])
+            if (task.get("repo_id") != run["repo_id"] or task.get("run_id") != run_id
+                    or not same_record(task.get("issue_refs"), expected)):
+                raise CloseoutPreconditionError("Issue targets do not match task authorization")
+
+    with store.transaction(run_id=run_id) as conn:
+        check_targets(conn)
+    binding = {"run_id": run_id, "repo_id": run["repo_id"], "candidate_id": run["active_candidate_id"]}
 
     results: dict[str, Any] = {
         "run_id": run_id,
@@ -148,9 +178,9 @@ def confirm_done(
             owner_epoch=owner_epoch,
             op_type="github_issue_sync",
             idempotency_key=f"gh_done:{run_id}:{github_issue}:{action}",
-            request={"issue_number": github_issue, "action": action},
+            request={**binding, "issue_number": github_issue, "action": action},
             dispatch_fn=github_dispatch_fn,
-            pre_dispatch_tx_check=lambda conn: _validate_closeout_in_tx(conn, run_id),
+            pre_dispatch_tx_check=check_targets,
         )
 
     if linear_id is not None and linear_dispatch_fn is not None:
@@ -160,19 +190,34 @@ def confirm_done(
             owner_epoch=owner_epoch,
             op_type="linear_issue_sync",
             idempotency_key=f"linear_done:{run_id}:{linear_id}:{action}",
-            request={"linear_id": linear_id, "action": action},
+            request={**binding, "linear_id": linear_id, "action": action},
             dispatch_fn=linear_dispatch_fn,
-            pre_dispatch_tx_check=lambda conn: _validate_closeout_in_tx(conn, run_id),
+            pre_dispatch_tx_check=check_targets,
         )
 
-    store.add_receipt(run_id, owner_epoch, "confirm_done_receipt", results)
+    def commit_closeout(conn):
+        check_targets(conn)
+        for service in ("github", "linear"):
+            op = results[service]
+            if op is None:
+                continue
+            prior = conn.execute("SELECT * FROM wal_ops WHERE op_id=? AND run_id=? AND state='CONFIRMED'",
+                                 (op["op_id"], run_id)).fetchone()
+            if not prior or not same_record(ExternalWAL._row_to_dict(prior), op):
+                raise CloseoutPreconditionError("Issue operation drift")
+            validate_external_result(op["op_type"], op["result"], op["request"])
+        conn.execute("INSERT INTO receipts(run_id,receipt_type,candidate_id,payload_json,created_at) "
+                     "VALUES(?,'confirm_done_receipt',?,?,?)",
+                     (run_id, run["active_candidate_id"], json.dumps(redact_obj(results)), utc_now_iso()))
+
+
     try:
         store.update_run_cas(
             run_id,
             owner_epoch,
             expected_phase="GATE_DONE",
             require_no_blocking_wal=True,
-            pre_commit_check=lambda conn: _validate_closeout_in_tx(conn, run_id),
+            pre_commit_check=commit_closeout,
             phase="CLOSED",
             status="COMPLETED",
             event_type="CONFIRMED_DONE",
@@ -208,15 +253,9 @@ def archive_run(
 
 def check_worktree_clean(worktree_path: Path) -> bool:
     """Return True only if git worktree has zero staged, unstaged, or untracked files."""
-    proc = subprocess.run(
-        ["git", "-C", str(worktree_path), "status", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return False
-    return proc.stdout.strip() == ""
+    from gateforge.ops.reconcile import inspect_worktree_readonly
+    report = inspect_worktree_readonly(str(worktree_path))
+    return report.get("git_status_ok") is True and report["dirty"] is False
 
 
 def validate_cleanup_preconditions(

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import os
 import re
 import uuid
 from pathlib import Path
@@ -33,6 +32,8 @@ from gateforge.core.fsm import TransitionError
 from gateforge.ops.orchestrator import select_adapter_for_slot
 from gateforge.adapters.base import EngineInvocationResult
 from gateforge.routing.identity import verify_invocation
+from gateforge.routing.config import load_project_profile, resolve_crossproof_policy
+from gateforge.routing.obligations import high_risk_scope, local_actor, require_assignment_policy, verification_fingerprint
 
 VALID_VERIFIERS = frozenset({"none", "auto", "crossproof"})
 
@@ -542,6 +543,7 @@ def _run_optional_crossproof(
         runner=crossproof_runner,
     )
     return result, {"mode": mode, "used": "crossproof", "reason": "ok",
+                    "bin_sha256": digest(crossproof_bin),
                     "authorization_digest": digest(external_authorization),
                     "billing_scope": "external", "cash_increment": None}
 
@@ -781,6 +783,7 @@ def build_rfc_with_verifier(
     *,
     state_root: Path | None = None,
     topic: str,
+    profile: dict | None = None,
     rfc_id: str | None = None,
     risk: str = "normal",
     verifier: str = "none",
@@ -799,6 +802,15 @@ def build_rfc_with_verifier(
     constraints = _constraints(must, forbid, anchors, must_change)
     verifier_mode = _normalize_verifier_mode(verifier)
     artifact = make_rfc_skeleton(topic=topic, rfc_id=rfc_id, tier=tier, risk=risk)
+    if profile:
+        heavy = high_risk_scope(profile, must_change)
+        resolve_crossproof_policy(profile=profile, stage="discuss", tier=tier, risk=risk, heavy=heavy,
+                                  cli_verifier=verifier_mode, cli_bin=crossproof_bin)
+        artifact["discussion_profile"] = {
+            "project_id": profile["project_id"],
+            "policy_sha256": verification_fingerprint(profile),
+            "heavy": heavy,
+        }
     from gateforge.routing.config import default_state_root
     from gateforge.routing.quota import check_unscoped_launch
     if verifier != "none":
@@ -903,6 +915,7 @@ def promote_rfc_to_task_contracts(
     repo_id: str,
     items: list[dict] | None = None,
     approve_draft: bool = False,
+    config_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Promote approved RFC items into validated task_contract.v1 dicts.
 
@@ -935,6 +948,11 @@ def promote_rfc_to_task_contracts(
         ):
             return []
 
+    profile = load_project_profile(project_id, config_root=config_root)
+    source = artifact.get("discussion_profile")
+    target_sha = verification_fingerprint(profile)
+    if source and (source["project_id"] != project_id or source["policy_sha256"] != target_sha):
+        raise ValueError("RFC_VERIFICATION_POLICY_CHANGED: refresh the draft for the target project")
     contracts: list[dict[str, Any]] = []
     for idx, raw in enumerate(raw_items):
         if not isinstance(raw, dict) or raw.get("status") != "draft":
@@ -1023,8 +1041,17 @@ def promote_rfc_to_task_contracts(
             decision_evidence=decision_evidence if isinstance(decision_evidence, dict) else None,
         )
         contract["constraints"] = constraints
+        heavy = bool((source or {}).get("heavy")) or high_risk_scope(profile, contract["expected_paths"])
+        if heavy:
+            contract["track"] = "heavy"
+        contract["rfc_policy"] = {
+            "tier": artifact["tier"], "risk": artifact["risk"], "heavy": heavy,
+            "target_policy_sha256": target_sha,
+            "discuss_bin_sha256": (top_verifier or {}).get("bin_sha256"),
+        }
+        require_assignment_policy(contract, profile)
         contract["approval"] = {"rfc_id": rfc_id, "draft_sha256": revision,
-                                "approved_at": utc_now_iso(), "actor": f"local-uid:{os.getuid()}"}
+                                "approved_at": utc_now_iso(), "actor": local_actor()}
         artifact.setdefault("approvals", {})[run_id] = {**contract["approval"], "contract_sha256": digest(contract)}
         contracts.append(contract)
 

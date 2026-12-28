@@ -123,6 +123,15 @@ class OrcaHostAdapter:
             result = records[0].get("result", records[0])
             if not isinstance(result, dict) or not any(k in result for k in SESSION_KEYS):
                 raise ValueError
+            _identity([result], REQUEST_KEYS, expected=request_id)
+            answers = [part[k] for part in _metadata(records[0])
+                       for k in ("text", "answer", "stdout", "output") if k in part]
+            answer = result.get("text")
+            if not isinstance(answer, str) or not answer.strip() or answers != [answer]:
+                raise ValueError
+            if any(part.get("model", result.get("model")) != result.get("model")
+                   for part in _metadata(records[0])):
+                raise ValueError
             usage = result.get("usage")
             if isinstance(usage, dict):
                 records.append(usage)
@@ -135,7 +144,7 @@ class OrcaHostAdapter:
         return EngineInvocationResult(
             exit_code=read.exit_code,
             evidence_source="orca_read" if actual_model else "unknown",
-            stdout=read.stdout if attributable else "",
+            stdout=answer if attributable else "",
             stderr=read.stderr,
             declared_model=model,
             actual_model=actual_model,
@@ -190,7 +199,7 @@ def _records(response, *, terminal=False):
 def _identity(rows, keys, *, expected=None):
     ids = [part[k] for row in rows for part in _metadata(row) for k in keys if k in part]
     if expected is not None:
-        if any(item != expected for item in ids):
+        if (keys == REQUEST_KEYS and not ids) or any(item != expected for item in ids):
             raise ValueError
         return expected
     if not ids and len(rows) == 1 and "result" not in rows[0]:
@@ -209,6 +218,8 @@ def _acknowledge(response, *, session=None, request=None):
             return sid
         rid = _identity(rows, REQUEST_KEYS, expected=request)
         if request is not None:
+            if len(rows) != 1:
+                raise ValueError
             states = [str(part[k]).lower() for row in rows for part in _metadata(row)
                       for k in ("state","status") if k in part]
             if not states or any(s not in _DONE for s in states):

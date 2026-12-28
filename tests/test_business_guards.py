@@ -219,7 +219,7 @@ class BusinessGuards(unittest.TestCase):
         self.assertFalse(wal.list_ops("business"))
         self.assertEqual(self.resources(store),(0,0))
 
-    @patch("gateforge.routing.readiness.shutil.which", return_value="recording")
+    @patch("gateforge.adapters.codex_cli.codex_preflight", return_value=None)
     def test_cli_issue_lookup_static_rejection_and_ordinary_control(self, _which):
         from test_batch3_drive_and_crossproof import _setup_workspace
         _,cfg,state,_,profile=_setup_workspace(self.root.parent)

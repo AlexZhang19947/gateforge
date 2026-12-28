@@ -39,6 +39,9 @@ class RemoteDeliveryTests(unittest.TestCase):
             check_revision_evidence(duplicate, good)
         for field, value in (("repo_id", "github:other/repo"), ("pr_number", 78), ("head_branch", "other"),
                              ("merge_tree_sha", "a"*40), ("approval_id", 999), ("atomic_merge", False),
+                             ("state", "closed"), ("merged", True), ("approver_type", "Unknown"),
+                             ("superseded", True), ("check_runs", [dict(good["check_runs"][0], superseded=True)]),
+                             ("check_runs", [dict(good["check_runs"][0], base_sha="a"*40)]),
                              ("check_runs", [dict(good["check_runs"][0], id=109)])):
             with self.subTest(field=field):
                 dispatch = Mock()
@@ -48,12 +51,33 @@ class RemoteDeliveryTests(unittest.TestCase):
                 dispatch.assert_not_called()
                 self.assertEqual(self.store.get_run(self.rid)["phase"], "MERGE")
 
+    def test_staging_target_cannot_disappear_after_pr(self):
+        self.prepare()
+        path = self.cfg / "profiles" / "proj-b4.json"
+        profile = json.loads(path.read_text())
+        profile["environments"] = []
+        path.write_text(json.dumps(profile))
+        dispatch = Mock()
+        result = self.drive(until="merge", remote_state_fn=lambda: _check_evidence(self.store, self.rid),
+                            merge_dispatch_fn=dispatch)
+        self.assertFalse(result["ok"], result)
+        dispatch.assert_not_called()
+
+    def test_number_only_and_decimal_string_are_canonicalized_before_merge(self):
+        self.prepare()
+        remote = _check_evidence(self.store, self.rid)
+        remote["number"] = str(remote.pop("pr_number"))
+        dispatch = Mock(side_effect=_merge)
+        result = self.drive(until="merge", remote_state_fn=lambda: remote, merge_dispatch_fn=dispatch)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(dispatch.call_args.args[0]["pr_number"], 77)
+
     def test_wrong_result_and_reconcile_keep_claims(self):
         self.prepare()
         remote = _check_evidence(self.store, self.rid)
         claims = DomainClaimRegistry(self.store)
         claims.claim(repo_id=remote["repo_id"], domain_id="core", run_id=self.rid)
-        dispatch = Mock(side_effect=lambda req: dict(_merge(req), candidate_id="other"))
+        dispatch = Mock(side_effect=lambda req: dict(_merge(req), merge_sha=req["base_sha"]))
         result = self.drive(until="merge", remote_state_fn=lambda: remote, merge_dispatch_fn=dispatch)
         self.assertEqual(result["stop_reason"], "PENDING_WAL_RECONCILE", result)
         op, = self.wal.list_pending_reconcile(self.rid)
@@ -61,6 +85,8 @@ class RemoteDeliveryTests(unittest.TestCase):
         request = op["request"]
         self.assertEqual(request["pr_number"], 77)
         for update in ({"pr_number": 78}, {"approval_id": 999}, {"actual_tree_sha": "e"*40},
+                       {"merge_sha": request["base_sha"]}, {"merge_sha": "0"*40}, {"candidate_id": "other"},
+                       {"actual_parent_sha": "f"*40}, {"parents": [request["head_sha"]]},
                        {"sha": "f"*40}, {"preconditions_enforced": False}):
             def probe(operation):
                 operation["request"].update(update)
@@ -104,6 +130,11 @@ class RemoteDeliveryTests(unittest.TestCase):
                 return {**good, field: None}
             result = self.drive(until="staging", staging_verify_fn=verify)
             self.assertEqual(result["stop_reason"], "STAGING_VERIFY_INVALID_OUTCOME", result)
+        for field in ("probe_before", "probe_after"):
+            for patch in ({"ok": False}, {"ok": 1}, {"environment": "dev"}):
+                wrong = {**good, field: {**good[field], **patch}}
+                result = self.drive(until="staging", staging_verify_fn=lambda **kwargs: wrong)
+                self.assertEqual(result["stop_reason"], "STAGING_VERIFY_INVALID_OUTCOME", result)
         result = self.drive(until="staging", staging_verify_fn=lambda **kwargs: good)
         self.assertTrue(result["ok"], result)
         self.store.add_receipt(self.rid, 1, "staging_verify_receipt",
@@ -111,3 +142,33 @@ class RemoteDeliveryTests(unittest.TestCase):
         with self.assertRaises(CloseoutPreconditionError):
             confirm_done(store=self.store, wal=self.wal, run_id=self.rid, owner_epoch=1,
                          closes_issue=False, human_confirmed=True)
+
+    def test_closeout_requires_exact_authorization_and_positive_acks_on_resume(self):
+        store, _, _, _ = _rehearse(self, "issue", "merge",
+                                     issue_refs={"closes": True, "github_issue": 12, "linear_id": "EX-1"})
+        wal = ExternalWAL(store)
+        gh = Mock(side_effect=lambda req: {**req, "closed": False})
+        linear = Mock(side_effect=lambda req: {**req, "done": True})
+        args = dict(store=store, wal=wal, run_id="issue", owner_epoch=1, human_confirmed=True,
+                    github_issue=12, linear_id="EX-1", closes_issue=True,
+                    github_dispatch_fn=gh, linear_dispatch_fn=linear)
+        for override in ({"closes_issue": 1}, {"closes_issue": False}, {"github_issue": 14},
+                         {"linear_id": "EX-2"}, {"linear_dispatch_fn": None}):
+            with self.assertRaises(CloseoutPreconditionError):
+                confirm_done(**{**args, **override})
+        gh.assert_not_called()
+        with self.assertRaises(WALReconcileRequiredError):
+            confirm_done(**args)
+        linear.assert_not_called()
+        self.assertEqual(store.get_run("issue")["phase"], "GATE_DONE")
+        self.assertFalse(store.list_receipts("issue", "confirm_done_receipt"))
+        for change in ({"closed": False}, {"issue_number": 13}):
+            with self.assertRaises(WALReconcileRequiredError):
+                wal.reconcile_pending(run_id="issue", owner_epoch=1, probe_fn=lambda op: ReconcileOutcome(
+                    "CONFIRMED", {**op["request"], "closed": True, **change}))
+        wal.reconcile_pending(run_id="issue", owner_epoch=1, probe_fn=lambda op: ReconcileOutcome(
+            "CONFIRMED", {**op["request"], "closed": True}))
+        confirm_done(**args)
+        self.assertEqual(store.get_run("issue")["phase"], "CLOSED")
+        gh.assert_called_once()
+        linear.assert_called_once()

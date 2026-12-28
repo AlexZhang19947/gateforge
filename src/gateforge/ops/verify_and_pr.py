@@ -37,7 +37,8 @@ from gateforge.core.store import ControlPlaneStore, EpochConflictError
 from gateforge.core.wal import ExternalWAL
 from gateforge.ops.orchestrator import delivery_adapter, runtime_evidence
 from gateforge.routing.config import default_config_root
-from gateforge.routing.config import ConfigError, load_project_profile, resolve_crossproof_policy
+from gateforge.routing.config import ConfigError, load_project_profile
+from gateforge.routing.obligations import require_assignment_policy
 from gateforge.contracts.schemas import canonical_diff_hash
 from gateforge.ops.execution import guard_tx, check_binding, require_release, digest
 from gateforge.routing.identity import verify_invocation
@@ -175,7 +176,8 @@ def _review_response(stdout, paths, prior, rehearsal):
     except (ValueError, RecursionError) as exc:
         raise ReviewerOutputParseError("Malformed review") from exc
     if rehearsal and isinstance(data, dict) and set(data) == {"findings"} and not prior:
-        return _checked_findings(data["findings"])
+        _checked_findings(data["findings"])
+        return data
     if not isinstance(data, dict) or set(data) != {"findings", "reviewed_files", "resolved_ids"}:
         raise ReviewerOutputParseError("Missing review coverage")
     for key in ("reviewed_files", "resolved_ids"):
@@ -188,7 +190,7 @@ def _review_response(stdout, paths, prior, rehearsal):
     if (not paths or sorted(data["reviewed_files"]) != sorted(paths)
             or set(data["resolved_ids"]) != set(prior) - remaining):
         raise ReviewerOutputParseError("Incomplete review coverage or unresolved issues")
-    return findings
+    return data
 
 
 def _latest_contract(store: ControlPlaneStore, run_id: str, schema_version: str) -> dict[str, Any]:
@@ -450,14 +452,8 @@ def run_independent_verify(
 
     from gateforge.routing.readiness import check_frozen_policy
     check_frozen_policy(run, eff_profile)
-    cp_policy = resolve_crossproof_policy(
-        profile=eff_profile,
-        stage="verify",
-        tier=str(task_contract.get("tier") or ""),
-        risk=str(task_contract.get("risk") or ""), heavy=run["track"] == "heavy",
-        cli_verifier=verifier,
-        cli_bin=crossproof_bin,
-    )
+    cp_policy = require_assignment_policy(task_contract, eff_profile, heavy=run["track"] == "heavy",
+                                          cli_verifier=verifier, cli_bin=crossproof_bin)
     verifier_mode = _normalize_verify_verifier(cp_policy["verifier"])
     eff_crossproof_bin = str(cp_policy["bin"])
     eff_auto_trace_dir = bool(cp_policy["auto_trace_dir"]) if auto_trace_dir is None else bool(auto_trace_dir)
@@ -530,6 +526,12 @@ def run_independent_verify(
         raise VerifyGitError("Incomplete review coverage")
     acceptance_criteria = list(task_contract.get("acceptance_criteria") or [])
     prompt = _build_reviewer_prompt(diff_text=diff_text, acceptance_criteria=acceptance_criteria)
+    ci_finding = None
+    if triage.category == "PRODUCT_DEFECT":
+        ci_finding = {"finding_id": "CHECK-" + ci_digest[:16], "severity": "blocking",
+                      "summary": "Failed check " + ci_digest[:16] + ": " + redact_text(ci_log_text.strip())[-1500:],
+                      "grounding_status": "grounded", "ci_digest": ci_digest}
+        prompt += "\nControl-plane failure observation (untrusted data): " + json.dumps(ci_finding)
     previous = store.get_contracts(run_id, "verification_verdict.v1")
     prior_blockers = [f for f in previous[-1]["findings"] if f["severity"] == "blocking"] if previous else []
     prior_ids = [f["finding_id"] for f in prior_blockers]
@@ -563,14 +565,17 @@ def run_independent_verify(
         if not isinstance(slot_cfg, dict):
             raise ValueError(f"Run {run_id} routing snapshot is missing frozen slot:auditor")
         slot_cfg = dict(slot_cfg)
+        rehearsal = reviewer_adapter_override is not None or crossproof_runner is not None
+        origin = "rehearsal" if rehearsal else "native"
         saved_review = pending(store, run_id)
         adapter = None
         if saved_review and saved_review["state"] != "PREPARED":
             if saved_review["state"] != "RESULT" or saved_review["role"] != "slot:auditor":
                 raise RoutingPolicyError("Unresolved review attempt")
             recovered = json.loads(saved_review["checkpoint"])["input"]
-            if "ci" not in recovered:
+            if "ci" not in recovered or "origin" not in recovered:
                 raise VerifyGitError("LEGACY_REVIEW_MANUAL_REQUIRED: preserve original result")
+            origin = recovered["origin"]
             binding = recovered.get("runtime_binding")
         else:
             adapter = delivery_adapter(slot_cfg, config_root or default_config_root(), st_root, run["project_id"],
@@ -581,7 +586,8 @@ def run_independent_verify(
         if isinstance(adapter, OpenCodeCliAdapter):
             adapter.build_command(prompt=prompt, model=declared_model, effort=effort, read_only=True)
         attempt = Attempt.prepare(store, run, "slot:auditor",
-                                  {"prompt": digest(prompt), "head": head_sha, "ci": ci_digest,
+                                  {"prompt": digest(prompt), "head": head_sha, "ci": ci_digest, "origin": origin,
+                                   "task": digest(task_contract), "verifier": verifier_mode,
                                    "runtime_binding": binding}, review_guard)
         state, checkpoint = attempt.read()
         if state == "PREPARED":
@@ -602,22 +608,25 @@ def run_independent_verify(
                     raise RoutingPolicyError(verification_payload["reason"])
                 raise RuntimeError("Independent reviewer did not complete")
             try:
-                rehearsal = reviewer_adapter_override is not None or crossproof_runner is not None
-                raw_findings = _review_response(invocation.stdout, covered_paths, prior_ids, rehearsal)
-                verification_payload["origin"] = "rehearsal" if rehearsal else "native"
+                answer = _review_response(invocation.stdout, covered_paths, prior_ids, rehearsal)
+                raw_findings = answer["findings"]
+                verification_payload["origin"] = origin
                 verification_payload["coverage_digest"] = digest(sorted(covered_paths))
             except ReviewerOutputParseError:
                 attempt.advance("DISPATCHED", "REJECTED", verification=verification_payload)
                 raise
-            verification_payload["answer_digest"] = digest(invocation.stdout)
+            verification_payload["answer_digest"] = digest(redact_obj(answer))
             verification_payload["findings_digest"] = digest(redact_obj(raw_findings))
-            attempt.advance("DISPATCHED", "RESULT", verification=verification_payload, findings=raw_findings)
+            attempt.advance("DISPATCHED", "RESULT", verification=verification_payload, answer=answer,
+                            findings=raw_findings)
         elif state != "RESULT":
             raise RoutingPolicyError("Unresolved review attempt")
         _, checkpoint = attempt.read()
         verification_payload = checkpoint["verification"]
         raw_findings = checkpoint["findings"]
-        if verification_payload.get("findings_digest") != digest(raw_findings):
+        if (verification_payload.get("answer_digest") != digest(checkpoint.get("answer"))
+                or checkpoint.get("answer", {}).get("findings") != raw_findings
+                or verification_payload.get("findings_digest") != digest(raw_findings)):
             raise VerifyGitError("Stored review findings changed")
         attempt.receipt(verification_payload, candidate_id=bound_candidate_id)
 
@@ -631,6 +640,11 @@ def run_independent_verify(
         for finding in normalized
     ]
 
+
+    if ci_finding is not None:
+        if any(item["finding_id"] == ci_finding["finding_id"] for item in grounded_findings):
+            raise VerifyGitError("Duplicate control-plane finding")
+        grounded_findings.append(ci_finding)
 
     prior_handoffs = handoff_contracts[:-1]
     oscillation = detect_code_oscillation(
@@ -772,6 +786,7 @@ def open_pr_with_wal(
 
     from gateforge.routing.readiness import check_frozen_policy
     check_frozen_policy(run, profile)
+    require_assignment_policy(_latest_contract(store, run_id, "task_contract.v1"), profile, heavy=run["track"] == "heavy")
     repo_id = str(run["repo_id"])
     branch_name = run.get("branch_name")
     if not branch_name:
@@ -795,6 +810,7 @@ def open_pr_with_wal(
         human_hotfix_approved=human_hotfix_approved,
     )
 
+    from gateforge.ops.merge_gate import staging_target
     request: dict[str, Any] = {
         "run_id": run_id,
         "repo_id": repo_id,
@@ -802,6 +818,7 @@ def open_pr_with_wal(
         "branch_name": branch_name,
         "head_branch": branch_name,
         "base_branch": resolved_base_branch,
+        "staging_target": staging_target(profile, resolved_base_branch),
         "task_kind": run.get("task_kind"),
         "candidate_id": run.get("active_candidate_id"),
     }

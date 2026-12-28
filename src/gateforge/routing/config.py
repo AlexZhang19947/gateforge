@@ -96,6 +96,8 @@ def resolve_crossproof_policy(
     tier: str | None = None,
     risk: str | None = None,
     heavy: bool = False,
+    original_tier: str | None = None,
+    original_risk: str | None = None,
     cli_verifier: str | None = None,
     cli_bin: str | None = None,
 ) -> dict[str, Any]:
@@ -125,11 +127,11 @@ def resolve_crossproof_policy(
     auto_trace_dir = bool(cp_cfg["auto_trace_dir"]) if cp_cfg is not None else True
 
     # Escalation adds obligations. It never discards the original risk.
-    level = str(tier or "").strip().upper()
-    risks = {str(risk or "").strip().lower()}
-    if heavy or level == "L":
+    levels = {str(value).strip().upper() for value in (tier, original_tier) if value}
+    risks = {str(value).strip().lower() for value in (risk, original_risk) if value}
+    if heavy or "L" in levels:
         risks.add("high")
-    matched = bool(cp_cfg and (level in cp_cfg["enabled_tiers"]
+    matched = bool(cp_cfg and (levels.intersection(cp_cfg["enabled_tiers"])
                                or risks.intersection(cp_cfg["enabled_risks"])))
     if matched and cp_cfg["required"] and cp_cfg[norm_stage + "_verifier"] == "crossproof":
         if cli_verifier is not None and str(cli_verifier).strip().lower() != "crossproof":

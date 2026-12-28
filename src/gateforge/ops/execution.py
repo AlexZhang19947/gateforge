@@ -144,18 +144,34 @@ def _match_review(conn, run, handoff, proof, verdict):
         raise TransitionError("Independent review invocation missing")
     data = json.loads(row["checkpoint"])
     inputs = data["input"]
+    task = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND schema_version='task_contract.v1' "
+                        "ORDER BY contract_id DESC LIMIT 1", (run["run_id"],)).fetchone()
+    if (not task or inputs.get("task") != digest(json.loads(task[0]))
+            or (inputs.get("verifier") == "crossproof" and (verdict.get("crossproof_evidence") or {}).get("ok") is not True)):
+        raise TransitionError("Task or verification evidence changed")
     receipts = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND candidate_id=? "
                             "AND receipt_type='model_verification'", (run["run_id"], cid))
     records = [json.loads(r[0]) for r in receipts]
     expected = digest([run["routing_snapshot"], run["repo_id"], run["branch_name"], run["worktree_path"], inputs])
     if (records.count(verification) != 1 or data.get("verification") != verification
+            or inputs.get("origin") != verification.get("origin")
             or data.get("verdict_id") != verdict["verdict_id"] or row["fingerprint"] != expected
             or inputs.get("head") != handoff["candidate"]["head_sha"]
             or inputs.get("ci") != proof.get("ci_digest") or not inputs.get("ci")
-            or not verification.get("answer_digest")
+            or not isinstance(data.get("answer"), dict)
+            or verification.get("answer_digest") != digest(data.get("answer"))
+            or data["answer"].get("findings") != data.get("findings")
             or verification.get("findings_digest") != digest(data.get("findings"))
             or verification.get("coverage_digest") != digest(sorted(handoff["control_plane_facts"]["changed_files"]))):
         raise TransitionError("Review result or candidate binding changed")
+    from gateforge.ops.verify_and_pr import _review_response
+    previous = conn.execute("SELECT payload_json FROM contracts WHERE run_id=? AND "
+                            "schema_version='verification_verdict.v1' AND round < ? ORDER BY contract_id DESC LIMIT 1",
+                            (run["run_id"], run["round"])).fetchone()
+    prior_ids = [f["finding_id"] for f in json.loads(previous[0])["findings"]
+                 if f["severity"] == "blocking"] if previous else []
+    _review_response(json.dumps(data["answer"]), handoff["control_plane_facts"]["changed_files"],
+                     prior_ids, verification["origin"] == "rehearsal")
     _require_native(verification)
     if "slot:coder" in run["routing_snapshot"]["frozen_slots"]:
         binding = conn.execute("SELECT payload_json FROM receipts WHERE run_id=? AND candidate_id=? "

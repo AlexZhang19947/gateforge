@@ -443,7 +443,7 @@ class TestVerifyAndPr(unittest.TestCase):
 
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             calls.append(request)
-            return {**request, "pr_number": 321}
+            return {**request, "state": "open", "merged": False, "pr_number": 321}
 
         first = open_pr_with_wal(
             run_id=run_id,
@@ -499,7 +499,7 @@ class TestVerifyAndPr(unittest.TestCase):
 
         def dispatch(request: dict[str, Any]) -> dict[str, Any]:
             calls.append(request)
-            return {**request, "pr_number": 55}
+            return {**request, "state": "open", "merged": False, "pr_number": 55}
 
         with self.assertRaises(PolicyGateError):
             open_pr_with_wal(

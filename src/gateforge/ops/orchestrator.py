@@ -57,6 +57,8 @@ class OrchestratorGitError(TransitionError):
 
 
 def _run_git(cwd: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    if any(arg in {"diff", "status", "add", "commit", "ls-files", "worktree"} for arg in args):
+        check_local_git(cwd)
     proc = subprocess.run(
         ["git", "-C", str(cwd), *args], env=local_git_env(), stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -115,7 +117,7 @@ def delivery_adapter(slot, cfg_root, state_root, project, role, override=None):
         check_capacity(state_root, slot["subscription_policy"])
         return adapter
     adapter = _unbound_adapter(slot, override)
-    if isinstance(adapter, CodexCliAdapter) and override is None:
+    if override is None:
         from gateforge.routing.readiness import check_codex_route
         check_codex_route({"frozen_slots": {role: slot}})
     return adapter
@@ -232,7 +234,6 @@ def _freeze_output(path: Path, head: str) -> tuple[str, list[str]]:
     if (_git_text(path, ["rev-parse", "HEAD"]).strip() != head
             or _git_text(path, ["diff", "--cached", "--name-only"])):
         raise OrchestratorGitError("Executor changed HEAD or index")
-    check_local_git(path)
     names = _run_git(path, ["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"]).stdout
     paths = sorted({os.fsdecode(x) for x in names.split(b"\0") if x})
     with tempfile.TemporaryDirectory(prefix="gf-index-") as tmp:
@@ -265,7 +266,6 @@ def _commit_worktree_changes(worktree_path, run_id, *, frozen, input_head, branc
     check()
     with attempt.store.transaction(run_id=attempt.run_id) as conn:
         attempt.guard(conn)
-        check_local_git(worktree_path)
         _run_git(worktree_path, ["-c", "user.name=gateforge", "-c", "user.email=gateforge@localhost",
                                  "commit", "-m", f"gateforge: deliver {run_id}", "-m",
                                  f"GateForge-Attempt: {attempt.attempt_id}"])
@@ -298,12 +298,12 @@ def _coder_prompt(run, goal, contract=None):
             "Modify files only inside the current working directory. Do NOT push, open PRs, or call external APIs.")
 
 
-def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, check=None, *, saved_binding=None, repro=None):
+def _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, check=None, *, saved_binding=None, repro=None, origin):
     def guard(conn):
         execution.guard_tx(conn, run, "IMPLEMENT")
         if check:
             check(conn)
-    inputs = {"format_version": 2, "runtime_binding": saved_binding if adapter is None else runtime_evidence(adapter).get("binding"), "prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
+    inputs = {"format_version": 2, "origin": origin, "runtime_binding": saved_binding if adapter is None else runtime_evidence(adapter).get("binding"), "prompt": execution.digest(prompt), "input_head": input_head, "base_sha": base_sha,
               "checks": execution.digest(commands), "profile": execution.digest(profile)}
     if repro is not None:
         inputs["repro"] = repro
@@ -341,6 +341,14 @@ def _commit_once(attempt, run, wt, check, *, restricted_paths=()):
             raise OrchestratorGitError("Frozen output changed")
         from gateforge.core.fsm import match_high_risk_paths
         if match_high_risk_paths(frozen[1], list(restricted_paths)):
+            with attempt.store.transaction(run_id=attempt.run_id) as conn:
+                attempt.guard(conn)
+                changed = conn.execute("UPDATE model_invocations SET checkpoint=? WHERE attempt_id=? "
+                                       "AND state='RESULT' AND owner_epoch=?",
+                                       (json.dumps({**data, "protected_output": True}, sort_keys=True),
+                                        attempt.attempt_id, attempt.epoch))
+                if changed.rowcount != 1:
+                    raise TransitionError("Protected output checkpoint changed")
             raise TransitionError("PROTECTED_OUTPUT_REQUIRES_REVIEW")
         attempt.advance("RESULT", "COMMITTING")
         _commit_worktree_changes(wt, run["run_id"], frozen=frozen, input_head=parent, branch=branch,
@@ -524,16 +532,19 @@ def _check_new_route(options):
     auditor = routing["frozen_slots"].get("slot:auditor") or {}
     if auditor.get("adapter") == "opencode_cli" and not auditor.get("subscription_policy"):
         raise RoutingPolicyError("OPENCODE_ISOLATION_REQUIRED")
-    from gateforge.routing.config import resolve_crossproof_policy
+    from gateforge.routing.obligations import require_assignment_policy
     from gateforge.adapters.crossproof import check_verifier
     # Offline adapters have their own protocol. Never inspect an unrelated
     # installed CLI for a recorded execution.
     from gateforge.routing.readiness import require_roles
     resolve_executor_timeout_seconds(track, options.get("timeout_seconds"))
     require_roles(routing, rehearsal=options.get("adapter_override") is not None)
-    selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=options.get("tier", "M"),
-                                         risk=options.get("risk", "normal"), heavy=track == "heavy")
+    context = options.get("assignment") or {"tier": options.get("tier", "M"), "risk": options.get("risk", "normal")}
+    selected = require_assignment_policy(context, profile, heavy=track == "heavy")
     check_verifier(selected["verifier"], selected["bin"])
+    simulated = any(options.get(k) is not None for k in ("adapter_override", "fallback_adapter_override"))
+    if simulated and options.get("gh_issue") is not None and (profile.get("integrations") or {}).get("github", {}).get("enabled"):
+        raise RoutingPolicyError("REHEARSAL_EXTERNAL_WRITE_DENIED")
     if repo.get("local_path") and Path(repo["local_path"]).is_dir():
         check_local_git(Path(repo["local_path"]))
 
@@ -619,6 +630,9 @@ def run_delivery_pipeline(
         track = max((track, assignment["track"]), key=("fast", "standard", "heavy").index)
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
 
+    origin = "rehearsal" if adapter_override is not None or fallback_adapter_override is not None else "native"
+    if origin == "rehearsal":
+        routing["rehearsal"] = True
     adapter = delivery_adapter(routing["frozen_slots"].get("slot:coder", {}), cfg_root, st_root,
                                project_id, "slot:coder", adapter_override)
 
@@ -639,10 +653,13 @@ def run_delivery_pipeline(
             {"id": "AC-1", "desc": f"Deliver requested goal: {goal}", "verify_type": "automated"}
         ],
         expected_paths=expected,
+        issue_refs={"closes": False, "github_issue": gh_issue} if gh_issue is not None else None,
     )
 
     if assignment is not None:
         task_contract = {**assignment, "track": track}
+        if gh_issue is not None and (assignment.get("issue_refs") or {}).get("github_issue") != gh_issue:
+            raise ValueError("GitHub issue differs from approved contract")
     store = ControlPlaneStore(st_root / "state.db")
     fsm = RunStateMachine(store)
     run = fsm.start_run(
@@ -699,7 +716,7 @@ def run_delivery_pipeline(
             fsm.record_pre_handoff_failure(resolved_run_id, epoch, str(exc), has_continuing_executor=False)
             raise
     issue_claim_receipt: dict[str, Any] | None = None
-    if gh_issue is not None:
+    if gh_issue is not None and origin == "native":
         execution.guard(store, run, "IMPLEMENT")
         issue_claim_receipt = claim_github_issue(
             store=store,
@@ -746,7 +763,7 @@ def run_delivery_pipeline(
 
     while True:
         _check_tree(worktree_path, branch_name, base_sha)
-        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter, repro=repro)
+        attempt = _coder_attempt(store, run, prompt, base_sha, base_sha, commands, profile, adapter, repro=repro, origin=origin)
         invocation_id = attempt.attempt_id
         execution.guard(store, run, "IMPLEMENT")
         failure_code = None
@@ -791,7 +808,7 @@ def run_delivery_pipeline(
             }
 
         verification_payload.update(
-            origin="rehearsal" if adapter_override is not None or fallback_adapter_override is not None else "native",
+            origin=origin,
             runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
             owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
             input_head=base_sha, round=int(run["round"]) + 1,
@@ -868,6 +885,8 @@ def run_delivery_pipeline(
                     and partial_files == [] and not inv_timed_out and stopped):
                 try:
                     proposed = select_fallback(run["routing_snapshot"], "slot:coder")
+                    if (adapter_override is None) != (fallback_adapter_override is None):
+                        raise RoutingPolicyError("REHEARSAL_ORIGIN_CHANGED")
                     alternative = _unbound_adapter(proposed, fallback_adapter_override)
                     run, new_slot_cfg, switch_rec = evaluate_and_record_pool_switch(
                         expected_slot=proposed, prepared_adapter=alternative,

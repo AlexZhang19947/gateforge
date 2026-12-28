@@ -211,10 +211,11 @@ class TestOrcaHostAdapter(unittest.TestCase):
         responses = [
             ProcessResult(0, json.dumps({"session_id": "sess_42"}), "", False),
             ProcessResult(0, json.dumps({"request_id": "req_99"}), "", False),
-            ProcessResult(0, json.dumps({"status": "done"}), "", False),
+            ProcessResult(0, json.dumps({"status": "done", "request_id": "req_99"}), "", False),
             ProcessResult(
                 0,
-                json.dumps({"session_id": "sess_42", "model": "gpt-5-codex", "text": "result text"}),
+                json.dumps({"result": {"session_id": "sess_42", "request_id": "req_99",
+                                       "model": "gpt-5-codex", "text": "result text"}}),
                 "",
                 False,
             ),
@@ -251,7 +252,7 @@ class TestOrcaHostAdapter(unittest.TestCase):
         self.assertEqual(result.session_id, "sess_42")
         self.assertEqual(result.declared_model, "gpt-5-codex")
         self.assertEqual(result.actual_model, "gpt-5-codex")
-        self.assertIn("result text", result.stdout)
+        self.assertEqual("result text", result.stdout)
 
 
 class TestProcessGroupRunner(unittest.TestCase):

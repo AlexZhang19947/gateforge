@@ -26,7 +26,7 @@ Use `init --original-route` only when initializing the original collaboration pr
 - **Independent verification, continuous drive & WAL PR creation**:
   `gateforge verify <run_id> --ci-exit-code <code> [--verifier none|auto|crossproof] [--dry-run]`
   After changes are requested, obtain explicit approval for the exact verdict before using `--approve-rework VERDICT_ID`. Supply fresh candidate-bound `--ci-evidence` JSON on subsequent rounds. Keep legacy manual checkpoints sealed.
-  `gateforge drive <run_id> [--until scout|route_pre_review|implement|verify|pr|merge|staging|done] [--ci-exit-code <code>] [--verifier none|auto|crossproof] [--dry-run]` (`--until done` halts at `GATE_DONE` awaiting explicit human confirmation)
+  `gateforge drive <run_id> [--until scout|route_pre_review|implement|verify|pr] [--ci-exit-code <code>] [--verifier none|auto|crossproof] [--dry-run]` (later stages require a trusted Python controller and separate authorization)
   `gateforge open-pr <run_id> [--base-branch <branch>] [--dry-run | --execute]` (defaults to `--dry-run` and profile `default_base_branch`; hard-blocks accidental PRs to `main` under `two_stage_promotion`)
 - **Inspect / reconcile / recover / stop runs**:
   `gateforge status [--project <project>] [--reconcile]` (`--reconcile` is strictly read-only orphan inspection)

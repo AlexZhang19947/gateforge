@@ -19,6 +19,11 @@ def local_git_env():
 
 def check_local_git(repo: Path):
     """Do not silently suppress a required hook, signing program or filter."""
+    if any(name in os.environ for name in (
+            "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")):
+        raise TransitionError("GIT_POLICY_SOURCE_REVIEW_REQUIRED")
+
     def read(*args):
         return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                               stdin=subprocess.DEVNULL, env=local_git_env(), check=True).stdout

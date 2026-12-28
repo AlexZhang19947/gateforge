@@ -38,10 +38,14 @@ class AccountingTests(unittest.TestCase):
             ({"session_id":"ours","model":None},True),
             ({"session_id":"ours","model":"different"},True),
             ({"session_id":"ours","request_id":"sent"},True),
+            ({"session_id":"ours","missing_request":True},False),
+            ({"session_id":"ours","answer":"second answer"},False),
         )):
             with self.subTest(index=i):
-                raw = dict(model="test-model",usage={"input":99})
+                raw = dict(model="test-model",usage={"input":99}, text="answer")
                 raw.update(metadata)
+                if not raw.pop("missing_request", False) and not any(k in raw for k in ("request", "requestId")):
+                    raw["request_id"] = "sent"
                 wait = dict(status="done",request_id="sent")
                 runner = RecordingRunner([ProcessResult(0,json.dumps(item),"",False) for item in
                     ({"session_id":"ours"},{"request_id":"sent"},wait,{"result":raw})])
@@ -225,6 +229,7 @@ class AccountingTests(unittest.TestCase):
             (2,'[{"status":"done","request_id":"other"}]'),
             (2,'{"ok":false,"status":"done"}'),
             (2,'{"status":"running"}'),
+            (2,'{"status":"done"}'),
         ):
             payloads = ['{"session_id":"A"}','{"request_id":"sent"}','{"status":"done"}']
             payloads[index] = bad

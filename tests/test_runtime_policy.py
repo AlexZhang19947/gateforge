@@ -32,7 +32,7 @@ const ctx = {
   model:{list:()=>JSON.parse(process.env.MODEL_FIXTURE)}
 }
 await plugin.setup(ctx)
-const e = {sessionID:'ses_original',kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
+const e = {sessionID:'ses_original',messageID:'msg_1',kind:'primary',model:{id:process.env.GF_MODEL,providerID:'opencode-go',variant:'high'}}
 """
 
 
@@ -41,10 +41,21 @@ def _finished(*args):
     return ProcessResult(*args, cleanup_receipt={"reaped": True, "process_group_terminated": True})
 
 
-def _mark_request(env):
+def _record_native(env, session, steps):
+    from contextlib import closing
+    import sqlite3
+    with closing(sqlite3.connect(env["OPENCODE_DB"])) as db, db:
+        db.execute("INSERT INTO session_v2 VALUES (?, '2.6.7', NULL, NULL, 0, 2, 1, 0, NULL)", (session,))
+        db.executemany("INSERT INTO session_message VALUES (?, ?, NULL)",
+                       [(session, kind) for kind in ["user"] + ["assistant"] * steps])
+
+
+def _mark_request(env, session="ses_original"):
     Path(env["GF_PRIMARY"]).with_suffix(".context").touch(mode=0o600, exist_ok=False)
     for key in ("GF_PRIMARY", "GF_HTTP"):
         Path(env[key]).touch(mode=0o600, exist_ok=False)
+        Path(env[key]).write_text(json.dumps([env["GF_OPERATION"], session, 1, "msg_1", key[3:].lower()],
+                                             separators=(",", ":")))
 
 
 class PolicyTests(unittest.TestCase):
@@ -92,6 +103,9 @@ class PolicyTests(unittest.TestCase):
             custody = patch("gateforge.adapters.go_runtime.require_host_custody", return_value=None)
             custody.start()
             self.addCleanup(custody.stop)
+            codex = patch("gateforge.adapters.codex_cli.codex_preflight", return_value=None)
+            codex.start()
+            self.addCleanup(codex.stop)
             from gateforge.routing.readiness import route_readiness
             def recorded_route(*args, **kwargs):
                 report = route_readiness(*args, **kwargs)
@@ -157,14 +171,17 @@ class PolicyTests(unittest.TestCase):
             options = args[:-2] if args[-2] == "--" else args
             self.assertEqual(options.count("--title"), 1)
             self.assertEqual(options[-2:], ["--title", "GateForge"])
-            _mark_request(env)
+            session = "ses_" + env["GF_OPERATION"][:12]
+            _mark_request(env, session)
+            _record_native(env, session, 1)
             step, page = history()
             for item in step:
                 if item["type"] == "text":
                     item["part"]["text"] = "OK"
-            return _finished(0, "\n".join(map(json.dumps, step[3:])), "")
+            return _finished(0, "\n".join(map(json.dumps, step[3:])).replace("ses_original", session), "")
         if "session.message.list" in args:
             row = history()[1]["data"][-1]
+            row["sessionID"] = next(arg.split("=", 1)[1] for arg in args if arg.startswith("sessionID="))
             row["credentialID"] = "private-credential"
             row["content"][0]["text"] = "OK"
             return _finished(0, json.dumps({"data": [row], "cursor": {}}), "")
@@ -276,7 +293,7 @@ class PolicyTests(unittest.TestCase):
             forbidden.assert_not_called()
 
     @patch("gateforge.routing.readiness.codex_incompatibility", return_value=None)
-    @patch("gateforge.routing.readiness.shutil.which", return_value="/synthetic/codex")
+    @patch("gateforge.adapters.codex_cli.codex_preflight", return_value=None)
     def test_ordinary_id_is_reserved_before_worktree_creation(self, _binary, _compatible_cli):
         import sqlite3
         from gateforge.core.store import ControlPlaneStore
@@ -630,6 +647,35 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("private body", json.dumps([report, item]))
             self.assertFalse(runtime_report(**options)["ok"])
             self.assertEqual(sum(a[1] == "run" for a, _, _ in self.calls), before + 1)
+
+    def test_probe_rejects_replaced_transport_or_old_session(self):
+        from gateforge.adapters.go_runtime import GoRuntime
+        from gateforge.ops.doctor import runtime_report
+        self.configure()
+        for index, value in enumerate(("a" * 64, "ses_wrong", 3, "msg_other", "primary", "stale")):
+            def respond(runtime, args, home, env, cwd, timeout):
+                result = self.respond(runtime, args, home, env, cwd, timeout)
+                if args[1] == "run":
+                    marker = Path(env["GF_HTTP"])
+                    body = json.loads(marker.read_text())
+                    if value == "stale":
+                        old = body[1]
+                        for key in ("GF_HTTP", "GF_PRIMARY"):
+                            path = Path(env[key])
+                            path.write_text(path.read_text().replace(old, "ses_previous"))
+                        return _finished(0, result.stdout.replace(old, "ses_previous"), "")
+                    body[index] = value
+                    marker.write_text(json.dumps(body, separators=(",", ":")))
+                return result
+            if value == "stale":
+                _record_native({"OPENCODE_DB": self.runtime.db}, "ses_previous", 1)
+            self.calls.clear()
+            GoRuntime._run.side_effect = respond
+            report = runtime_report(project_id="proj-drive", config_root=self.cfg, state_root=self.root / str(index),
+                                    slot_name="slot:coder", probe=True)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["inference"], "UNKNOWN")
+            self.assertFalse(any("session.message.list" in args for args, _, _ in self.calls))
 
     def test_probe_needs_http_proof_and_reaped_process_group(self):
         from dataclasses import replace
@@ -992,6 +1038,7 @@ import fs from 'node:fs'
 const file = process.env.WORK_FILE
 const observed = []
 for (let step = 1; step <= 3; step++) {
+  e.messageID = ['msg_0', 'msg_edit', 'msg_1'][step-1]
   const tools = {read:{},edit:{},bash:{},task:{}}
   await hooks.context({...e, tools, system:[], options:{}})
   if (!tools.read || !tools.edit || tools.bash || tools.task) process.exit(77)
@@ -1025,6 +1072,7 @@ console.log(JSON.stringify(observed))
                 self.assertEqual(file.read_text(), before)
                 passed = exercise()
                 self.assertEqual(passed.returncode, 0, passed.stderr[:160])
+                _record_native(env, "ses_original", 3)
                 self.assertEqual(json.loads(passed.stdout), [before, file.read_text()])
                 for i, output in enumerate(json.loads(passed.stdout)):
                     stream[1 + 3*i]["part"]["state"]["output"] = output
@@ -1202,7 +1250,12 @@ if (ordering === "after_http") await title()
 if (process.env.SECOND_HTTP) await hooks['http.request'](e)
 """
         (home / "package.json").write_text('{"type":"module"}')
+        (home / "prior").write_text("[]")
+        stale = json.dumps([hashlib.sha256(b"ses_original").hexdigest()])
+        (home / "stale").write_text(stale)
         env.update(GF_PRIMARY=str(home / "primary"), GF_HTTP=str(home / "http"),
+                   GF_OPERATION="a" * 64,
+                   GF_SESSIONS=str(home / "prior"), GF_SESSIONS_HASH=hashlib.sha256(b"[]").hexdigest(),
                    GF_BUDGET=hashlib.sha256(b"offline-budget").hexdigest(),
                    AUTH_FIXTURE=json.dumps(self.auth), USAGE_FIXTURE=json.dumps(self.usage),
                    MODEL_FIXTURE=json.dumps(self.catalog))
@@ -1210,6 +1263,8 @@ if (process.env.SECOND_HTTP) await hooks['http.request'](e)
         denied_hooks = {"retry": "RETRY_DENIED", "compaction": "AUXILIARY_REQUEST_DENIED",
                         "generate": "AUXILIARY_REQUEST_DENIED"}
         cases = [({"TEST_ORDER": order}, 76) for order in orders]
+        cases.append(({"GF_SESSIONS": str(home / "stale"),
+                       "GF_SESSIONS_HASH": hashlib.sha256(stale.encode()).hexdigest()}, 76))
         cases.extend(({"DENIED_HOOK": hook}, 76) for hook in denied_hooks)
         for overrides, expected in cases + [({}, 0), ({"REPEAT": "yes"}, 76), ({"SECOND_HTTP":"yes"}, 76),
                                     ({"EARLY_HTTP":"yes"}, 76), ({"NO_CONTEXT":"yes"}, 76),
@@ -1229,6 +1284,9 @@ if (process.env.SECOND_HTTP) await hooks['http.request'](e)
                 self.assertEqual(p.returncode, expected, p.stderr[:160])
                 if "DENIED_HOOK" in overrides:
                     self.assertEqual(denied.read_text(), denied_hooks[overrides["DENIED_HOOK"]])
+                if "GF_SESSIONS" in overrides:
+                    self.assertEqual(denied.read_text(), "PRIMARY_REQUEST_DENIED")
+                    self.assertFalse((home / "primary").exists() or (home / "http").exists())
                 if "TEST_ORDER" in overrides:
                     self.assertTrue(denied.is_file())
                     self.assertEqual(denied.read_text(), "TITLE_REQUEST_DENIED")

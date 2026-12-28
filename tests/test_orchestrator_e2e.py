@@ -345,7 +345,7 @@ class TestOrchestratorE2E(unittest.TestCase):
 
         def probe(op: dict[str, Any]) -> ReconcileOutcome:
             seen.append(op)
-            return ReconcileOutcome("CONFIRMED", {**op["request"], "pr_number": 12})
+            return ReconcileOutcome("CONFIRMED", {**op["request"], "pr_number": 12, "state": "open", "merged": False})
 
         post = resume_run_pipeline(run_id="run_resume", state_root=self.state_root, probe_fn=probe)
         self.assertEqual(len(seen), 1)

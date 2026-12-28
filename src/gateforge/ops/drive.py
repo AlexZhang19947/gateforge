@@ -91,7 +91,6 @@ from gateforge.routing.config import (
     default_config_root,
     default_state_root,
     load_project_profile,
-    resolve_crossproof_policy,
 )
 from gateforge.routing.identity import verify_invocation
 from gateforge.verification.pre_handoff import (
@@ -564,7 +563,11 @@ def _execute_implement_step(
             if recovery:
                 raise TransitionError(str(exc)) from exc
             return _fail_pre_handoff(str(exc))
-    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, guard, repro=repro,
+    origin = "rehearsal" if coder_adapter_override is not None else "native"
+    if recovery and recovery["state"] != "PREPARED":
+        origin = saved["origin"]
+    attempt = _coder_attempt(store, run, prompt, input_head, base_sha, commands, profile, adapter, guard,
+                             repro=repro, origin=origin,
                              saved_binding=saved.get("runtime_binding") if recovery else None)
     invocation_id = attempt.attempt_id
     state, data = attempt.read()
@@ -579,7 +582,7 @@ def _execute_implement_step(
         attempt.check_return(invocation,
                              lambda: execution.guard(store, run, "IMPLEMENT", guard, returning=attempt))
         evidence = verify_invocation(coder_slot, invocation, role="slot:coder", track=run["track"])
-        evidence.update(origin="rehearsal" if coder_adapter_override is not None else "native",
+        evidence.update(origin=origin,
                         runtime=runtime_evidence(adapter), invocation_id=invocation_id, request_digest=execution.digest(prompt),
                         owner_epoch=run["owner_epoch"], routing_digest=execution.digest(run["routing_snapshot"]),
                         input_head=input_head, round=int(run["round"]) + 1)
@@ -696,6 +699,15 @@ def _resolve_run_tier_risk(store: ControlPlaneStore, run_id: str, run: dict[str,
     return "M", "normal"
 
 
+def _verification_policy(store, run, profile, verifier, binary):
+    from gateforge.routing.obligations import require_assignment_policy
+    tasks = store.get_contracts(run["run_id"], "task_contract.v1")
+    tier, risk = _resolve_run_tier_risk(store, run["run_id"], run)
+    contract = tasks[-1] if tasks else {"tier": tier, "risk": risk}
+    return require_assignment_policy(contract, profile, heavy=run["track"] == "heavy",
+                                     cli_verifier=verifier, cli_bin=binary)
+
+
 def drive_run_pipeline(
     *,
     run_id: str,
@@ -798,14 +810,7 @@ def drive_run_pipeline(
         ]
         dry_profile, _ = _load_profile_strict(str(run.get("project_id") or ""), cfg_root)
         run_tier, run_risk = _resolve_run_tier_risk(ro_store, run_id, run)
-        cp_policy = resolve_crossproof_policy(
-            profile=dry_profile,
-            stage="verify",
-            tier=run_tier,
-            risk=run_risk, heavy=run["track"] == "heavy",
-            cli_verifier=verifier,
-            cli_bin=crossproof_bin,
-        )
+        cp_policy = _verification_policy(ro_store, run, dry_profile, verifier, crossproof_bin)
         from gateforge.routing.readiness import route_readiness
         readiness = route_readiness(run["routing_snapshot"], dry_profile, run_tier, run_risk,
                                     heavy=run["track"] == "heavy")
@@ -887,10 +892,11 @@ def drive_run_pipeline(
     if (_PHASE_ORDER.get(initial_run["phase"], 0) <= _PHASE_ORDER["VERIFY"]
             and target_order >= _PHASE_ORDER["IMPLEMENT"]):
         from gateforge.adapters.crossproof import check_verifier
-        tier, risk = _resolve_run_tier_risk(store, run_id, initial_run)
-        selected = resolve_crossproof_policy(profile=profile, stage="verify", tier=tier,
-                                             risk=risk, heavy=initial_run["track"] == "heavy",
-                                             cli_verifier=verifier, cli_bin=crossproof_bin)
+        try:
+            selected = _verification_policy(store, initial_run, profile, verifier, crossproof_bin)
+        except ConfigError as exc:
+            return {"ok": False, "phase": initial_run["phase"], "stop_reason": "BLOCKED",
+                    "error": redact_text(str(exc)), "steps_executed": 0, "steps": []}
         check_verifier(selected["verifier"], selected["bin"], crossproof_runner)
 
     driver_id = f"{run_id}:drv:{uuid.uuid4().hex[:12]}"
@@ -1091,6 +1097,8 @@ def drive_run_pipeline(
                             error_message = latest.get("verdict_id")
                             break
                     static_gate(run)
+                    selected = _verification_policy(store, run, profile, verifier, crossproof_bin)
+                    check_verifier(selected["verifier"], selected["bin"], crossproof_runner)
                     if implement_fn is not None:
                         impl_res = implement_fn(run=run, store=store, fsm=fsm, owner_epoch=owner_epoch)
                     else:
@@ -1167,15 +1175,7 @@ def drive_run_pipeline(
                             stop_reason = pre_v_halt
                             break
 
-                        run_tier, run_risk = _resolve_run_tier_risk(store, run_id, run)
-                        cp_policy = resolve_crossproof_policy(
-                            profile=profile,
-                            stage="verify",
-                            tier=run_tier,
-                            risk=run_risk, heavy=run["track"] == "heavy",
-                            cli_verifier=verifier,
-                            cli_bin=crossproof_bin,
-                        )
+                        cp_policy = _verification_policy(store, run, profile, verifier, crossproof_bin)
                         eff_auto_trace = (
                             bool(cp_policy["auto_trace_dir"])
                             if auto_trace_dir is None
@@ -1621,7 +1621,14 @@ def drive_run_pipeline(
                     elif isinstance(raw_outcome, dict):
                         st_status = str(raw_outcome.get("status") or "FAILED").strip().upper()
                         st_reason = str(raw_outcome.get("reason") or "")
-                        st_receipt = dict(raw_outcome.get("deployment_receipt") or raw_outcome)
+                        payload = raw_outcome.get("deployment_receipt", raw_outcome)
+                        if (not isinstance(payload, dict) or (st_status == "PASSED" and (
+                                raw_outcome.get("ok", True) is not True
+                                or raw_outcome.get("environment", "staging") != "staging"))):
+                            stop_reason = "STAGING_VERIFY_INVALID_OUTCOME"
+                            error_message = "Missing or contradictory deployment outcome"
+                            break
+                        st_receipt = dict(payload)
                     else:
                         stop_reason = "STAGING_VERIFY_INVALID_OUTCOME"
                         error_message = "staging_verify_fn must return StagingVerifyOutcome or dict"

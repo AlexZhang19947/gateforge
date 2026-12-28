@@ -131,7 +131,8 @@ def prepare_repro(*, causal_repro, waiver_reason, cwd, state_root, run_id, base_
             raise ContractValidationError("Waiver baseline mismatch")
         return {k: v for k, v in prior.items() if k != "head_green_cas_sha256"}
     if waiver_reason is not None:
-        return dict(waiver_reason=waiver_reason, actor=f"local-uid:{os.getuid()}",
+        from gateforge.routing.obligations import local_actor
+        return dict(waiver_reason=waiver_reason, actor=local_actor(),
                     approved_at=utc_now_iso(), base_sha=base_sha)
     command = causal_repro["command"]
     red = _repro_check(command, cwd, RedactedCAS(state_root / "cas"), run_id, base_sha, 1, guard)

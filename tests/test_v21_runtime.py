@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from gateforge.adapters.base import EngineInvocationResult
-from gateforge.adapters.codex_cli import CodexCliAdapter
+from gateforge.adapters.codex_cli import CodexCliAdapter, codex_preflight
 from gateforge.adapters.go_authority import Grant, Observation, OfflineReservations, Scope, offline_store
 from gateforge.adapters.go_runtime import require_host_custody
 from gateforge.adapters.process_utils import ProcessResult
@@ -71,6 +71,35 @@ class RuntimeProof(unittest.TestCase):
         self.assertNotEqual(env["HOME"], "/private-marker")
         self.assertEqual(runner.call_args.args[0][-2:], ["--", "--help"])
 
+    def test_preflight_is_static_and_only_stats_dedicated_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            login = root / "codex" / "auth.json"
+            login.parent.mkdir(mode=0o700)
+            binary = root / "binary"
+            binary.write_bytes(b"#!/usr/bin/env node")
+            binary.chmod(0o700)
+            with patch("gateforge.adapters.codex_cli._dedicated_login", return_value=login), \
+                 patch("gateforge.adapters.codex_cli.shutil.which", return_value=str(binary)), \
+                 patch("gateforge.adapters.codex_cli.os.access", return_value=True), \
+                 patch("sys.platform", "darwin"), patch("subprocess.Popen") as launch:
+                self.assertEqual(codex_preflight(), "CODEX_NATIVE_BINARY_REQUIRED")
+                binary.write_bytes(b"\xcf\xfa\xed\xfe" + b"synthetic")
+                self.assertEqual(codex_preflight(), "CODEX_DEDICATED_LOGIN_REQUIRED")
+                login.touch(mode=0o600)
+                login.write_text("synthetic")
+                original = Path.open
+                def forbid_credentials(path, *args, **kwargs):
+                    self.assertEqual(path, binary)
+                    return original(path, *args, **kwargs)
+                with patch.object(Path, "open", forbid_credentials):
+                    self.assertIsNone(codex_preflight())
+                (login.parent / "config.toml").touch()
+                self.assertEqual(codex_preflight(), "CODEX_DEDICATED_LOGIN_REQUIRED")
+                with patch("sys.platform", "other"):
+                    self.assertEqual(codex_preflight(), "CODEX_SANDBOX_UNAVAILABLE")
+                launch.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS outer sandbox")
     def test_local_inert_cli_cannot_read_or_write_outside_or_start_helper(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -83,15 +112,23 @@ class RuntimeProof(unittest.TestCase):
             (work / "exec").write_text("""
 if read marker < ../marker; then exit 91; fi
 if echo marker > ../written; then exit 92; fi
+if echo altered > "$CODEX_HOME/auth.json"; then exit 93; fi
+if ! read marker < "$CODEX_HOME/auth.json"; then exit 94; fi
 echo visible > local
 exec /usr/bin/touch helper
 """)
-            result = CodexCliAdapter(binary="/bin/bash").invoke(
-                prompt="synthetic", cwd=str(work), model="offline", effort="high", timeout_seconds=5)
+            login = root / "codex" / "auth.json"
+            login.parent.mkdir(mode=0o700)
+            login.touch(mode=0o600)
+            login.write_text("fixture\n")
+            with patch("gateforge.adapters.codex_cli._dedicated_login", return_value=login):
+                result = CodexCliAdapter(binary="/bin/bash").invoke(
+                    prompt="synthetic", cwd=str(work), model="offline", effort="high", timeout_seconds=5)
             self.assertNotEqual(result.exit_code, 0)
             self.assertFalse((root / "written").exists() or (work / "helper").exists())
             self.assertTrue((work / "local").exists(), result.stderr[:250])
             self.assertEqual((work / "local").read_text(), "visible\n")
+            self.assertEqual(login.read_text(), "fixture\n")
 
     def test_each_tool_input_output_and_history_must_match(self):
         good, _ = replay(*history())
