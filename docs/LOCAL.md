@@ -104,11 +104,9 @@ Artifacts and proofs must be regular files up to 8 MiB.
   `register --previous OLD_CONTRACT --approve NEW_CONTRACT ...`.
   Required checks persist. Earlier evidence does not count for the new revision.
   Status describes the recorded candidate, never live checkout freshness.
-- The same passive projection is available with `run --project PROJECT --task TASK --dry-run`
-  and `drive`, `verify`, `open-pr` with TASK and `--dry-run` on this ledger.
-  Legacy tasks stay on their original protocol. Legacy `run --dry-run --gh-issue N`
-  now needs explicit `--lookup-issue` for a GitHub read. Never migrate or resume
-  an in-flight task by importing it into this ledger.
+- The same passive projection is available with `status --task TASK`. Legacy tasks
+  stay on their original protocol. Never migrate or resume an in-flight task by
+  importing it into this ledger.
 
 ## Evidence bundles
 
