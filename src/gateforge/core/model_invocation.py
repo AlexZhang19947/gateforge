@@ -151,8 +151,15 @@ def summary(store: ControlPlaneStore, run: dict) -> dict | None:
 def pending_summary(row, run):
     if not row:
         return None
-    stored = json.loads(row["checkpoint"] or "{}")
-    inputs = stored.get("input", {})
+    from gateforge.core.metering import unique_fields
+    try:
+        stored = json.loads(row["checkpoint"], object_pairs_hook=unique_fields)
+        inputs = stored.get("input", {})
+        if not isinstance(inputs, dict):
+            raise ValueError("Invalid invocation input")
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        return {**{key: row[key] for key in ("request_id", "attempt_id", "phase", "role", "state", "round")},
+                "action": "MANUAL_REQUIRED", "reason": "INVALID_CHECKPOINT", "may_redispatch": False}
     legacy = ("origin" not in inputs or row["phase"] == "IMPLEMENT" and "format_version" not in inputs
               or row["phase"] == "VERIFY" and "ci" not in inputs)
     uncertain = legacy or stored.get("protected_output") or row["state"] in UNRESOLVED or row["owner_epoch"] != run["owner_epoch"]

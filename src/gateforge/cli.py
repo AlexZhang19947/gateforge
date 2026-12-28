@@ -10,28 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from gateforge import __version__
-from gateforge.adapters.crossproof import CrossproofAdapterError, resolve_latest_trace_dir
-from gateforge.adapters.integrations.github import GitHubClient, resolve_github_token
-from gateforge.core.fsm import RunStateMachine, determine_initial_track
+from gateforge.core.fsm import RunStateMachine, TransitionError, determine_initial_track
 from gateforge.core.redactor import redact_obj, redact_text
 from gateforge.core.store import ControlPlaneStore
-from gateforge.ops.discuss import (
-    build_rfc_with_verifier,
-    make_rfc_skeleton,
-    promote_rfc_to_task_contracts,
-    write_rfc_artifact,
-)
-from gateforge.ops.doctor import run_doctor, runtime_report
-from gateforge.ops.drive import ALLOWED_DRIVE_UNTIL, DEFAULT_MAX_STEPS, drive_run_pipeline
-from gateforge.ops.issue_sync import check_issue_claim_status
-from gateforge.ops.orchestrator import (
-    resolve_executor_timeout_seconds,
-    resume_run_pipeline,
-    run_delivery_pipeline,
-)
-from gateforge.ops.reconcile import reconcile_runs_readonly
-from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
-from gateforge.ops.verify_and_pr import open_pr_with_wal, run_independent_verify
+from gateforge.contracts.targets import ALLOWED_DRIVE_UNTIL, DEFAULT_MAX_STEPS
 from gateforge.routing.config import (
     ConfigError,
     default_config_root,
@@ -43,9 +25,32 @@ from gateforge.routing.config import (
     load_project_profile,
     resolve_crossproof_policy,
 )
-from gateforge.routing.obligations import high_risk_scope, require_assignment_policy
-from gateforge.routing.policy import build_frozen_routing_snapshot
-from gateforge.routing.quota import QuotaManager
+
+# Preserve the legacy Python dispatch seams without importing launchers
+# (and their optional integrations) into local commands or help.
+def run_delivery_pipeline(**kwargs):
+    from gateforge.ops.orchestrator import run_delivery_pipeline
+    return run_delivery_pipeline(**kwargs)
+
+
+def drive_run_pipeline(**kwargs):
+    from gateforge.ops.drive import drive_run_pipeline
+    return drive_run_pipeline(**kwargs)
+
+
+def run_independent_verify(**kwargs):
+    from gateforge.ops.verify_and_pr import run_independent_verify
+    return run_independent_verify(**kwargs)
+
+
+def open_pr_with_wal(**kwargs):
+    from gateforge.ops.verify_and_pr import open_pr_with_wal
+    return open_pr_with_wal(**kwargs)
+
+
+def build_rfc_with_verifier(**kwargs):
+    from gateforge.ops.discuss import build_rfc_with_verifier
+    return build_rfc_with_verifier(**kwargs)
 
 
 def compute_dry_run_plan(
@@ -61,11 +66,17 @@ def compute_dry_run_plan(
     config_root: Path | None = None,
     repo_root: Path | None = None,
     github_client: Any = None,
+    lookup_issue: bool = False,
     state_root: Path | None = None,
     minimum_track: str | None = None,
     assignment: dict | None = None,
 ) -> dict[str, Any]:
-    """Plan locally, with an optional guarded read of issue ownership."""
+    """Plan locally unless an explicit, separately guarded remote read was requested."""
+    from gateforge.ops.orchestrator import resolve_executor_timeout_seconds
+    from gateforge.routing.policy import build_frozen_routing_snapshot
+    from gateforge.routing.obligations import require_assignment_policy
+    if lookup_issue and (type(gh_issue) is not int or gh_issue < 1):
+        raise ValueError("Issue lookup requires a positive issue number")
     models_cfg = load_models_config(config_root=config_root)
     profile = load_project_profile(project_id, repo_root=repo_root, config_root=config_root)
     repos = profile.get("repos", {})
@@ -117,7 +128,9 @@ def compute_dry_run_plan(
     if gh_issue is not None:
         plan["gh_issue"] = gh_issue
         gh_enabled = bool((profile.get("integrations") or {}).get("github", {}).get("enabled", False))
-        if gh_enabled and not readiness["blockers"]:
+        if lookup_issue is True and gh_enabled and not readiness["blockers"]:
+            from gateforge.ops.issue_sync import check_issue_claim_status
+            plan["external_read"] = "github_issue"
             plan["issue_claim_check"] = check_issue_claim_status(
                 repo_id=repo_cfg["repo_id"],
                 issue_number=gh_issue,
@@ -227,6 +240,7 @@ def _build_pr_dispatch_fn(
                 raise TransitionError("PR_AUTHORITY_CHANGED")
 
         require_current()
+        from gateforge.adapters.integrations.github import GitHubClient, resolve_github_token
         token = resolve_github_token()
         if not token:
             raise RuntimeError("open-pr --execute requires GITHUB_TOKEN, GH_TOKEN, or `gh auth login`")
@@ -373,6 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--tier", default=None, choices=["S", "M", "L"])
     p_run.add_argument("--risk", default=None, choices=["normal", "high"])
     p_run.add_argument("--repo", default=None)
+    p_run.add_argument("--lookup-issue", action="store_true", help="Explicitly query GitHub during a dry run")
     p_run.add_argument("--gh-issue", type=int, default=None, help="Linked GitHub issue number for pre-check and WAL claim/linkback")
     p_run.add_argument(
         "--timeout",
@@ -545,12 +560,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from gateforge.adapters.isolation import IsolationError
-    from gateforge.routing.policy import RoutingPolicyError
-    from gateforge.core.fsm import TransitionError
     try:
         return _main(argv)
-    except (RoutingPolicyError, IsolationError, TransitionError, ConfigError, ValueError) as exc:
+    except (RuntimeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": redact_text(str(exc))}), file=sys.stderr)
         return 1
 
@@ -632,6 +644,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "doctor":
+        from gateforge.ops.doctor import run_doctor, runtime_report
         if args.runtime or args.probe:
             report = runtime_report(project_id=args.project, config_root=config_root,
                                     state_root=args.state_root or default_state_root(),
@@ -643,6 +656,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "run":
+        if args.lookup_issue and not args.dry_run:
+            raise ValueError("--lookup-issue requires --dry-run")
         contract = None
         if args.contract:
             from gateforge.contracts.schemas import validate_task_contract
@@ -677,6 +692,7 @@ def _main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             plan = compute_dry_run_plan(
                 minimum_track=contract["track"] if contract else None,
+                lookup_issue=args.lookup_issue,
                 assignment=contract,
                 project_id=args.project,
                 goal=args.goal,
@@ -727,6 +743,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.command == "resume":
+        from gateforge.ops.orchestrator import resume_run_pipeline
         state_root = args.state_root or default_state_root()
         try:
             result = resume_run_pipeline(run_id=args.run_id, state_root=state_root)
@@ -739,6 +756,7 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         state_root = args.state_root or default_state_root()
         if args.reconcile:
+            from gateforge.ops.reconcile import reconcile_runs_readonly
             report = reconcile_runs_readonly(state_root=state_root, project_id=args.project)
             print(json.dumps(report, indent=2))
             return 0
@@ -766,6 +784,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "shadow-eval":
+        from gateforge.ops.shadow_eval import evaluate_git_diff_shadow, write_shadow_report
         profile = load_project_profile(args.project, config_root=config_root)
         repos = profile.get("repos", {})
         if args.repo not in repos:
@@ -800,6 +819,9 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "discuss":
+        from gateforge.adapters.crossproof import CrossproofAdapterError
+        from gateforge.ops.discuss import write_rfc_artifact
+        from gateforge.routing.obligations import high_risk_scope
         state_root = args.state_root or default_state_root()
         profile: dict[str, Any] | None = None
         if args.project:
@@ -896,6 +918,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0 if result.get("ok") else 1
 
     if args.command == "promote":
+        from gateforge.ops.discuss import promote_rfc_to_task_contracts
         state_root = args.state_root or default_state_root()
         try:
             contracts = promote_rfc_to_task_contracts(
@@ -914,6 +937,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "verify":
+        from gateforge.adapters.crossproof import resolve_latest_trace_dir
+        from gateforge.routing.obligations import require_assignment_policy
         state_root = args.state_root or default_state_root()
         ci_log_text = args.ci_log_text or ""
         if args.ci_log_file is not None:
@@ -1094,6 +1119,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "quota":
+        from gateforge.routing.quota import QuotaManager
         store = _store(args.state_root)
         qm = QuotaManager(store)
         if args.quota_cmd == "reset":

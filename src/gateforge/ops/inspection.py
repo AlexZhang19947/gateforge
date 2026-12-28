@@ -251,14 +251,19 @@ def _business_facts(db, run):
     manual = [s for s in states if s == "MANUAL_REQUIRED"]
     receipts = ControlPlaneStore.decode_receipts(db.execute(
         "SELECT * FROM receipts WHERE run_id=? ORDER BY receipt_id", (rid,)))
+    def current(projection):
+        return db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch," + projection +
+                          " FROM model_invocations WHERE run_id=? AND state NOT IN "
+                          "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
     try:
-        row = db.execute("SELECT request_id,attempt_id,phase,role,state,round,owner_epoch "
-                         "FROM model_invocations WHERE run_id=? AND state NOT IN "
-                         "('APPLIED','FAILED_CONFIRMED','REJECTED')", (rid,)).fetchone()
+        row = current("checkpoint")
     except sqlite3.OperationalError as exc:
-        if str(exc) != "no such table: model_invocations":
+        if str(exc) == "no such column: checkpoint":
+            row = current("NULL AS checkpoint")
+        elif str(exc) == "no such table: model_invocations":
+            row = None
+        else:
             raise
-        row = None
     return pending, manual, receipts, pending_summary(row, run)
 
 

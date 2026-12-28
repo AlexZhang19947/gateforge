@@ -1,0 +1,69 @@
+"""M2 legacy boundaries use disposable ledgers only."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from gateforge.contracts.schemas import ContractValidationError
+from gateforge.core.fsm import TransitionError
+from gateforge.core.model_invocation import Attempt
+from gateforge.ops.inspection import inventory
+from gateforge.ops.reconcile import reconcile_runs_readonly
+import test_acceptance_matrix as matrix
+
+
+class LegacyTests(unittest.TestCase):
+    def setUp(self):
+        self.case = matrix.TestAcceptanceMatrixA01ToA29()
+        self.case.setUp()
+        self.addCleanup(self.case.tearDown)
+        self.store, self.fsm = self.case.store, self.case.fsm
+        self.run = self.case._start_sample_run("sample", enter_implement=True)
+
+    def test_pending_projection_never_reissues_or_hides_siblings(self):
+        self.case._start_sample_run("other", enter_implement=True)
+        Attempt.prepare(self.store, self.run, "slot:coder", {"format_version":2, "origin":"rehearsal"}, lambda c: None)
+        for state, value in (("PREPARED", '{"input":{"format_version":2,"origin":"rehearsal"}}'),
+                             ("UNKNOWN", '{}'), ("DISPATCHED", '{'), ("RESULT", '{"input":[]}'),
+                             ("CHECKING", 'null'), ("RESULT", '{"input":{"format_version":2,"origin":"rehearsal"}}')):
+            with self.subTest(state=state, value=value):
+                with self.store.transaction(run_id="sample") as conn:
+                    conn.execute("UPDATE model_invocations SET state=?,checkpoint=?", (state,value))
+                before = {p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()}
+                facts = inventory(self.case.tmp, details=True)[2]
+                self.assertIsNone(facts["other"][-1])
+                info = facts["sample"][-1]
+                self.assertFalse(info["may_redispatch"])
+                if state not in {"PREPARED","RESULT"} or "[]" in value:
+                    self.assertEqual(info["action"], "MANUAL_REQUIRED")
+                self.assertEqual(len(reconcile_runs_readonly(state_root=self.case.tmp)["runs"]), 2)
+                self.assertEqual(before,{p.name:p.read_bytes() for p in self.case.tmp.iterdir() if p.is_file()})
+
+    def test_failed_handback_is_atomic_and_retry_is_idempotent(self):
+        taken = self.fsm.takeover("sample", self.run["owner_epoch"], is_executor_stopped_fn=lambda pid: True)
+        epoch = taken["owner_epoch"]
+        events = self.store.list_events("sample")
+        good = self.case._make_handoff("sample",1,epoch,human_authored=True)
+        def unchanged():
+            self.assertEqual(taken,self.store.get_run("sample"))
+            self.assertEqual(events,self.store.list_events("sample"))
+            self.assertEqual([],self.store.get_contracts("sample","execution_handoff.v1"))
+        for invalid in (dict(human_authored=True,round=1),dict(good,round=2),dict(good,run_id="other"),
+                        dict(good,owner_epoch=epoch-1)):
+            with self.assertRaises((TransitionError,ContractValidationError)):
+                self.fsm.handback("sample",epoch,handoff=invalid)
+            unchanged()
+        original=self.store._append_event_tx
+        def fail(conn,rid,owner,event,payload):
+            original(conn,rid,owner,event,payload)
+            if event=="HANDOFF_ACCEPTED":
+                raise RuntimeError("injected interruption")
+        with patch.object(self.store,"_append_event_tx",fail), self.assertRaisesRegex(RuntimeError,"interruption"):
+            self.fsm.handback("sample",epoch,handoff=good)
+        unchanged()
+        result=self.fsm.handback("sample",epoch,handoff=good)
+        self.assertEqual(result["owner_epoch"],epoch+1)
+        self.assertEqual(result["phase"],"VERIFY")
+        self.assertEqual(result,self.fsm.handback("sample",epoch,handoff=good))
+        self.assertEqual(len(self.store.get_contracts("sample","execution_handoff.v1")),1)

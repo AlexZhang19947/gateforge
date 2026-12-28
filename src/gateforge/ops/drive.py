@@ -100,16 +100,8 @@ from gateforge.verification.pre_handoff import (
     run_local_checks,
 )
 
-ALLOWED_DRIVE_UNTIL: tuple[str, ...] = (
-    "scout",
-    "route_pre_review",
-    "implement",
-    "verify",
-    "pr",
-    "merge",
-    "staging",
-    "done",
-)
+from gateforge.contracts.targets import ALLOWED_DRIVE_UNTIL, DEFAULT_MAX_STEPS
+
 _UNTIL_TO_PHASE: dict[str, str] = {
     "scout": "SCOUT",
     "route_pre_review": "ROUTE_PRE_REVIEW",
@@ -147,7 +139,6 @@ DRIVE_STOP_STATUSES: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_MAX_STEPS = 12
 HARD_MAX_STEPS = 50
 DEFAULT_DRIVER_LEASE_TTL_SECONDS = 3600.0
 
