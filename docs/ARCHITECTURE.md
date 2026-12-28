@@ -13,7 +13,7 @@ GateForge keeps its **vendor-neutral coordination core** separate from **pluggab
 2. **Pluggable native agent layer**
    - `gateforge.agents.protocol`, `gateforge.agents.registry`, `gateforge.agents.dispatch` — stdlib-only, zero vendor or legacy imports.
    - Built-in independent CLI adapters:
-     - `gateforge.agents.codex` — `codex exec` (read-only sandbox supported)
+     - `gateforge.agents.codex` — `codex exec --ephemeral --json` (enforced `-s read-only` on fresh runs; refuses `resume` with `read_only=True` since `exec resume` lacks `-s`; surfaces `codex-cli 0.180.0` `CODEX_TURN_MODEL_UNAVAILABLE` advisory and marks reviews missing native `actual_model` / `turn_id` as `unsigned_reference`)
      - `gateforge.agents.opencode` — `opencode run --standalone --format json` (supports `opencode` and `opencode-go` channels with explicit `permit_id`, plus `session.message.list` readback; `supports_read_only=False`)
      - `gateforge.agents.agy` — direct `agy --print --output-format json` (no Orca dependency; `--mode plan` is advisory, `supports_read_only=False`)
    - Adding a custom agent requires only an adapter, capability declaration, and registry/entry-point registration — **zero edits** to core decision logic, SQLite schema, other adapters, or CLI enums (`gateforge agents list`, `gateforge agents check --agent <name>`).
@@ -49,4 +49,4 @@ Before running a live authorized business task:
 1. Select a low-risk target repository and explicit task contract (`task`, `revision`, `scope`, `criteria`, `endpoint`).
 2. Confirm native CLI availability via `gateforge agents check --agent codex|opencode|agy`.
 3. Provide an explicit `permit_id` via `DispatchGuard` for each authorized launch/resume (keep historical `UNKNOWN` records untouched).
-4. Verify candidate commits/patches with `gateforge receive` / `gateforge assess`, run independent review with a read-only-capable reviewer (`codex`), verify real CI, and gate final closeout on human confirmation.
+4. Verify candidate commits/patches with `gateforge receive` / `gateforge assess`, run independent review with a read-only-capable reviewer whose native output provides verifiable `actual_model`, `session_id`, and `turn_id` (note: `codex-cli 0.180.0` `exec --ephemeral --json` enforces read-only execution but omits `model` and `turn_id`, so its output stays an unsigned reference and cannot alone satisfy M2 review sign-off), verify real CI, and gate final closeout on human confirmation.

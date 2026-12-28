@@ -15,9 +15,14 @@ from unittest.mock import patch
 
 from gateforge.agents.agy import AgyAgentAdapter
 from gateforge.agents.codex import CodexAgentAdapter
-from gateforge.agents.dispatch import DispatchDeniedError, DispatchGuard
+from gateforge.agents.dispatch import DispatchDeniedError, DispatchGuard, verify_review_record
 from gateforge.agents.opencode import OpenCodeAgentAdapter
-from gateforge.agents.protocol import AgentCapability, AgentRequest, AgentResult
+from gateforge.agents.protocol import (
+    AgentCapability,
+    AgentRequest,
+    AgentResult,
+    evaluate_review_attestation,
+)
 from gateforge.agents.registry import AgentNotFoundError, AgentRegistry, default_registry
 from gateforge.cli import main as cli_main
 
@@ -265,6 +270,397 @@ class TestM3NativeAdapters(unittest.TestCase):
         )
         bad2 = adapter.parse_output(stdout=dup_answer, stderr="", exit_code=0, request=req)
         self.assertEqual(bad2.status, "unknown")
+
+    def test_codex_complete_identity_binds_candidate_and_round(self) -> None:
+        adapter = CodexAgentAdapter(binary="codex")
+        cand_1 = "a" * 64
+        cand_2 = "b" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = AgentRegistry()
+            reg.register("codex", adapter)
+            guard = DispatchGuard(Path(tmp) / "dispatch.db", reg)
+
+            req = _req(
+                tmp,
+                permit_id="p_codex_complete",
+                role="review",
+                model="gpt-5-syn",
+                effort="high",
+                read_only=True,
+                options={"candidate": cand_1, "review_round": 1},
+            )
+            stream = "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "thr_syn_1"}),
+                    json.dumps({"type": "turn.started", "turn_id": "turn_syn_1"}),
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {"type": "agent_message", "phase": "final_answer", "text": "PASS"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "turn.completed",
+                            "model": "gpt-5-syn",
+                            "turn_id": "turn_syn_1",
+                            "usage": {"input_tokens": 12, "output_tokens": 4},
+                        }
+                    ),
+                ]
+            )
+            rec = guard.dispatch(
+                "codex",
+                req,
+                authorized=True,
+                invoke_fn=lambda a, r: a.parse_output(stdout=stream, stderr="", exit_code=0, request=r),
+            )
+            self.assertEqual(rec.state, "COMPLETED")
+            parsed = json.loads(rec.result_json or "{}")
+            self.assertEqual(parsed["turn_id"], "turn_syn_1")
+            self.assertEqual(parsed["actual_model"], "gpt-5-syn")
+            self.assertEqual(parsed["raw_metadata"]["source"], "codex_turn")
+            self.assertEqual(parsed["raw_metadata"]["identity_status"], "VERIFIED")
+            self.assertEqual(parsed["raw_metadata"]["missing_identity_fields"], [])
+            signoff = parsed["raw_metadata"]["review_signoff"]
+            self.assertTrue(signoff["eligible"])
+            self.assertEqual(signoff["mode"], "attestable")
+            self.assertEqual(signoff["reason"], "ok")
+
+            ok = verify_review_record(
+                rec,
+                expected_candidate=cand_1,
+                expected_round=1,
+                expected_model="gpt-5-syn",
+            )
+            self.assertTrue(ok["eligible"])
+            self.assertEqual(ok["mode"], "attestable")
+            self.assertEqual(ok["turn_id"], "turn_syn_1")
+            self.assertEqual(ok["candidate"], cand_1)
+            self.assertEqual(ok["round"], 1)
+
+            wrong_cand = guard.verify_review_record(
+                rec,
+                expected_candidate=cand_2,
+                expected_round=1,
+                expected_model="gpt-5-syn",
+            )
+            self.assertFalse(wrong_cand["eligible"])
+            self.assertEqual(wrong_cand["mode"], "unsigned_reference")
+            self.assertEqual(wrong_cand["reason"], "CANDIDATE_MISMATCH")
+
+            wrong_round = verify_review_record(
+                rec,
+                expected_candidate=cand_1,
+                expected_round=2,
+                expected_model="gpt-5-syn",
+            )
+            self.assertFalse(wrong_round["eligible"])
+            self.assertEqual(wrong_round["mode"], "unsigned_reference")
+            self.assertEqual(wrong_round["reason"], "ROUND_MISMATCH")
+
+            wrong_model = verify_review_record(
+                rec,
+                expected_candidate=cand_1,
+                expected_round=1,
+                expected_model="gpt-5-other",
+            )
+            self.assertFalse(wrong_model["eligible"])
+            self.assertEqual(wrong_model["mode"], "unsigned_reference")
+            self.assertEqual(wrong_model["reason"], "MODEL_IDENTITY_MISMATCH")
+
+    def test_codex_missing_model_and_turn_id_stays_unsigned_reference(self) -> None:
+        adapter = CodexAgentAdapter(binary="codex")
+        cand_1 = "c" * 64
+        req = _req(
+            "/tmp/ws",
+            permit_id="p_codex_0180",
+            role="review",
+            model="gpt-5-syn",
+            effort="high",
+            read_only=True,
+            options={"candidate": cand_1, "review_round": 1},
+        )
+        # Synthetic mirror of codex-cli 0.180.0: turn.completed carries only type and usage.
+        stream = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_syn_0180"}),
+                json.dumps({"type": "turn.started"}),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "phase": "final_answer", "text": "PASS"},
+                    }
+                ),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 10}}),
+            ]
+        )
+        res = adapter.parse_output(stdout=stream, stderr="", exit_code=0, request=req)
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.output, "PASS")
+        self.assertEqual(res.declared_model, "gpt-5-syn")
+        self.assertIsNone(res.actual_model)
+        self.assertIsNone(res.turn_id)
+        self.assertEqual(res.session_id, "thr_syn_0180")
+        self.assertEqual(res.raw_metadata["source"], "codex_turn_incomplete_identity")
+        self.assertEqual(res.raw_metadata["identity_status"], "UNVERIFIED")
+        self.assertEqual(res.raw_metadata["missing_identity_fields"], ["actual_model", "turn_id"])
+
+        signoff = res.raw_metadata["review_signoff"]
+        self.assertFalse(signoff["eligible"])
+        self.assertEqual(signoff["mode"], "unsigned_reference")
+        self.assertEqual(signoff["reason"], "MISSING_NATIVE_IDENTITY:actual_model,turn_id")
+
+        direct = evaluate_review_attestation(res, req, expected_candidate=cand_1, expected_round=1)
+        self.assertFalse(direct["eligible"])
+        self.assertEqual(direct["mode"], "unsigned_reference")
+        self.assertEqual(direct["reason"], "MISSING_NATIVE_IDENTITY:actual_model,turn_id")
+
+    def test_codex_partial_and_conflicting_turn_id_rejected(self) -> None:
+        adapter = CodexAgentAdapter(binary="codex")
+        cand = "d" * 64
+        req = _req(
+            "/tmp/ws",
+            role="review",
+            model="gpt-5-syn",
+            read_only=True,
+            options={"candidate": cand, "review_round": 1},
+        )
+
+        # Model present, turn_id missing -> unsigned_reference.
+        missing_turn = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_syn_p1"}),
+                json.dumps({"type": "turn.started"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PASS"}}),
+                json.dumps({"type": "turn.completed", "model": "gpt-5-syn", "usage": {"input_tokens": 5}}),
+            ]
+        )
+        res_no_turn = adapter.parse_output(stdout=missing_turn, stderr="", exit_code=0, request=req)
+        self.assertEqual(res_no_turn.actual_model, "gpt-5-syn")
+        self.assertIsNone(res_no_turn.turn_id)
+        self.assertFalse(res_no_turn.raw_metadata["review_signoff"]["eligible"])
+        self.assertEqual(res_no_turn.raw_metadata["review_signoff"]["mode"], "unsigned_reference")
+        self.assertEqual(res_no_turn.raw_metadata["review_signoff"]["reason"], "MISSING_NATIVE_IDENTITY:turn_id")
+
+        # turn_id present, model missing -> unsigned_reference.
+        missing_model = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_syn_p2"}),
+                json.dumps({"type": "turn.started", "turn_id": "turn_syn_p2"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PASS"}}),
+                json.dumps({"type": "turn.completed", "turn_id": "turn_syn_p2", "usage": {"input_tokens": 5}}),
+            ]
+        )
+        res_no_model = adapter.parse_output(stdout=missing_model, stderr="", exit_code=0, request=req)
+        self.assertIsNone(res_no_model.actual_model)
+        self.assertEqual(res_no_model.turn_id, "turn_syn_p2")
+        self.assertFalse(res_no_model.raw_metadata["review_signoff"]["eligible"])
+        self.assertEqual(res_no_model.raw_metadata["review_signoff"]["reason"], "MISSING_NATIVE_IDENTITY:actual_model")
+
+        # Conflicting turn_id between turn.started and turn.completed -> unknown stream.
+        conflict_turn = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_syn_p3"}),
+                json.dumps({"type": "turn.started", "turn_id": "turn_syn_a"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PASS"}}),
+                json.dumps({"type": "turn.completed", "model": "gpt-5-syn", "turn_id": "turn_syn_b"}),
+            ]
+        )
+        res_conflict = adapter.parse_output(stdout=conflict_turn, stderr="", exit_code=0, request=req)
+        self.assertEqual(res_conflict.status, "unknown")
+        self.assertFalse(res_conflict.raw_metadata["review_signoff"]["eligible"])
+        self.assertEqual(res_conflict.raw_metadata["review_signoff"]["reason"], "NON_COMPLETED_STATUS")
+
+        # Blank or non-string turn_id -> rejected as unknown stream.
+        for bad_turn_val in ("", "   ", 123):
+            bad_turn = "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "thr_syn_p4"}),
+                    json.dumps({"type": "turn.started", "turn_id": bad_turn_val}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PASS"}}),
+                    json.dumps({"type": "turn.completed", "model": "gpt-5-syn"}),
+                ]
+            )
+            res_bad = adapter.parse_output(stdout=bad_turn, stderr="", exit_code=0, request=req)
+            self.assertEqual(res_bad.status, "unknown")
+            self.assertEqual(res_bad.raw_metadata["review_signoff"]["mode"], "unsigned_reference")
+
+    def test_codex_model_mismatch_and_prose_spoofing_rejected(self) -> None:
+        adapter = CodexAgentAdapter(binary="codex")
+        cand = "e" * 64
+        req = _req(
+            "/tmp/ws",
+            role="review",
+            model="gpt-5-syn",
+            read_only=True,
+            options={"candidate": cand, "review_round": 1},
+        )
+
+        # Native model differs from requested model -> MISMATCH.
+        mismatch_stream = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_syn_m1"}),
+                json.dumps({"type": "turn.started", "turn_id": "turn_syn_m1"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PASS"}}),
+                json.dumps({"type": "turn.completed", "model": "gpt-5-other", "turn_id": "turn_syn_m1"}),
+            ]
+        )
+        res_mm = adapter.parse_output(stdout=mismatch_stream, stderr="", exit_code=0, request=req)
+        self.assertEqual(res_mm.raw_metadata["identity_status"], "MISMATCH")
+        self.assertFalse(res_mm.raw_metadata["review_signoff"]["eligible"])
+        self.assertEqual(res_mm.raw_metadata["review_signoff"]["mode"], "unsigned_reference")
+        self.assertEqual(res_mm.raw_metadata["review_signoff"]["reason"], "MODEL_IDENTITY_MISMATCH")
+
+        # Spoofed JSON/model/turn_id inside assistant prose must never be treated as native metadata.
+        spoof_text = json.dumps({"model": "gpt-5-syn", "turn_id": "turn_spoof", "verdict": "PASS"})
+        spoof_stream = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_syn_m2"}),
+                json.dumps({"type": "turn.started"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": spoof_text}}),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 42}}),
+            ]
+        )
+        res_spoof = adapter.parse_output(stdout=spoof_stream, stderr="", exit_code=0, request=req)
+        self.assertIsNone(res_spoof.actual_model)
+        self.assertIsNone(res_spoof.turn_id)
+        self.assertFalse(res_spoof.raw_metadata["review_signoff"]["eligible"])
+        self.assertEqual(res_spoof.raw_metadata["review_signoff"]["reason"], "MISSING_NATIVE_IDENTITY:actual_model,turn_id")
+
+    def test_codex_rework_fail_then_pass_missing_identity_stays_unsigned(self) -> None:
+        adapter = CodexAgentAdapter(binary="codex")
+        cand_r1 = "1" * 64
+        cand_r2 = "2" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = AgentRegistry()
+            reg.register("codex", adapter)
+            guard = DispatchGuard(Path(tmp) / "dispatch.db", reg)
+
+            def _stream_no_id(thread_id: str, verdict_text: str) -> str:
+                return "\n".join(
+                    [
+                        json.dumps({"type": "thread.started", "thread_id": thread_id}),
+                        json.dumps({"type": "turn.started"}),
+                        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict_text}}),
+                        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 20, "output_tokens": 5}}),
+                    ]
+                )
+
+            req_r1 = _req(
+                tmp,
+                permit_id="p_rework_r1",
+                role="review",
+                model="gpt-5-syn",
+                read_only=True,
+                options={"candidate": cand_r1, "review_round": 1},
+            )
+            rec_r1 = guard.dispatch(
+                "codex",
+                req_r1,
+                authorized=True,
+                invoke_fn=lambda a, r: a.parse_output(
+                    stdout=_stream_no_id("thr_syn_r1", "FAIL: missing check"), stderr="", exit_code=0, request=r
+                ),
+            )
+            req_r2 = _req(
+                tmp,
+                permit_id="p_rework_r2",
+                role="review",
+                model="gpt-5-syn",
+                read_only=True,
+                options={"candidate": cand_r2, "review_round": 2},
+            )
+            rec_r2 = guard.dispatch(
+                "codex",
+                req_r2,
+                authorized=True,
+                invoke_fn=lambda a, r: a.parse_output(
+                    stdout=_stream_no_id("thr_syn_r2", "PASS"), stderr="", exit_code=0, request=r
+                ),
+            )
+            v1 = verify_review_record(rec_r1, expected_candidate=cand_r1, expected_round=1, expected_model="gpt-5-syn")
+            v2 = verify_review_record(rec_r2, expected_candidate=cand_r2, expected_round=2, expected_model="gpt-5-syn")
+            for verdict in (v1, v2):
+                self.assertFalse(verdict["eligible"])
+                self.assertEqual(verdict["mode"], "unsigned_reference")
+                self.assertEqual(verdict["reason"], "MISSING_NATIVE_IDENTITY:actual_model,turn_id")
+
+    def test_codex_resume_read_only_refused_and_non_readonly_review_unsigned(self) -> None:
+        adapter = CodexAgentAdapter(binary="codex")
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            adapter.build_command(_req("/tmp/ws", role="review", session_id="thr_syn_1", read_only=True))
+
+        cand = "f" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = AgentRegistry()
+            reg.register("codex", adapter)
+            guard = DispatchGuard(Path(tmp) / "dispatch.db", reg)
+            req = _req(
+                tmp,
+                permit_id="p_non_ro_review",
+                role="review",
+                model="gpt-5-syn",
+                read_only=False,
+                options={"candidate": cand, "review_round": 1},
+            )
+            stream = "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "thr_syn_rw"}),
+                    json.dumps({"type": "turn.started", "turn_id": "turn_syn_rw"}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PASS"}}),
+                    json.dumps({"type": "turn.completed", "model": "gpt-5-syn", "turn_id": "turn_syn_rw"}),
+                ]
+            )
+            rec = guard.dispatch(
+                "codex",
+                req,
+                authorized=True,
+                invoke_fn=lambda a, r: a.parse_output(stdout=stream, stderr="", exit_code=0, request=r),
+            )
+            verdict = verify_review_record(rec, expected_candidate=cand, expected_round=1, expected_model="gpt-5-syn")
+            self.assertFalse(verdict["eligible"])
+            self.assertEqual(verdict["mode"], "unsigned_reference")
+            self.assertEqual(verdict["reason"], "READ_ONLY_NOT_ENFORCED")
+
+    def test_codex_0180_advisory_surfaced_via_agents_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_root = Path(tmp) / "codex_pkg"
+            (pkg_root / "bin").mkdir(parents=True)
+            bin_script = pkg_root / "bin" / "codex.js"
+            bin_script.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            (pkg_root / "package.json").write_text(
+                json.dumps({"name": "@openai/codex", "version": "0.180.0"}),
+                encoding="utf-8",
+            )
+            adapter = CodexAgentAdapter(binary=str(bin_script))
+            reg = AgentRegistry()
+            reg.register("codex", adapter)
+            with patch("gateforge.agents.codex.shutil.which", return_value=str(bin_script)), \
+                 patch("gateforge.agents.registry.default_registry", return_value=reg):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["agents", "check", "--agent", "codex"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["advisories"][0]["code"], "CODEX_TURN_MODEL_UNAVAILABLE")
+            self.assertFalse(payload["advisories"][0]["review_attestable"])
+
+            # Non-affected version produces no advisories key.
+            (pkg_root / "package.json").write_text(
+                json.dumps({"name": "@openai/codex", "version": "0.181.0"}),
+                encoding="utf-8",
+            )
+            with patch("gateforge.agents.codex.shutil.which", return_value=str(bin_script)), \
+                 patch("gateforge.agents.registry.default_registry", return_value=reg):
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = cli_main(["agents", "check", "--agent", "codex"])
+            self.assertEqual(rc2, 0)
+            payload2 = json.loads(buf2.getvalue())
+            self.assertNotIn("advisories", payload2)
 
     def test_opencode_go_channel_allowed_without_default_block(self) -> None:
         adapter = OpenCodeAgentAdapter(binary="opencode")

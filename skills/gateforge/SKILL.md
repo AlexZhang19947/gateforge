@@ -23,7 +23,7 @@ Use a dedicated, clean private `--state-root` for local coordination databases; 
 ### 2. Pluggable Native Agent Layer (stdlib-only core, no vendor enum)
 - `gateforge agents list` — list registered agents and honest capability declarations
 - `gateforge agents check --agent <name>` — check availability of any registered agent (`codex`, `opencode`, `agy`, or custom plugin/entry point)
-  - `codex`: supports enforced `read_only=True` and `--ephemeral`.
+  - `codex`: enforces read-only sandboxing (`-s read-only`) on fresh `--ephemeral` `codex exec --json` runs, but read-only sandboxing is separate from M2 review sign-off identity. `codex-cli 0.180.0` omits `model` and `turn_id` on `turn.completed`, `--ephemeral` sessions are not persisted for rework resume, and `codex exec resume` cannot enforce `-s read-only`; treat runs missing native `actual_model` or `turn_id` as **unsigned reference only** (never attest using requested `-m` model, exit code `0`, or `"PASS"` text).
   - `opencode`: supports `opencode` and `opencode-go` channels (`--model <provider/model>#<effort>`, `--title GateForge` for Go); `supports_read_only=False`. Authorized via explicit `permit_id` through `DispatchGuard`. Reads back `actual_model` / `actual_variant` via `session.message.list` when the event stream omits model fields.
   - `agy`: direct CLI adapter (no Orca dependency); `--mode plan` is advisory, so `supports_read_only=False`.
 
@@ -44,4 +44,5 @@ The former orchestration commands (`run`, `resume`, `discuss`, `drive`, `promote
 
 1. Prefer passive local handoffs and pluggable `gateforge.agents` adapters for new work.
 2. Require explicit authorization (`permit_id` in `DispatchGuard`, `--approve` in local handoffs) before invoking models or advancing state.
-3. Never bypass `production_gate: mandatory_human`, never push directly to production branches without approval, never commit secrets, and never run destructive cleanup without explicit authorization and execution readback.
+3. Never treat requested model flags, exit code `0`, or assistant prose (`"PASS"`) as review sign-off; M2 review attestation requires verifiable native `actual_model`, `session_id`, and `turn_id` bound to the exact candidate and review round.
+4. Never bypass `production_gate: mandatory_human`, never push directly to production branches without approval, never commit secrets, and never run destructive cleanup without explicit authorization and execution readback.

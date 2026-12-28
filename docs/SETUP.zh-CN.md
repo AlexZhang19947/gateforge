@@ -31,7 +31,7 @@ gateforge agents check --agent agy
 
 内置适配器：
 
-- **`codex`**：支持 `implement`、`review`、`plan`；支持强制只读沙箱（`-s read-only`）与 `--ephemeral`；`resume` 需显式传 `session_id`。
+- **`codex`**：支持 `implement`、`review`、`plan`；新建 `--ephemeral` 的 `codex exec --json` 支持强制只读沙箱（`-s read-only`）。只读沙箱不等同于可核验的 M2 审查签收身份：`codex-cli 0.180.0` 在 `turn.completed` 中省略了 `model` 与 `turn_id`（`gateforge agents check --agent codex` 会给出离线告警），`--ephemeral` 会话不落盘无法用于返工续审，且 `codex exec resume` 无法强制 `-s read-only`。缺少原生 `actual_model` 或 `turn_id` 的运行必须保持未签收参考。
 - **`opencode`**：支持 `implement`、`plan`，兼容 `opencode` 与 `opencode-go` 渠道（`--model <provider/model>#<effort>`，Go 默认带 `--title GateForge`）；`supports_read_only=False`；事件流缺少模型字段时会通过 `session.message.list` 回读真实 `actual_model` / `actual_variant`（需使用持久化 OpenCode DB，拒绝 `OPENCODE_DB=':memory:'`）。
 - **`agy`**：直连 `agy --print --output-format json`（不依赖 Orca）；`--mode plan` 为建议式规划，因此 `supports_read_only=False`。
 - **自定义智能体**：通过 `AgentRegistry.register(...)` 或 `gateforge.agents` entry point 接入，无需修改核心代码或 CLI 枚举。
@@ -137,7 +137,7 @@ gateforge quota hint <pool=pct>
 ## 6. 常见问题排查
 
 - **OpenCode 模型回读为空或状态为 `unknown`**：确认 OpenCode 使用持久化数据库（而非 `OPENCODE_DB=':memory:'`）；若上游发生 `retry`/`error`，查看安全诊断字段 `event_counts` 与 `error_kinds`。GateForge 坚持 fail-closed，绝不把 `declared_model` 冒充为 `actual_model`。
-- **`codex` 未返回模型标识**：部分 CLI 版本的 `turn.completed` 省略了 `model`/`turn_id`，应如实视为未证实而非伪造身份字段。
+- **`codex` 缺少模型 / 回合标识**：`codex-cli 0.180.0` 的 `codex exec --json` 在任何参数下都会在 `turn.completed` 中省略 `model` 与 `turn_id`，且 `--ephemeral` 不持久化会话文件导致返工无法续审（`exec resume` 亦不支持 `-s read-only`）。`gateforge agents check --agent codex` 会明确提示 `CODEX_TURN_MODEL_UNAVAILABLE`；此类审查必须保持 `unsigned_reference`，绝不可伪造 `turn_id` 或凭 `-m` 请求模型、退出码 `0`、正文 `"PASS"` 予以签收。
 - **GitHub 集成校验**：调用 `ops/issue_sync.py` 前请先运行 `gh auth login`（或设置 `GITHUB_TOKEN` / `GH_TOKEN`）。每个认领子操作都会单独核验，部分失败保持 `UNKNOWN`。
 - **状态目录隔离**：本地被动协调请始终使用独立私有 `--state-root`，不要与旧版 `state.db` 混放。
 

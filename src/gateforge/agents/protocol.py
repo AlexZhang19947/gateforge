@@ -108,6 +108,7 @@ class AgentResult:
     declared_model: str | None = None
     actual_model: str | None = None
     session_id: str | None = None
+    turn_id: str | None = None
     usage: dict[str, Any] | None = None
     raw_metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -125,9 +126,106 @@ class AgentResult:
             "declared_model": self.declared_model,
             "actual_model": self.actual_model,
             "session_id": self.session_id,
+            "turn_id": self.turn_id,
             "usage": self.usage,
             "raw_metadata": dict(self.raw_metadata),
         }
+
+
+def _clean_identity(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _clean_round(value: Any) -> int | None:
+    if type(value) is int and value >= 1:
+        return value
+    return None
+
+
+def evaluate_review_attestation(
+    result: AgentResult,
+    request: AgentRequest,
+    *,
+    expected_candidate: str | None = None,
+    expected_round: int | None = None,
+    expected_model: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate whether a review result has verifiable native identity for M2 sign-off.
+
+    Fail-closed: never uses declared_model, exit_code == 0 alone, or assistant output
+    prose (such as 'PASS') as model identity or review sign-off evidence.
+    """
+    session_id = _clean_identity(result.session_id)
+    actual_model = _clean_identity(result.actual_model)
+    turn_id = _clean_identity(result.turn_id)
+
+    missing_identity_fields: list[str] = []
+    if session_id is None:
+        missing_identity_fields.append("session_id")
+    if actual_model is None:
+        missing_identity_fields.append("actual_model")
+    if turn_id is None:
+        missing_identity_fields.append("turn_id")
+
+    required_models = [
+        m
+        for m in (
+            _clean_identity(expected_model),
+            _clean_identity(request.model),
+            _clean_identity(result.declared_model),
+        )
+        if m is not None
+    ]
+    if actual_model is not None and any(actual_model != m for m in required_models):
+        identity_status = "MISMATCH"
+    elif not missing_identity_fields:
+        identity_status = "VERIFIED"
+    else:
+        identity_status = "UNVERIFIED"
+
+    bound_candidate = _clean_identity(request.options.get("candidate"))
+    raw_round = request.options.get("review_round")
+    if raw_round is None and "round" in request.options:
+        raw_round = request.options.get("round")
+    bound_round = _clean_round(raw_round)
+
+    reason = "ok"
+    if request.role != "review":
+        reason = "NOT_A_REVIEW_DISPATCH"
+    elif result.status != "completed" or result.exit_code != 0:
+        reason = "NON_COMPLETED_STATUS"
+    elif request.read_only is not True:
+        reason = "READ_ONLY_NOT_ENFORCED"
+    elif identity_status == "MISMATCH":
+        reason = "MODEL_IDENTITY_MISMATCH"
+    elif missing_identity_fields:
+        reason = "MISSING_NATIVE_IDENTITY:" + ",".join(missing_identity_fields)
+    elif bound_candidate is None or bound_round is None:
+        reason = "MISSING_CANDIDATE_OR_ROUND_BINDING"
+    elif expected_candidate is not None and bound_candidate != _clean_identity(expected_candidate):
+        reason = "CANDIDATE_MISMATCH"
+    elif expected_round is not None and (type(expected_round) is not int or bound_round != expected_round):
+        reason = "ROUND_MISMATCH"
+
+    eligible = reason == "ok"
+    return {
+        "eligible": eligible,
+        "mode": "attestable" if eligible else "unsigned_reference",
+        "identity_status": identity_status,
+        "missing_identity_fields": missing_identity_fields,
+        "reason": reason,
+        "task_id": request.task_id,
+        "revision": request.revision,
+        "candidate": bound_candidate,
+        "round": bound_round,
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "actual_model": actual_model,
+    }
 
 
 @runtime_checkable

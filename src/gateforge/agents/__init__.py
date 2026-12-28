@@ -9,6 +9,7 @@ from gateforge.agents.dispatch import (
     DispatchDeniedError,
     DispatchGuard,
     DispatchRecord,
+    verify_review_record,
 )
 from gateforge.agents.protocol import (
     AGENT_ACTIONS,
@@ -16,6 +17,7 @@ from gateforge.agents.protocol import (
     AgentCapability,
     AgentRequest,
     AgentResult,
+    evaluate_review_attestation,
 )
 from gateforge.agents.registry import (
     AgentNotFoundError,
@@ -35,4 +37,6 @@ __all__ = [
     "DispatchGuard",
     "DispatchRecord",
     "default_registry",
+    "evaluate_review_attestation",
+    "verify_review_record",
 ]

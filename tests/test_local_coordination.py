@@ -60,7 +60,8 @@ class LocalFixture(unittest.TestCase):
                         *(["--previous",previous] if previous else []),bad=bad)
 
     def entry(self, key="initial", kind="artifact", actor="writer", number=1, **extra):
-        return dict(id=key,type=kind,actor=actor,instance="pc",session=extra.pop("session",actor),turn=key,
+        return dict(id=key,type=kind,actor=actor,instance=extra.pop("instance","pc"),
+                    session=extra.pop("session",actor),turn=extra.pop("turn",key),
                     round=number,contract=self.contract,**extra)
 
     def send(self, entry, file=None, *, bad=False, ref=False):
@@ -419,3 +420,29 @@ class GitHandoffs(LocalFixture):
         self.send(dict(waiver,id="other",actor="tester"),bad=True)
         result = self.send(waiver)
         self.assertEqual((result["state"],result["passed"],result["waived"]),("complete",1,1))
+
+    def test_review_missing_turn_or_unattested_reference_never_satisfies_m2(self):
+        self.task.update(endpoint="review")
+        self.task["criteria"].append(criterion("C","review","reviewer"))
+        self.register()
+        self.commit("src/a","candidate_v1")
+        active = self.send(self.entry())
+        self.assertEqual((active["state"], active["passed"]), ("awaiting_evidence", 1))
+
+        # Partial origin (session present, turn missing) is rejected before even recording a reference.
+        partial_origin = self.review("missing-turn", active, {}, {}, session="thr_syn_1", turn=None)
+        self.send(partial_origin, bad=True)
+
+        # Fully null origin can be recorded only as an unsigned reference, never attested for review.
+        null_origin = self.review("null-origin", active, {}, {}, instance=None, session=None, turn=None)
+        ref_only = self.send(null_origin, ref=True)
+        self.assertIn("reference", ref_only)
+        self.assertEqual((ref_only["state"], ref_only["passed"]), ("awaiting_evidence", 1))
+        self.send(null_origin, bad=True)
+
+        # Unattested reference with complete shape still leaves M2 review pending.
+        unattested = self.review("unattested-pass", active, {}, {}, session="thr_syn_2", turn="turn_syn_2")
+        ref_out = self.send(unattested, ref=True)
+        self.assertEqual((ref_out["state"], ref_out["passed"], ref_out["missing"]), ("awaiting_evidence", 1, ["C"]))
+        assessed = self.assess()
+        self.assertEqual((assessed["state"], assessed["passed"], assessed["missing"]), ("awaiting_evidence", 1, ["C"]))

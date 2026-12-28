@@ -17,7 +17,7 @@ This document describes the current security and authorization boundaries of Gat
 - `owner_epoch` fences prevent stale callers from advancing state after handback or cancellation; late results after `cancel()` are rejected.
 - Timeouts, exceptions, and ambiguous stream outcomes remain `UNKNOWN` (fail-closed) until verified by an operator.
 - Built-in adapter read-only honesty:
-  - `codex`: supports enforced read-only sandboxing (`-s read-only`) and `--ephemeral`; `resume` requires an explicit `session_id`.
+  - `codex`: supports enforced read-only sandboxing (`-s read-only`) on fresh `--ephemeral` `codex exec --json` runs, but read-only execution is distinct from verifiable M2 review sign-off identity. `codex-cli 0.180.0` omits `model` and `turn_id` on `turn.completed` (surfaced via `agents check` advisory), `--ephemeral` sessions are not persisted for rework resume, and `codex exec resume` cannot enforce `-s read-only` (refused when `read_only=True`). Review runs missing native `actual_model` or `turn_id` remain `unsigned_reference` with an explicit reason — never signed off from `declared_model`, exit code `0`, or assistant `"PASS"` text.
   - `opencode`: `supports_read_only=False`; supports `opencode` and `opencode-go` channels; never fabricates `actual_model` from `declared_model`; reads back actual model and variant via `session.message.list` when event streams omit them; refuses `OPENCODE_DB=':memory:'` false-positives; treats `retry`/`error` streams as `unknown` with safe bounded diagnostics.
   - `agy`: direct CLI invocation without Orca; `--mode plan` is advisory planning, so `supports_read_only=False`.
 
