@@ -168,6 +168,24 @@ def validate_external_result(op_type: str, result: Any, request: dict | None = N
     if isinstance(result, dict) and (result.get("error") or str(result.get("status", "")).lower() in
                                      {"failed", "error", "cancelled", "pending", "rejected"}):
         raise WALReconcileRequiredError("Unconfirmed remote operation: " + op_type)
+    if op_type == "github_issue_sync" and request and request.get("action") == "claim_issue":
+        if (
+            not isinstance(result, dict)
+            or result.get("claimed") is not True
+            or result.get("status") != "CLAIMED"
+            or not same_record(result.get("issue_number"), request.get("issue_number"))
+            or not same_record(result.get("assignee"), request.get("assignee"))
+        ):
+            raise WALReconcileRequiredError("Unconfirmed or conflicting issue claim acknowledgement")
+        steps = result.get("steps")
+        required_steps = ["assign", "linkback"]
+        if request.get("label"):
+            required_steps.append("label")
+        if (
+            not isinstance(steps, dict)
+            or any(steps.get(step) not in {"confirmed", "already_present"} for step in required_steps)
+        ):
+            raise WALReconcileRequiredError("Incomplete issue claim step confirmations")
     if op_type in {"github_issue_sync", "linear_issue_sync"} and request and request.get("action") in {
             "close_issue", "mark_done", "comment_progress"}:
         action = request["action"]

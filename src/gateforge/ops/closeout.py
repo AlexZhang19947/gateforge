@@ -265,6 +265,7 @@ def validate_cleanup_preconditions(
     active_references: list[str] | None = None,
     docker_targets: list[dict[str, Any]] | None = None,
     protected_names: set[str] | None = None,
+    owner_run_id: str | None = None,
     is_worktree_clean_fn: Callable[[Path], bool] = check_worktree_clean,
 ) -> CleanupCheckResult:
     """Verify every safety precondition before allowing any destructive cleanup."""
@@ -278,16 +279,54 @@ def validate_cleanup_preconditions(
         reasons.append(f"resource still referenced by active runs/processes: {active_references}")
 
     protected = protected_names or set()
+    seen_ids_by_name: dict[str, set[str]] = {}
     for target in docker_targets or []:
-        name = str(target.get("name", ""))
-        if name in protected:
-            reasons.append(f"docker resource is in protected whitelist: {name}")
-        if target.get("state") in {"running", "unknown"}:
-            reasons.append(f"docker resource is running or in unknown state: {name}")
-        if not target.get("owner_run_id"):
-            reasons.append(f"docker resource lacks explicit owner_run_id attribution: {name}")
+        name = str(target.get("name", "")).strip()
+        target_id = target.get("id")
+        target_label = name or str(target_id or "<unnamed>")
+        if not name and not (isinstance(target_id, str) and target_id.strip()):
+            reasons.append("docker resource lacks name and id")
+            continue
+        if name in protected or (isinstance(target_id, str) and target_id.strip() in protected):
+            reasons.append(f"docker resource is in protected whitelist: {target_label}")
+        if "id" in target and (not isinstance(target_id, str) or not target_id.strip()):
+            reasons.append(f"docker resource has invalid id: {target_label}")
+        if name and isinstance(target_id, str) and target_id.strip():
+            ids = seen_ids_by_name.setdefault(name, set())
+            ids.add(target_id.strip())
+            if len(ids) > 1:
+                reasons.append(f"docker resource name maps to conflicting ids: {name}")
+        state = str(target.get("state") or "").lower()
+        if state not in {"stopped", "exited", "created", "dead"}:
+            reasons.append(f"docker resource is running or in unknown state: {target_label}")
+        if target.get("auto_remove") is True:
+            reasons.append(f"docker resource auto-removes on stop: {target_label}")
+        if target.get("active_references"):
+            reasons.append(
+                f"docker resource still referenced: {target_label} ({target['active_references']})"
+            )
+        target_owner = target.get("owner_run_id")
+        if not isinstance(target_owner, str) or not target_owner.strip():
+            reasons.append(f"docker resource lacks explicit owner_run_id attribution: {target_label}")
+        elif owner_run_id is not None and target_owner.strip() != owner_run_id.strip():
+            reasons.append(
+                f"docker resource owner_run_id mismatch: {target_label} "
+                f"(expected {owner_run_id!r}, got {target_owner!r})"
+            )
 
     return CleanupCheckResult(safe=len(reasons) == 0, reasons=reasons)
+
+
+def _is_delete_confirmed(result: Any) -> bool:
+    if result is True:
+        return True
+    if isinstance(result, dict):
+        if any(result.get(k, True) is not True for k in ("ok", "success")):
+            return False
+        if result.get("error"):
+            return False
+        return result.get("deleted") is True
+    return False
 
 
 def cleanup_run(
@@ -297,32 +336,83 @@ def cleanup_run(
     active_references: list[str] | None = None,
     docker_targets: list[dict[str, Any]] | None = None,
     protected_names: set[str] | None = None,
+    owner_run_id: str | None = None,
     authorized_scopes: set[str] | None = None,
     is_worktree_clean_fn: Callable[[Path], bool] = check_worktree_clean,
-    execute_delete_fn: Callable[[str], None] | None = None,
+    execute_delete_fn: Callable[[str], Any] | None = None,
+    verify_deleted_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Perform explicitly authorized cleanup only after passing all safety preconditions."""
+    """Perform explicitly authorized cleanup only after passing all safety preconditions.
+
+    Never reports a resource as cleaned without an executor callback and positive
+    deletion confirmation (via callback return value and/or verify_deleted_fn).
+    """
+    scopes = authorized_scopes or set()
+    if "docker" in scopes and docker_targets and not (isinstance(owner_run_id, str) and owner_run_id.strip()):
+        raise CleanupSafetyError(
+            "CLEANUP_REFUSED: docker cleanup requires explicit owner_run_id matching target ownership"
+        )
     check = validate_cleanup_preconditions(
         worktree_path=worktree_path,
         branch_absorbed=branch_absorbed,
         active_references=active_references,
         docker_targets=docker_targets,
         protected_names=protected_names,
+        owner_run_id=owner_run_id,
         is_worktree_clean_fn=is_worktree_clean_fn,
     )
     if not check.safe:
         raise CleanupSafetyError("CLEANUP_REFUSED: " + "; ".join(check.reasons))
 
-    scopes = authorized_scopes or set()
-    deleted: list[str] = []
+    targets_to_clean: list[str] = []
     if "worktree" in scopes and worktree_path is not None:
-        if execute_delete_fn:
-            execute_delete_fn(f"worktree:{worktree_path}")
-        deleted.append(f"worktree:{worktree_path}")
+        targets_to_clean.append(f"worktree:{worktree_path}")
     if "docker" in scopes:
         for target in docker_targets or []:
-            if execute_delete_fn:
-                execute_delete_fn(f"docker:{target['name']}")
-            deleted.append(f"docker:{target['name']}")
+            ident = str(target.get("id") or target["name"]).strip()
+            targets_to_clean.append(f"docker:{ident}")
 
-    return {"cleaned": deleted, "preconditions_passed": True}
+    cleaned: list[str] = []
+    pending: list[str] = []
+    failed: list[str] = []
+    unverified: list[str] = []
+
+    for resource_key in targets_to_clean:
+        if execute_delete_fn is None:
+            pending.append(resource_key)
+            continue
+        try:
+            outcome = execute_delete_fn(resource_key)
+        except Exception:
+            failed.append(resource_key)
+            continue
+        if verify_deleted_fn is not None:
+            try:
+                verified = verify_deleted_fn(resource_key) is True
+            except Exception:
+                verified = False
+            if verified:
+                cleaned.append(resource_key)
+            else:
+                unverified.append(resource_key)
+        elif _is_delete_confirmed(outcome):
+            cleaned.append(resource_key)
+        elif outcome is False or (
+            isinstance(outcome, dict)
+            and (
+                any(outcome.get(k, True) is not True for k in ("ok", "success"))
+                or bool(outcome.get("error"))
+                or outcome.get("deleted") is False
+            )
+        ):
+            failed.append(resource_key)
+        else:
+            unverified.append(resource_key)
+
+    return {
+        "cleaned": cleaned,
+        "pending": pending,
+        "failed": failed,
+        "unverified": unverified,
+        "preconditions_passed": True,
+    }
