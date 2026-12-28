@@ -57,6 +57,23 @@ class LegacyTests(unittest.TestCase):
         self.assertFalse(masked["may_redispatch"])
         self.assertNotIn("run_id",masked)
 
+    def test_mixed_missing_projection_columns(self):
+        from test_invocation_inspection import seed_ledger
+        seed_ledger(self.case.tmp)
+        Attempt.prepare(self.store,self.run,"slot:coder",{"origin":"rehearsal"},lambda c: None)
+        self.case._start_sample_run("other", enter_implement=True)
+        with self.store.transaction(run_id="sample") as conn:
+            for column in ("checkpoint","candidate","fingerprint"):
+                conn.execute(f"ALTER TABLE model_invocations RENAME COLUMN {column} TO former_{column}")
+        before = self.store.db_path.read_bytes()
+        items = inventory(self.case.tmp,details=True)[0]
+        self.assertTrue({"other","sample"} <= items.keys())
+        self.assertEqual(items["sample"]["action"], "MANUAL_REQUIRED")
+        self.assertTrue(items["sample"]["capacity_held"])
+        self.assertFalse(items["sample"]["may_redispatch"])
+        self.assertNotIn("run_id",items["other"])
+        self.assertEqual(before,self.store.db_path.read_bytes())
+
     def test_missing_projection_columns(self):
         Attempt.prepare(self.store,self.run,"slot:coder",{"origin":"rehearsal"},lambda c: None)
         self.case._start_sample_run("other", enter_implement=True)

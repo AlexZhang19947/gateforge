@@ -304,7 +304,18 @@ def inventory(state_root: Path, project_id=None, run_id=None, *, details=False, 
                 runs = ControlPlaneStore.decode_runs(db.execute("SELECT *" + query + " ORDER BY created_at DESC", args))
                 facts = {r["run_id"]:_business_facts(db, r) for r in runs if details and r["status"] == "RUNNING"}
                 return {}, runs, facts
-            conflicts = conflicting_runs(db)
+            try:
+                conflicts = conflicting_runs(db)
+            except sqlite3.OperationalError as exc:
+                if str(exc) not in {"no such column: m." + k for k in ("candidate", "checkpoint", "fingerprint")}:
+                    raise
+                # Historical projection only. Incomplete protocol data can
+                # never release a reservation, invoke a callback or prove a seal.
+                for rid, _, status in rows:
+                    result[rid] = {"run_ref": digest(rid), "action": "MANUAL_REQUIRED",
+                                   "reason": "INCOMPLETE_LEDGER", "capacity_held": True,
+                                   "may_redispatch": False, "status": status if status in VALID_STATUSES else "UNKNOWN"}
+                return result, list(result.values()), {}
             for rid, repo, status in rows:
                 if not reserved(rid, repo, status):
                     result[rid] = {"run_ref": digest(rid), "action": "STATIC_ONLY",

@@ -68,6 +68,11 @@ class RecoveryTests(unittest.TestCase):
                 self.drive()
         self.assert_readable_checkpoint()
         checkpoint = json.loads(pending(self.store, self.run_id)["checkpoint"])
+        checkpoint["verification"]["completed"] = False
+        with self.store.transaction(run_id=self.run_id) as db:
+            db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(checkpoint),))
+        self.assertEqual(summary(self.store, self.store.get_run(self.run_id))["action"],"MANUAL_REQUIRED")
+        checkpoint["verification"]["completed"] = True
         checkpoint["handoff"] = {"run_id":self.run_id}
         with self.store.transaction(run_id=self.run_id) as db:
             db.execute("UPDATE model_invocations SET checkpoint=?", (json.dumps(checkpoint),))

@@ -260,6 +260,20 @@ class GitHandoffs(LocalFixture):
         diff.write_text(diff.read_text()+"+trailer\n")
         self.send(self.entry("trailer"),diff,bad=True)
 
+    def test_symlink_patch_is_not_regular_text(self):
+        path = self.repo/"src/a"
+        path.unlink()
+        path.symlink_to("old")
+        self.git("add","src/a")
+        self.git("commit","-qm","link")
+        self.scope["base"] = self.git("rev-parse","HEAD")
+        self.task.update(kind="patch",endpoint="patch")
+        self.register()
+        diff = self.dir/"link.patch"
+        diff.write_text("diff --git a/src/a b/src/a\n--- a/src/a\n+++ b/src/a\n@@ -1 +1 @@\n"
+                        "-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n")
+        self.send(self.entry(),diff,bad=True)
+
     def test_patch_preserves_newline_semantics(self):
         self.task.update(kind="patch",endpoint="patch")
         self.register()

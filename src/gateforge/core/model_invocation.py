@@ -191,7 +191,12 @@ def _recoverable(row, run, saved, inputs):
     if state == "PREPARED":
         return True
     proof = saved["verification"]
-    if (proof.get("verified") is not True or proof.get("request_id") != key
+    slot = route["frozen_slots"][row["role"]]
+    if (proof.get("completed") is not True or proof.get("slot") != row["role"]
+            or proof.get("identity_status") != "VERIFIED" or proof.get("track") != run["track"]
+            or proof.get("actual_model") != slot["model"] or proof.get("declared_model") != slot["model"]
+            or proof.get("requested_variant") != slot.get("effort", "medium")
+            or proof.get("verified") is not True or proof.get("request_id") != key
             or proof.get("invocation_id") != row["attempt_id"] or proof.get("origin") != inputs["origin"]):
         return False
     if not implementation:
@@ -199,6 +204,10 @@ def _recoverable(row, run, saved, inputs):
                 and saved["answer"]["findings"] == saved["findings"]
                 and proof["answer_digest"] == digest(saved["answer"])
                 and proof["findings_digest"] == digest(saved["findings"]))
+    if (proof.get("round") != row["round"] or proof.get("owner_epoch") != row["owner_epoch"]
+            or proof.get("input_head") != inputs["input_head"] or proof.get("routing_digest") != digest(route)
+            or proof.get("request_digest") != inputs["prompt"]):
+        return False
     import re
     if (not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved["tree"])
             or not re.fullmatch(r"[a-f0-9]{64}", saved["paths_digest"]) or type(saved["changed"]) is not bool):

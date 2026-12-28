@@ -62,7 +62,13 @@ def _patch_paths(patch, git):
             line = next(lines, "")
         require(line in ("--- /dev/null", "--- a/" + name)
                 and next(lines, "") in ("+++ /dev/null", "+++ b/" + name), "Ambiguous patch paths")
-        base = "" if line == "--- /dev/null" else git("cat-file", "blob", "HEAD:" + name).decode()
+        tree_entry = git("ls-tree", "-z", "HEAD", "--", name)
+        if line == "--- /dev/null":
+            require(not tree_entry, "Patch addition already exists")
+            base = ""
+        else:
+            require(tree_entry.startswith((b"100644 blob ", b"100755 blob ")), "Expected a regular baseline file")
+            base = git("cat-file", "blob", "HEAD:" + name).decode()
         old = base.split("\n")
         old = [s + "\n" for s in old[:-1]] + ([old[-1]] if old[-1] else [])
         output, cursor = [], 0
