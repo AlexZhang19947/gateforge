@@ -118,7 +118,7 @@ class PreviewTests(unittest.TestCase):
 
 class ResolutionTests(unittest.TestCase):
     def setUp(self):
-        from gateforge.ops.resolution_lab import OfflineLedger
+        from labs.resolution_lab import OfflineLedger
         from resolution_fixtures import Authorities, Witness
         self.keys, self.witness = Authorities(), Witness()
         self.lab = OfflineLedger(self.keys, self.witness)
@@ -313,7 +313,7 @@ class ResolutionTests(unittest.TestCase):
             self.lab.migrate()
 
     def test_migration_crash_rolls_back_schema_and_version(self):
-        with patch("gateforge.ops.resolution_lab._append", side_effect=OSError), self.assertRaises(OSError):
+        with patch("labs.resolution_lab._append", side_effect=OSError), self.assertRaises(OSError):
             self.lab.migrate()
         with self.lab._transaction(version=1) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
@@ -343,7 +343,7 @@ class ResolutionTests(unittest.TestCase):
         self.assertIsNone(self.lab.receipt(self.key))
 
     def test_freeze_rollback_after_each_write(self):
-        from gateforge.ops.resolution_lab import OfflineLedger
+        from labs.resolution_lab import OfflineLedger
         from resolution_fixtures import Witness
         # Resolution insert includes the trigger's run CAS. Then three
         # independent approval rows, SEALED, and PENDING_CONFIRM.
@@ -453,7 +453,7 @@ class ResolutionTests(unittest.TestCase):
         self.assertIsNone(self.lab.receipt(self.key))
 
     def test_mismatched_root_signature_and_tampered_slot(self):
-        from gateforge.ops.resolution_lab import OfflineLedger
+        from labs.resolution_lab import OfflineLedger
         from resolution_fixtures import Witness
         request = self.prepare()
         other = OfflineLedger(self.keys, Witness())
@@ -546,7 +546,7 @@ class ResolutionTests(unittest.TestCase):
     def test_stop_lost_local_write_keeps_independent_freeze(self):
         req = self.prepare()
         self.lab.seal(req)
-        with patch("gateforge.ops.resolution_lab._append", side_effect=OSError), self.assertRaises(OSError):
+        with patch("labs.resolution_lab._append", side_effect=OSError), self.assertRaises(OSError):
             self.lab.stop(self.key, "REVOKED", "a"*64)
         self.assertFalse(self.lab.receipt(self.key)["witness_current"])
         with patch("time.time", return_value=time.time()+5):
@@ -565,7 +565,7 @@ class ResolutionTests(unittest.TestCase):
 
     def test_cross_root_migration_rejected(self):
         from contextlib import closing
-        from gateforge.core.resolution_schema import _install
+        from labs.resolution_schema import _install
         with tempfile.TemporaryDirectory() as tmp:
             other = seed_ledger(Path(tmp))
             with closing(other.store._connect()) as db:
@@ -593,7 +593,7 @@ class ResolutionTests(unittest.TestCase):
         self.assertFalse(result["capacity_released"])
 
     def test_validly_linked_fabricated_confirmation_is_rejected(self):
-        from gateforge.ops.resolution_lab import _append, _event
+        from labs.resolution_lab import _append, _event
         req = self.prepare()
         with patch.object(self.witness, "commit", side_effect=OSError), self.assertRaises(OSError):
             self.lab.seal(req)
@@ -630,7 +630,7 @@ else:
             )
             self.assertEqual(result.stdout.splitlines(), [f"{version} RUNNING 1", "LOCKED"])
 
-        from gateforge.ops import resolution_lab
+        from labs import resolution_lab
         append = resolution_lab._append
 
         def inspect_write(db, event):
@@ -729,7 +729,7 @@ else:
             self.assertEqual(db.execute("SELECT count(*) FROM invocation_resolutions").fetchone()[0], 0)
 
     def test_local_ack_without_external_confirmation_never_replays_as_success(self):
-        from gateforge.ops.resolution_lab import _append, _event, digest
+        from labs.resolution_lab import _append, _event, digest
         req = self.prepare()
         with patch.object(self.witness, "commit", side_effect=OSError), self.assertRaises(OSError):
             self.lab.seal(req)

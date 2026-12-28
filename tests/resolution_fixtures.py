@@ -12,7 +12,7 @@ import time
 
 from gateforge.core.model_invocation import digest
 from gateforge.core.resolution import Approval, NOT_SENT, RISK, TERMINAL, require
-from gateforge.ops.resolution_lab import Submission
+from labs.resolution_lab import Submission
 
 
 class Authorities:
@@ -371,7 +371,7 @@ def proposal(subject, authorities, decision=NOT_SENT, **changes):
 
 
 def paired(lab, keys, anchor, **changes):
-    from gateforge.core.probe_plan import ProbePlan, PairedGrant
+    from labs.probe_plan import ProbePlan, PairedGrant
     facts = dict(root=lab._root_id, build=lab._build, anchor=anchor, project=digest("project"),
                  custody=lab._witness.custody.get(anchor,"CLEAN_NATIVE"),
                  account="b"*64, workspace="a"*64, runtime="new", native=digest("new"), binary=digest("version"),

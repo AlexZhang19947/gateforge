@@ -22,7 +22,7 @@ from gateforge.ops.inspection import inspect_invocation, probe_index
 from gateforge.ops.issue_sync import check_issue_claim_status
 from gateforge.ops.merge_gate import execute_serial_merge
 from gateforge.ops.reconcile import reconcile_runs_readonly
-from gateforge.ops.resolution_lab import OfflineLedger
+from labs.resolution_lab import OfflineLedger
 from gateforge.ops.verify_and_pr import open_pr_with_wal
 from gateforge.routing.quota import check_unscoped_launch
 from gateforge.core.resolution import Refused

@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from gateforge.core.resolution import Refused, TERMINAL
 from gateforge.core.model_invocation import digest
-from gateforge.ops.probe_lab import rehearse
-from gateforge.ops.resolution_lab import OfflineLedger
+from labs.probe_lab import rehearse
+from labs.resolution_lab import OfflineLedger
 from probe_process import CTX, _open, _transfer
 from resolution_fixtures import Authorities, Witness, historical, paired, proposal
 
