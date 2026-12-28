@@ -486,6 +486,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_promote.add_argument("--approve-draft", action="store_true", help="Explicitly accept a local draft for planning only")
     p_promote.add_argument("--project", required=True)
     p_promote.add_argument("--repo", required=True)
+    p_promote.add_argument("--gh-issue", type=int)
+    p_promote.add_argument("--linear-id")
+    p_promote.add_argument("--closes-issue", action="store_true")
 
     p_verify = sub.add_parser("verify", help="Run the independent VERIFY reviewer loop for a run")
     p_verify.add_argument("run_id")
@@ -659,6 +662,8 @@ def _main(argv: list[str] | None = None) -> int:
             validate_assignment(contract, args.project, repos.get(repo_key, {}).get("repo_id"))
             from gateforge.ops.discuss import require_approved_assignment
             require_approved_assignment(contract, args.state_root or default_state_root())
+            if args.gh_issue is not None and args.gh_issue != contract["issue_refs"].get("github_issue"):
+                raise ValueError("GitHub issue differs from approved contract")
             args.goal = contract["objective"]
             args.tier, args.risk = contract["tier"], contract["risk"]
             args.task_kind = contract["task_kind"]
@@ -895,7 +900,8 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             contracts = promote_rfc_to_task_contracts(
                 rfc_id=args.rfc_id,
-                approve_draft=args.approve_draft,
+                approve_draft=args.approve_draft, github_issue=args.gh_issue,
+                linear_id=args.linear_id, closes_issue=args.closes_issue,
                 config_root=config_root,
                 state_root=state_root,
                 project_id=args.project,

@@ -88,7 +88,7 @@ def require_roles(route, *, rehearsal=False, roles=("slot:coder", "slot:auditor"
     for role in roles:
         for problem in report["roles"][role]["reasons"]:
             if rehearsal and problem in {"CODEX_NOT_INSTALLED", "CODEX_TURN_MODEL_UNAVAILABLE",
-                                         "CODEX_NATIVE_BINARY_REQUIRED", "CODEX_SANDBOX_UNAVAILABLE",
+                                         "CODEX_BINARY_NOT_APPROVED", "CODEX_NATIVE_BINARY_REQUIRED", "CODEX_SANDBOX_UNAVAILABLE",
                                          "CODEX_DEDICATED_LOGIN_REQUIRED", "PROCESS_GROUP_PROOF_UNAVAILABLE",
                                          "ORCA_NOT_INSTALLED"}:
                 continue
@@ -103,5 +103,6 @@ def check_codex_route(route):
 def check_frozen_policy(run, profile):
     from gateforge.routing.config import validate_crossproof_policy
     frozen = (run.get("routing_snapshot") or {}).get("verification_policy")
-    if frozen and validate_crossproof_policy(frozen) != validate_crossproof_policy((profile or {}).get("crossproof")):
+    if ("verification_policy" in run.get("routing_snapshot", {})
+            and validate_crossproof_policy(frozen) != validate_crossproof_policy((profile or {}).get("crossproof"))):
         raise RoutingPolicyError("VERIFICATION_POLICY_CHANGED")

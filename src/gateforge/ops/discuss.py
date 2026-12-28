@@ -231,16 +231,7 @@ def _invoke_participant(
             },
         )
     elif hasattr(adapter, "launch_agent"):
-        raw = _call_with_supported_kwargs(
-            adapter.launch_agent,
-            {
-                "agent_id": "slot:rfc_participant",
-                "model": model,
-                "prompt": prompt,
-                "workspace": str(cwd),
-                "effort": effort,
-            },
-        )
+        raise RuntimeError("ORCA_READ_ONLY_AUTHORITY_REQUIRED")
     else:
         raise TypeError(f"Participant adapter {type(adapter).__name__} exposes neither invoke() nor launch_agent()")
 
@@ -915,6 +906,9 @@ def promote_rfc_to_task_contracts(
     repo_id: str,
     items: list[dict] | None = None,
     approve_draft: bool = False,
+    github_issue: int | None = None,
+    linear_id: str | None = None,
+    closes_issue: bool = False,
     config_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Promote approved RFC items into validated task_contract.v1 dicts.
@@ -935,6 +929,18 @@ def promote_rfc_to_task_contracts(
     raw_items = proposals if items is None else items
     if not isinstance(raw_items, list) or any(item not in proposals for item in raw_items):
         raise ValueError("Approval must refer to stored drafts")
+    if (type(closes_issue) is not bool or (closes_issue and github_issue is None and linear_id is None)
+            or (github_issue is not None and (type(github_issue) is not int or github_issue <= 0))
+            or (linear_id is not None and (not isinstance(linear_id, str) or not linear_id.strip()
+                                          or linear_id != linear_id.strip()))):
+        raise ValueError("Invalid issue authorization")
+    refs = {"closes": closes_issue}
+    if github_issue is not None:
+        refs["github_issue"] = github_issue
+    if linear_id is not None:
+        refs["linear_id"] = linear_id
+    if len(refs) > 1 and len(raw_items) != 1:
+        raise ValueError("Approve one task per external issue binding")
     constraints = artifact["constraints"]
 
     top_verifier = artifact.get("verifier")
@@ -1036,7 +1042,7 @@ def promote_rfc_to_task_contracts(
             must_change_paths=constraints["must_change"],
             shared_domains=list(item.get("shared_domains") or []),
             depends_on=list(item.get("depends_on") or []),
-            issue_refs=item.get("issue_refs") or {"closes": False},
+            issue_refs=refs,
             api_contract_diff=item.get("api_contract_diff"),
             decision_evidence=decision_evidence if isinstance(decision_evidence, dict) else None,
         )

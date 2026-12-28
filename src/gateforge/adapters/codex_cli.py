@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,30 @@ def _dedicated_login() -> Path:
     from gateforge.routing.config import default_config_root
     directory = default_config_root() / "codex"
     return directory / "auth.json"
+
+
+def _approved_digest(login):
+    """A private operator pin is provisioned separately from the executable."""
+    pin = login.parent / "codex.sha256"
+    try:
+        info = pin.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size not in (64, 65)):
+            return None
+        return pin.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _matches_pin(target, login):
+    expected = _approved_digest(login)
+    if not expected:
+        return False
+    checksum = hashlib.sha256()
+    with target.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest() == expected
 
 
 def codex_preflight(binary="codex") -> str | None:
@@ -44,12 +69,14 @@ def codex_preflight(binary="codex") -> str | None:
         login = _dedicated_login()
         directory = login.parent
         if (directory.resolve(strict=True) != directory or directory.stat().st_uid != os.getuid()
-                or directory.stat().st_mode & 0o077 or set(directory.iterdir()) != {login}):
+                or directory.stat().st_mode & 0o077 or set(directory.iterdir()) - {login, directory / "codex.sha256"}):
             return "CODEX_DEDICATED_LOGIN_REQUIRED"
         info = login.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                 or info.st_mode & 0o077 or not info.st_size):
             return "CODEX_DEDICATED_LOGIN_REQUIRED"
+        if not _matches_pin(target, login):
+            return "CODEX_BINARY_NOT_APPROVED"
     except (OSError, RuntimeError):
         return "CODEX_DEDICATED_LOGIN_REQUIRED"
     return None
@@ -155,6 +182,8 @@ class CodexCliAdapter:
                     raise RuntimeError("CODEX_UNSAFE_WORKSPACE")
                 # The client receives a private scratch home. Its only persistent
                 # input is a read-only link to a separately provisioned login.
+                if not _matches_pin(binary, login):
+                    raise RuntimeError("CODEX_BINARY_NOT_APPROVED")
                 (home / "auth.json").symlink_to(login)
                 cmd[0] = str(binary)
                 cmd = sandbox(cmd, home=home, work=work, mode="review" if read_only else "implement",

@@ -131,6 +131,8 @@ def _unbound_adapter(slot, override):
             raise RoutingPolicyError("GO_BINDING_REQUIRED")
         raise RoutingPolicyError("OPENCODE_ISOLATION_REQUIRED")
     if override is not None:
+        if isinstance(override, (CodexCliAdapter, OrcaHostAdapter, OpenCodeCliAdapter, GoRuntime)):
+            raise RoutingPolicyError("Native adapters cannot be used as rehearsal fixtures")
         return override
     return select_adapter_for_slot(slot)
 
@@ -508,6 +510,8 @@ def _check_new_route(options):
     from gateforge.adapters.go_runtime import require_route_custody
     from gateforge.core.probe_guard import reserved, refuse
     check_repro_options(options.get("task_kind", "feature"), options.get("causal_repro"), options.get("waiver_reason"))
+    if options.get("fallback_adapter_override") is not None and options.get("adapter_override") is None:
+        raise RoutingPolicyError("REHEARSAL_ORIGIN_CHANGED")
     config = options.get("config_root") or default_config_root()
     profile = load_project_profile(options["project_id"], config_root=config)
     repos = profile.get("repos") or {}
@@ -630,7 +634,7 @@ def run_delivery_pipeline(
         track = max((track, assignment["track"]), key=("fast", "standard", "heavy").index)
     routing = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=profile, track=track)
 
-    origin = "rehearsal" if adapter_override is not None or fallback_adapter_override is not None else "native"
+    origin = "rehearsal" if adapter_override is not None else "native"
     if origin == "rehearsal":
         routing["rehearsal"] = True
     adapter = delivery_adapter(routing["frozen_slots"].get("slot:coder", {}), cfg_root, st_root,

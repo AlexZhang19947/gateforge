@@ -39,6 +39,13 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(main(["--state-root", str(self.state), "--config-root", str(self.cfg), *args]), 0)
         return json.loads(out.getvalue())
 
+    def test_explicit_issue_targets_come_from_approval(self):
+        draft = self.cli("discuss", "--topic", "approved scope", "--write-rfc")
+        contract, = self.cli("promote", draft["rfc_id"], "--approve-draft",
+                             "--project", self.params["project_id"], "--repo", self.params["repo_id"],
+                             "--gh-issue", "7", "--linear-id", "DEMO-1", "--closes-issue")
+        self.assertEqual(contract["issue_refs"], {"github_issue": 7, "linear_id": "DEMO-1", "closes": True})
+
     def test_constraints_from_cli_to_coder_and_approval_receipt(self):
         artifact = self.cli("discuss", "--topic", "fix", "--tier", "S", "--risk", "high",
                             "--must", "verify value", "--forbid", "no network", "--anchor", "context.md",

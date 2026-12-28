@@ -112,6 +112,50 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("EXTERNAL_CONTROLLER_REQUIRED", err.getvalue())
 
+    def test_secondary_overrides_cannot_authorize_primary_dispatch(self):
+        with patch("gateforge.ops.orchestrator.delivery_adapter") as adapter, self.assertRaisesRegex(
+                RoutingPolicyError, "REHEARSAL_ORIGIN_CHANGED"):
+            run_delivery_pipeline(**self.args, fallback_adapter_override=self.coder)
+        adapter.assert_not_called()
+        from gateforge.adapters.codex_cli import CodexCliAdapter
+        with self.assertRaisesRegex(RoutingPolicyError, "Native adapters"):
+            run_delivery_pipeline(**self.args, adapter_override=CodexCliAdapter())
+        self.implement()
+        with patch("gateforge.ops.verify_and_pr.delivery_adapter") as reviewer, self.assertRaisesRegex(
+                RoutingPolicyError, "REHEARSAL_ORIGIN_CHANGED"):
+            run_independent_verify(**dict(self.verify, reviewer_adapter_override=None),
+                                   ci_exit_code=0, verifier="none", crossproof_runner=lambda: None)
+        reviewer.assert_not_called()
+
+    def test_new_obligation_invalidates_old_route(self):
+        from gateforge.routing.readiness import check_frozen_policy
+        run = self.implement()
+        with self.assertRaisesRegex(RoutingPolicyError, "VERIFICATION_POLICY_CHANGED"):
+            check_frozen_policy(run, {"crossproof": {"verify_verifier": "crossproof"}})
+
+    def test_production_proposal_cannot_reuse_develop_probe(self):
+        from gateforge.ops.merge_gate import staging_target, MergeGateError
+        profile = {"release_topology": {"mode": "two_stage_promotion", "production_branch": "main",
+                                         "integration_branch": "develop"},
+                   "environments": [{"name": "staging", "branch": "develop"}]}
+        for branch in ("develop", None):
+            if not branch:
+                profile["environments"][0].pop("branch")
+            target = staging_target(profile, "main", opening_pr=True)
+            self.assertEqual(target["name"], "production_review_required")
+            with self.assertRaises(MergeGateError):
+                staging_target(profile, "main")
+
+    def test_orca_participant_requires_read_only_support(self):
+        from gateforge.ops.discuss import _invoke_participant
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        launch = Mock()
+        with self.assertRaisesRegex(RuntimeError, "READ_ONLY"):
+            _invoke_participant(SimpleNamespace(launch_agent=launch), prompt="test", cwd=self.repo,
+                                model="fixture", effort="high")
+        launch.assert_not_called()
+
     def test_before_lock(self):
         with patch("gateforge.routing.readiness.shutil.which", return_value=None):
             self.assertIn("CODEX_NOT_INSTALLED", compute_dry_run_plan(**self.args)["delivery_readiness"]["blockers"])

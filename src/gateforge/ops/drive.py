@@ -850,6 +850,8 @@ def drive_run_pipeline(
         readonly = ControlPlaneStore(st_root / "state.db", read_only=True)
         if _check_halt_reason(run=current, owner_epoch=current["owner_epoch"], wal=ExternalWAL(readonly)):
             return
+        if crossproof_runner is not None and reviewer_adapter_override is None:
+            raise RoutingPolicyError("REHEARSAL_ORIGIN_CHANGED")
         # Validate every reachable model stage before taking the driver lease.
         start = _PHASE_ORDER.get(current["phase"], 0)
         if start <= _PHASE_ORDER["IMPLEMENT"] <= target_order:

@@ -266,12 +266,22 @@ def validate_remote(remote, identity):
         raise MergeGateError(str(exc)) from exc
 
 
-def staging_target(profile, base):
+def staging_target(profile, base, *, opening_pr=False):
     environments = profile.get("environments") or []
     if not environments:
         return None
+    topology = profile.get("release_topology") or {}
+    two_stage = topology.get("mode") == "two_stage_promotion"
+    production = two_stage and base == topology.get("production_branch", "main")
+    # A production PR can be proposed after the normal production approvals.
+    # Its merge still requires an explicit target for that branch.
+    if opening_pr and production and not any(
+            isinstance(env, dict) and env.get("name") == "staging" and env.get("branch") == base
+            for env in environments):
+        return {"name": "production_review_required", "branch": base}
+    default_branch = topology.get("integration_branch", "develop") if two_stage else base
     matches = [env for env in environments if isinstance(env, dict) and env.get("name") == "staging"
-               and env.get("branch", base) == base]
+               and env.get("branch", default_branch) == base]
     if len(matches) != 1:
         raise MergeGateError("Missing or ambiguous staging environment")
     return {k: matches[0][k] for k in ("name", "branch", "version_url", "url") if k in matches[0]}

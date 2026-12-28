@@ -197,6 +197,8 @@ def require_release(conn, run, *, head=None):
         if not row:
             raise TransitionError("Missing " + schema)
         return json.loads(row[0])
+    if "verification_policy" not in run["routing_snapshot"]:
+        raise TransitionError("Legacy release has no frozen verification policy")
     handoff = latest("execution_handoff.v1")
     check_binding(conn, run, handoff)
     verdict = latest("verification_verdict.v1")

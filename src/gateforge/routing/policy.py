@@ -237,7 +237,7 @@ def build_frozen_routing_snapshot(
         "schema_version": "routing_snapshot.v2" if any(s.get("subscription_policy") for s in resolved.values()) else "routing_snapshot.v1",
         "track": track,
         "frozen_slots": resolved,
-        **({"verification_policy": copy.deepcopy(profile["crossproof"])} if profile.get("crossproof") else {}),
+        "verification_policy": copy.deepcopy(profile.get("crossproof")),
         "switch_history": [],
     }
 

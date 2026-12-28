@@ -565,7 +565,9 @@ def run_independent_verify(
         if not isinstance(slot_cfg, dict):
             raise ValueError(f"Run {run_id} routing snapshot is missing frozen slot:auditor")
         slot_cfg = dict(slot_cfg)
-        rehearsal = reviewer_adapter_override is not None or crossproof_runner is not None
+        if crossproof_runner is not None and reviewer_adapter_override is None:
+            raise RoutingPolicyError("REHEARSAL_ORIGIN_CHANGED")
+        rehearsal = reviewer_adapter_override is not None
         origin = "rehearsal" if rehearsal else "native"
         saved_review = pending(store, run_id)
         adapter = None
@@ -642,8 +644,8 @@ def run_independent_verify(
 
 
     if ci_finding is not None:
-        if any(item["finding_id"] == ci_finding["finding_id"] for item in grounded_findings):
-            raise VerifyGitError("Duplicate control-plane finding")
+        # The authoritative CI blocker survives echoes and attempted downgrades.
+        grounded_findings = [item for item in grounded_findings if item["finding_id"] != ci_finding["finding_id"]]
         grounded_findings.append(ci_finding)
 
     prior_handoffs = handoff_contracts[:-1]
@@ -786,7 +788,12 @@ def open_pr_with_wal(
 
     from gateforge.routing.readiness import check_frozen_policy
     check_frozen_policy(run, profile)
-    require_assignment_policy(_latest_contract(store, run_id, "task_contract.v1"), profile, heavy=run["track"] == "heavy")
+    required = require_assignment_policy(_latest_contract(store, run_id, "task_contract.v1"), profile,
+                                         heavy=run["track"] == "heavy")
+    if required["verifier"] == "crossproof" and profile["crossproof"].get("required", True):
+        decision = _latest_contract(store, run_id, "verification_verdict.v1")
+        if (decision.get("crossproof_evidence") or {}).get("ok") is not True:
+            raise VerifyGitError("CROSSPROOF_REQUIRED")
     repo_id = str(run["repo_id"])
     branch_name = run.get("branch_name")
     if not branch_name:
@@ -818,7 +825,7 @@ def open_pr_with_wal(
         "branch_name": branch_name,
         "head_branch": branch_name,
         "base_branch": resolved_base_branch,
-        "staging_target": staging_target(profile, resolved_base_branch),
+        "staging_target": staging_target(profile, resolved_base_branch, opening_pr=True),
         "task_kind": run.get("task_kind"),
         "candidate_id": run.get("active_candidate_id"),
     }

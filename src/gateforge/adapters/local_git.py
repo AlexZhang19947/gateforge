@@ -32,6 +32,8 @@ def check_local_git(repo: Path):
     if b"commit.gpgsign" in keys and read("config", "--bool", "commit.gpgsign").strip() != b"false":
         raise TransitionError("GIT_SIGNING_REVIEW_REQUIRED")
     for key in keys:
+        if key.startswith(b"includeif."):
+            raise TransitionError("GIT_CONDITIONAL_POLICY_REVIEW_REQUIRED")
         if key.startswith(b"gpg.") and key.endswith(b".program"):
             raise TransitionError("GIT_SIGNING_REVIEW_REQUIRED")
         if (key in (b"core.hookspath", b"core.fsmonitor", b"diff.external", b"core.sshcommand")

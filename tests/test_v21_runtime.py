@@ -88,12 +88,19 @@ class RuntimeProof(unittest.TestCase):
                 self.assertEqual(codex_preflight(), "CODEX_DEDICATED_LOGIN_REQUIRED")
                 login.touch(mode=0o600)
                 login.write_text("synthetic")
+                self.assertEqual(codex_preflight(), "CODEX_BINARY_NOT_APPROVED")
+                pin = login.parent / "codex.sha256"
+                pin.touch(mode=0o600)
+                import hashlib
+                pin.write_text(hashlib.sha256(binary.read_bytes()).hexdigest())
                 original = Path.open
                 def forbid_credentials(path, *args, **kwargs):
-                    self.assertEqual(path, binary)
+                    self.assertIn(path, {binary, pin})
                     return original(path, *args, **kwargs)
                 with patch.object(Path, "open", forbid_credentials):
                     self.assertIsNone(codex_preflight())
+                binary.write_bytes(binary.read_bytes()+b"replaced")
+                self.assertEqual(codex_preflight(), "CODEX_BINARY_NOT_APPROVED")
                 (login.parent / "config.toml").touch()
                 self.assertEqual(codex_preflight(), "CODEX_DEDICATED_LOGIN_REQUIRED")
                 with patch("sys.platform", "other"):
@@ -122,6 +129,11 @@ exec /usr/bin/touch helper
             login.touch(mode=0o600)
             login.write_text("fixture\n")
             with patch("gateforge.adapters.codex_cli._dedicated_login", return_value=login):
+                self.assertEqual(codex_preflight("/bin/bash"), "CODEX_BINARY_NOT_APPROVED")
+                import hashlib
+                pin = login.parent / "codex.sha256"
+                pin.touch(mode=0o600)
+                pin.write_text(hashlib.sha256(Path("/bin/bash").read_bytes()).hexdigest())
                 result = CodexCliAdapter(binary="/bin/bash").invoke(
                     prompt="synthetic", cwd=str(work), model="offline", effort="high", timeout_seconds=5)
             self.assertNotEqual(result.exit_code, 0)
