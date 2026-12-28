@@ -2,22 +2,27 @@
 
 All notable changes to GateForge are documented in this file.
 
-## Unreleased
+## [3.0.0] - 2026-12-28
 
-- Preserve the original roles with a packaged template, expose static readiness per risk and tier, and carry a promoted task into planning and execution.
-- Reject unverifiable budget windows, mismatched native tools and duplicate transfers in Go protocol checks. Keep live OpenCode and Go blocked.
-- Separate infrastructure failures from implementation defects, validate review coverage and prevent reviewer-supplied rulings. Manual findings cannot authorize release.
-- Treat matched Crossproof requirements as mandatory by default. Validate remote acknowledgements before confirming writes. Require revision-bound approvals, required check evidence and deployment receipts.
+Major architecture release repositioning GateForge as a lightweight, vendor-neutral coordination core with pluggable native agent CLIs (stdlib-only, zero runtime dependencies).
 
-- Keep resource release and cancellation atomic, reconcile one consistent inventory and validate completion evidence before ignoring old probe holds.
-- Disable external Crossproof execution on all platforms until independent isolation is available. Guard issue lookups and delivery dispatches and validate the fallback before switching pools.
-- Block live Go startup without independent host custody. Preserve sealed attempts in static reports and rehearse paired approval, capacity and crash recovery on disposable ledgers.
-- Preview evidence for an unresolved Go probe with `invocation resolve`. The CLI keeps all holds in place. Migration, approval consumption and seal recovery are exercised only on disposable test ledgers.
-- Inspect model attempts from offline snapshots and reject unresolved Go scope before metadata startup. Unmanaged OpenCode now refuses inherited native execution.
-- Pre-name Go sessions to avoid automatic title requests. Record bounded hook denial codes without changing retry permissions.
-- Aligned standalone Go preflight with the OpenCode 2.6.7 sandbox, plugin catalog and usage API.
-- Added per-attempt usage evidence and the read-only `gateforge usage` report with separate provider, reference price, subscription and cash fields.
-- Indexed offline model acceptance criteria and regression tests in [the evidence registry](docs/acceptance.json).
+- **Passive Local Coordination Core (M2, PR #11)**:
+  - Added `plan`, `register`, `receive`, `assess`, `rework`, and `revoke` commands backed by an isolated v3 local store (`docs/LOCAL.md`).
+  - Supports reports, patches, and autonomous commits with read-only Git/patch verification, sequential independent review, revision-bound rework obligations, and human acceptance gating.
+  - Fixed F1 (safe checkpoint/receipt reads and mixed legacy history holds) and F2 (atomic human ownership handback).
+- **Verified External Safety Guards (M4a, PR #12)**:
+  - Fixed F3 (per-sub-action GitHub issue claim verification, WAL `UNKNOWN` on partial/unconfirmed writes, paginated comment lookup with stall/page-cap guards).
+  - Fixed F4 (cleanup requires explicit owner matching, refuses conflicting IDs and `auto_remove`, and never reports `cleaned` without executor confirmation/readback).
+- **Pluggable Native Agent Layer (M3, PR #13, #15–#17)**:
+  - Added zero-vendor-dependency `src/gateforge/agents/` (`protocol`, `registry`, `dispatch`) plus independent `codex`, `opencode`, and direct `agy` (no Orca dependency) adapters.
+  - Added `gateforge agents list` and `gateforge agents check --agent <name>` with no hardcoded agent enum; adding a 4th agent requires zero edits to core logic, DB schema, other adapters, or CLI enums.
+  - Added OpenCode 2.x `session.message.list` readback for `actual_model` / `actual_variant` (including OpenCode 2.6.7 boundary cursor and omitted `sessionID` handling) and safe observability on `retry`/`error` streams while staying fail-closed.
+  - Synced public `skills/gateforge/SKILL.md`.
+- **Production Slimming & Legacy v2 Retirement (M4b/M4c + Option A, PR #14, #18)**:
+  - Removed dead modules (`adapters/guard.py`, `adapters/integrations/staging.py`) and moved 5 synthetic rehearsal labs to `tests/labs/` (`docs/ARCHITECTURE.md`).
+  - Archived the full v2 legacy stack permanently at Git tag **`v2-legacy-archive`** (`a14d736`), then retired `drive`, `orchestrator`, `discuss`, `verify_and_pr`, `go_runtime`, `crossproof`, `orca_host`, `opencode_cli`, and legacy CLI subcommands (`run`/`resume`/`discuss`/`drive`/`promote`/`verify`/`open-pr`).
+  - Reduced `src/gateforge/` from **19,844 lines (v2.0.0 baseline) / 21,457 lines (peak)** to **13,565 lines (70 files)** and cut 3-Python GitHub Actions CI runtime from ~2m14s to ~24–30s.
+  - Retained historical `UNKNOWN` / sealed-record read-only protections (`core/probe_guard.py`, `ops/inspection.py`, `ops/reconcile.py`, `ops/usage.py`, `ops/resolution.py`).
 
 ## [2.0.0] - 2026-12-25
 - **Hardened Safety Foundation (Batch 1–2)**:
