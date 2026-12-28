@@ -292,6 +292,81 @@ class TestM3NativeAdapters(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "read-only"):
             adapter.build_command(_req("/tmp/ws", read_only=True))
 
+    def test_opencode_reads_actual_model_via_session_message_list(self) -> None:
+        adapter = OpenCodeAgentAdapter(binary="opencode")
+        req = _req("/tmp/ws", model="opencode-go/deepseek-v4.1-flash", effort="high")
+        # Real OpenCode 2.6.7 run stream omits model fields from step_start/text/step_finish.
+        stream = "\n".join(
+            [
+                json.dumps({"type": "step_start", "sessionID": "ses_go_2", "part": {"messageID": "msg_1"}}),
+                json.dumps({"type": "text", "sessionID": "ses_go_2", "part": {"messageID": "msg_1", "text": "fixed"}}),
+                json.dumps({"type": "step_finish", "sessionID": "ses_go_2", "part": {"messageID": "msg_1", "reason": "stop"}}),
+            ]
+        )
+        initial = adapter.parse_output(stdout=stream, stderr="", exit_code=0, request=req)
+        self.assertEqual(initial.status, "completed")
+        self.assertIsNone(initial.actual_model)
+        self.assertEqual(initial.session_id, "ses_go_2")
+
+        lookup_cmd = adapter.build_session_lookup_command("ses_go_2")
+        self.assertIn("session.message.list", lookup_cmd)
+        self.assertIn("sessionID=ses_go_2", lookup_cmd)
+
+        lookup_payload = json.dumps(
+            {
+                "cursor": {"next": None, "previous": None},
+                "data": [
+                    {
+                        "id": "msg_1",
+                        "sessionID": "ses_go_2",
+                        "type": "assistant",
+                        "finish": "stop",
+                        "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high"},
+                    }
+                ],
+            }
+        )
+        model, variant, steps = adapter.parse_session_messages(lookup_payload, session_id="ses_go_2")
+        self.assertEqual(model, "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(variant, "high")
+        self.assertEqual(len(steps), 1)
+
+        class _Proc:
+            def __init__(self, rc: int, out: str, err: str = "") -> None:
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = err
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> _Proc:
+            calls.append(cmd)
+            if "session.message.list" in cmd:
+                return _Proc(0, lookup_payload)
+            return _Proc(0, stream)
+
+        with patch("gateforge.agents.opencode.shutil.which", return_value="/usr/local/bin/opencode"), \
+             patch("gateforge.agents.opencode.subprocess.run", side_effect=fake_run):
+            res = adapter.invoke(req)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.actual_model, "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(res.raw_metadata["actual_variant"], "high")
+        self.assertEqual(res.raw_metadata["model_source"], "session.message.list")
+
+        mixed_payload = json.dumps(
+            {
+                "cursor": {"next": None, "previous": None},
+                "data": [
+                    {"id": "m1", "sessionID": "ses_go_2", "type": "assistant", "model": {"providerID": "opencode-go", "id": "a", "variant": "high"}},
+                    {"id": "m2", "sessionID": "ses_go_2", "type": "assistant", "model": {"providerID": "opencode-go", "id": "b", "variant": "high"}},
+                ],
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "Mixed model identities"):
+            adapter.parse_session_messages(mixed_payload, session_id="ses_go_2")
+
     def test_agy_direct_cli_no_orca_and_honest_read_only(self) -> None:
         adapter = AgyAgentAdapter(binary="agy")
         req = _req(
