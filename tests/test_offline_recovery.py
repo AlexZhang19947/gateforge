@@ -13,7 +13,7 @@ from gateforge.ops.inspection import inspect_invocation, probe_index
 from labs.probe_lab import rehearse
 from labs.resolution_lab import OfflineLedger
 from resolution_fixtures import Authorities, Witness, historical, paired, proposal
-from test_invocation_inspection import native, seed_ledger
+from inspection_fixtures import native, seed_ledger
 
 
 class RecoveryTests(unittest.TestCase):

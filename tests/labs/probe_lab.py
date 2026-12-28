@@ -5,7 +5,7 @@ import json
 import secrets
 import time
 
-from gateforge.adapters.opencode_cli import GO_TITLE
+from gateforge.agents.opencode import DEFAULT_GO_TITLE as GO_TITLE
 from gateforge.core.model_invocation import FENCE, digest
 from labs.probe_plan import PairedGrant, eligible
 from gateforge.core.resolution import Refused, reference, require

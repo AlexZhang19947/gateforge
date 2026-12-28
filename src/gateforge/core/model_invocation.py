@@ -110,8 +110,13 @@ def serialize_run(fn=None, *, role="slot:auditor", before_lock=None):
                 ordinary(conn, run_id)
                 row = conn.execute("SELECT routing_snapshot_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
                 if row:
-                    from gateforge.adapters.go_runtime import require_route_custody
-                    require_route_custody({"routing_snapshot":json.loads(row[0])}, role)
+                    slot = (json.loads(row[0]) or {}).get("frozen_slots", {}).get(role) or {}
+                    if (
+                        slot.get("subscription_policy") is not None
+                        or slot.get("provider_id") == "opencode-go"
+                        or str(slot.get("model", "")).startswith("opencode-go/")
+                    ):
+                        raise TransitionError("GO_HOST_CUSTODY_UNAVAILABLE")
         state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = state_root / "model-locks"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)

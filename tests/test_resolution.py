@@ -16,7 +16,7 @@ from gateforge.cli import main
 from gateforge.core.store import ControlPlaneStore
 from gateforge.core.resolution import BLOCKED, NOT_SENT, RISK, TERMINAL, Refused
 from resolution_fixtures import historical, manifest, proposal
-from test_invocation_inspection import native, seed_ledger
+from inspection_fixtures import native, seed_ledger
 
 
 class PreviewTests(unittest.TestCase):

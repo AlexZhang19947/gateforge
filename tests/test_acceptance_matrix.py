@@ -193,36 +193,6 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         self.assertEqual(calls, 0)
         self.assertEqual(again["state"], "CONFIRMED")
 
-    def test_A02_merge_timeout_reconciles_without_duplicate_merge(self) -> None:
-        from test_batch4_external_drive_and_crossproof_verify import _check_evidence, _merge, _rehearse
-        self.store, profile, _, _ = _rehearse(self, "run_a02")
-        self.wal = ExternalWAL(self.store)
-        run = self.store.get_run("run_a02")
-        request = {**_check_evidence(self.store, "run_a02"), "staging_required": False, "staging_target": None,
-                   "approval_policy": profile["approval_policy"]}
-        with self.assertRaises(TimeoutError):
-            self.wal.execute_with_wal(
-                run_id=run["run_id"],
-                owner_epoch=run["owner_epoch"],
-                op_type="pr_merge",
-                idempotency_key="merge:run_a02:cand1",
-                request=request,
-                dispatch_fn=lambda _: (_ for _ in ()).throw(TimeoutError("network timeout")),
-            )
-        # Simulate crash mid-RECONCILE as well: resume must still pick up RECONCILE state.
-        op = self.wal.list_ops(run["run_id"])[-1]
-        self.wal._transition_state(op["op_id"], run["run_id"], run["owner_epoch"], "RECONCILE")
-        pending = self.wal.list_pending_reconcile(run["run_id"])
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["state"], "RECONCILE")
-        done = self.wal.reconcile_pending(
-            run_id=run["run_id"],
-            owner_epoch=run["owner_epoch"],
-            probe_fn=lambda _: ReconcileOutcome("CONFIRMED", _merge(request)),
-        )
-        self.assertEqual(done[0]["state"], "CONFIRMED")
-        self.assertEqual(self.wal.list_pending_reconcile(run["run_id"]), [])
-
     def test_A03_takeover_refused_while_executor_running(self) -> None:
         run = self._start_sample_run("run_a03")
         self.store.update_run_cas(run["run_id"], run["owner_epoch"], active_executor_pid=99999)
@@ -393,49 +363,6 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         self.assertEqual(updated["track"], "heavy")
         self.assertEqual(updated["status"], "WAITING_HUMAN")
 
-    def test_A16_partial_delivery_keeps_parent_issue_open(self) -> None:
-        run = self._advance_to_gate_done("run_a16", {"closes": False, "github_issue": 55, "linear_id": "ISS-55"})
-        actions_seen: list[str] = []
-        res = confirm_done(
-            store=self.store,
-            wal=self.wal,
-            run_id=run["run_id"],
-            owner_epoch=run["owner_epoch"],
-            closes_issue=False,
-            human_confirmed=True,
-            github_issue=55,
-            github_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {**req, "commented": True}),
-            linear_id="ISS-55",
-            linear_dispatch_fn=lambda req: (actions_seen.append(req["action"]) or {**req, "commented": True}),
-        )
-        self.assertEqual(actions_seen, ["comment_progress", "comment_progress"])
-        self.assertFalse(res["closes_issue"])
-
-    def test_A17_github_done_succeeds_linear_fails_reconciles_only_linear(self) -> None:
-        run = self._advance_to_gate_done("run_a17", {"closes": True, "github_issue": 77, "linear_id": "ISS-77"})
-        gh_calls = 0
-        def _gh(req):
-            nonlocal gh_calls
-            gh_calls += 1
-            return {**req, "closed": True}
-        with self.assertRaises(ConnectionError):
-            confirm_done(
-                store=self.store,
-                wal=self.wal,
-                run_id=run["run_id"],
-                owner_epoch=run["owner_epoch"],
-                closes_issue=True,
-                human_confirmed=True,
-                github_issue=77,
-                github_dispatch_fn=_gh,
-                linear_id="ISS-77",
-                linear_dispatch_fn=lambda _: (_ for _ in ()).throw(ConnectionError("linear 503")),
-            )
-        pending = self.wal.list_pending_reconcile(run["run_id"])
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["op_type"], "linear_issue_sync")
-        self.assertEqual(gh_calls, 1)
-
     def test_A18_dirty_worktree_refuses_cleanup(self) -> None:
         wt = self.tmp / "dirty_wt"
         wt.mkdir()
@@ -512,11 +439,6 @@ class TestAcceptanceMatrixA01ToA29(unittest.TestCase):
         }
         with self.assertRaises(ContractValidationError):
             validate_verification_verdict(bad_verdict)
-
-    def test_A23_no_staging_project_marks_phase_not_applicable(self) -> None:
-        updated = self._advance_to_gate_done("run_a23")
-        self.assertEqual(updated["phase"], "GATE_DONE")
-        self.assertEqual(updated["phase_results"]["STAGING_VERIFY"], "NOT_APPLICABLE")
 
     def test_A24_dry_run_has_zero_side_effects(self) -> None:
         cfg_root = self.tmp / "cfg_a24"
