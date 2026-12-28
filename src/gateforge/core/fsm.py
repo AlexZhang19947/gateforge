@@ -170,6 +170,9 @@ class RunStateMachine:
         pending_worktree: bool = False,
     ) -> dict[str, Any]:
         validate_task_contract(task_contract)
+        # Bind even an absent policy on business runs. Historical probe routes
+        # retain their original serialized form for read-only reconciliation.
+        routing_snapshot = {"verification_policy": None, **routing_snapshot}
         run = self.store.create_run(
             run_id=task_contract["run_id"],
             project_id=task_contract["project_id"],

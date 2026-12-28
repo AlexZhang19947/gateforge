@@ -13,6 +13,40 @@ from test_batch4_external_drive_and_crossproof_verify import _check_evidence, _d
 
 
 class RemoteDeliveryTests(unittest.TestCase):
+    def test_production_without_target_opens_only_a_proposal(self):
+        import tempfile
+        from pathlib import Path
+        from offline_release import enable_rehearsal
+        from gateforge.core.store import ControlPlaneStore
+        from test_batch4_external_drive_and_crossproof_verify import (
+            _setup_workspace, _seed_scout_run, _StubCoderAdapter, _StubReviewerAdapter,
+        )
+        enable_rehearsal(self)
+        for empty in (None, [], [{"name": "staging"}], [{"name": "staging", "branch": "develop"}]):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as folder:
+                _, cfg, state, models, profile = _setup_workspace(Path(folder), default_base_branch="main",
+                                                                 environments=empty)
+                if empty is None:
+                    profile.pop("environments")
+                    (cfg / "profiles/proj-b4.json").write_text(json.dumps(profile))
+                _seed_scout_run(state_root=state, models_cfg=models, profile=profile,
+                                run_id="hotfix", task_kind="hotfix")
+                store = ControlPlaneStore(state / "state.db")
+                merge = Mock(side_effect=_merge)
+                args = dict(run_id="hotfix", state_root=state, config_root=cfg, ci_exit_code=0,
+                            base_branch="main", human_prod_approved=True, human_hotfix_approved=True,
+                            coder_adapter_override=_StubCoderAdapter(), reviewer_adapter_override=_StubReviewerAdapter([]),
+                            pr_dispatch_fn=lambda req: {**req, "state":"open", "merged":False, "pr_number":77},
+                            remote_state_fn=lambda: dict(_check_evidence(store,"hotfix"), base_branch="main"),
+                            merge_dispatch_fn=merge)
+                proposal = drive_run_pipeline(**args, until="pr")
+                self.assertTrue(proposal["ok"], proposal)
+                self.assertEqual(proposal["external_pr_number"], 77)
+                result = drive_run_pipeline(**args, until="merge")
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["phase"], "MERGE")
+                merge.assert_not_called()
+
     def test_number_aliases(self):
         for bad in (False, 0, -2, "01", "١", 1.0, {"id": 55}, {"number": 77, "pr_number": -1},
                     {"number": 77, "pr": {"number": 78}}, {"number": 1, "pr_number": True}):

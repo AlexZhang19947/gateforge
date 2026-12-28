@@ -149,6 +149,7 @@ def _seed_scout_run(
     track: str = "standard",
     shared_domains: list[str] | None = None,
     issue_refs=None,
+    task_kind="feature",
 ) -> dict[str, Any]:
     store = ControlPlaneStore(state_root / "state.db")
     fsm = RunStateMachine(store)
@@ -160,7 +161,7 @@ def _seed_scout_run(
         tier=tier,
         risk=risk,
         track=track,
-        objective="Implement feature safely",
+        objective="Implement feature safely", task_kind=task_kind,
         root_cause="Need feature",
         acceptance_criteria=[{"id": "AC-1", "desc": "VALUE updated in app.py", "verify_type": "automated"}],
         expected_paths=["app.py"],
