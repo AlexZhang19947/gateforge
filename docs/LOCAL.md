@@ -147,3 +147,15 @@ verify the actual contents and provenance. A later failure on a higher check
 attempt invalidates the earlier success. Conflicting observations at the same
 attempt block completion. An exact replay after subsequent changes returns
 current status and the original accepted projection under `original_receipt`.
+
+## Optional Crossproof bridge
+
+To couple Crossproof `.trace/` outputs with passive local handoffs without
+modifying `src/gateforge/`, use the standalone stdlib bridge
+[`scripts/crossproof_bridge.py`](../scripts/crossproof_bridge.py) and follow
+[`skills/gateforge-crossproof/SKILL.md`](../skills/gateforge-crossproof/SKILL.md).
+The bridge verifies `.trace/<run_id>/` hash chains read-only and emits valid M2
+`artifact`, `check`, or `review` envelopes plus exact proof bundles while failing
+closed on missing/tampered fields, unverified reviewer `actual_model` or native
+`instance`/`session`/`turn` identity (defaulting `review` to an unsigned
+reference), and refusing to auto-generate `manual` or `waiver` human gates.

@@ -84,7 +84,7 @@ gateforge --state-root /path/to/private-state receive <task_id> --input receipt.
 gateforge --state-root /path/to/private-state assess <task_id>
 ```
 
-Full examples for reports, patches, autonomous commits, sequential review, rework, and evidence bundles are in **[`docs/LOCAL.md`](docs/LOCAL.md)**.
+Full examples for reports, patches, autonomous commits, sequential review, rework, and evidence bundles are in **[`docs/LOCAL.md`](docs/LOCAL.md)**. For optional zero-invasion loose coupling from Crossproof `.trace/` artifacts into M2 `receive` envelopes, see **[`skills/gateforge-crossproof/SKILL.md`](skills/gateforge-crossproof/SKILL.md)** and **[`scripts/crossproof_bridge.py`](scripts/crossproof_bridge.py)**.
 
 ### 2. Pluggable Native Agent Checks
 

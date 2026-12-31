@@ -8,6 +8,7 @@ GateForge keeps its **vendor-neutral coordination core** separate from **pluggab
    - `gateforge.contracts.local`, `gateforge.core.decision`, `gateforge.storage.local`, `gateforge.observers.git`, `gateforge.local`
    - Zero model CLIs, zero logins, zero network access required.
    - Manages task revisions, immutable delivery receipts, read-only Git/patch verification, sequential independent review, rework obligations, and human acceptance.
+   - Optional standalone bridge outside `src/gateforge/`: `scripts/crossproof_bridge.py` deterministically converts Crossproof `.trace/` runs into fail-closed M2 `receive` envelopes and proof bundles without coupling core modules (see [`skills/gateforge-crossproof/SKILL.md`](../skills/gateforge-crossproof/SKILL.md)).
    - See [LOCAL.md](LOCAL.md).
 
 2. **Pluggable native agent layer**
