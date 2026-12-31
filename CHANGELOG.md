@@ -2,6 +2,21 @@
 
 All notable changes to GateForge are documented in this file.
 
+## [3.1.0] - 2026-12-31
+
+Adds an optional, zero-invasion loose-coupling bridge between Crossproof and GateForge v3.0 M2, along with fail-closed Codex 0.180.0 review identity attestation and evergreen documentation updates.
+
+- **Optional Crossproof -> GateForge M2 Loose-Coupling Bridge (PR #23)**:
+  - Added standalone Python ≥3.10 stdlib `scripts/crossproof_bridge.py` (zero runtime dependencies, zero modifications under `src/gateforge/`) that read-only verifies Crossproof v0.5.2 `.trace/<run_id>/` hash chains (`manifest.json`, `events.jsonl`, `cas/`) or standalone JSON summaries and emits deterministic GateForge M2 `receive` envelopes (`artifact` / `check` / `review`).
+  - Fail-closed guarantees: strict whitelist `pass` verdict, `challenge -> review` defaults to `unsigned_reference_only=true` (refusing `--attest` until native identity + `actual_model` + isolation are verified), and always refuses auto-passing `manual`/`waiver` human gates.
+  - Added opt-in workflow skill `skills/gateforge-crossproof/SKILL.md` covering Pre-dev (`crossproof guard/decide` -> `gateforge plan/register`) and Post-dev (`crossproof xray/gate/guard/challenge` -> `scripts/crossproof_bridge.py` -> `gateforge receive/assess`).
+  - Added offline unit, static-hygiene, fail-closed tamper/identity, CLI subprocess, and M2 end-to-end tests in `tests/test_crossproof_bridge.py`.
+  - Users without Crossproof installed can use GateForge identically with zero behavior or dependency changes.
+- **Codex Review Identity Attestation Hardening (PR #22)**:
+  - Enforced fail-closed review identity attestation and surfaced the Codex CLI 0.180.0 caveat where `actual_model` / `turn_id` are omitted.
+- **Evergreen Documentation & Setup Refresh (PR #20, #21)**:
+  - Refreshed `README.md`, `README.zh-CN.md`, `docs/LOCAL.md`, `docs/ARCHITECTURE.md`, and `skills/gateforge/SKILL.md` to stay evergreen and aligned with the current CLI.
+
 ## [3.0.0] - 2026-12-28
 
 Major architecture release repositioning GateForge as a lightweight, vendor-neutral coordination core with pluggable native agent CLIs (stdlib-only, zero runtime dependencies).
