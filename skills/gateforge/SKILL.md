@@ -18,7 +18,7 @@ description: Route task coordination, passive handoffs, pluggable native agent c
 - `gateforge revoke <task_id> --approve <digest>` — revoke approval for an active task
 - `gateforge status --task <task_id>` — show the stored projection for a registered local task
 
-Use a dedicated, clean private `--state-root` for local coordination databases; do not mix with legacy `state.db`.
+Use a dedicated, clean private `--state-root` for local coordination databases; do not mix with legacy `state.db`. For optional zero-invasion loose coupling with Crossproof `.trace/` artifacts, see [`skills/gateforge-crossproof/SKILL.md`](../gateforge-crossproof/SKILL.md) and [`scripts/crossproof_bridge.py`](../../scripts/crossproof_bridge.py).
 
 ### 2. Pluggable Native Agent Layer (stdlib-only core, no vendor enum)
 - `gateforge agents list` — list registered agents and honest capability declarations

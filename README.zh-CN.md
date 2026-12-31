@@ -84,7 +84,7 @@ gateforge --state-root /path/to/private-state receive <task_id> --input receipt.
 gateforge --state-root /path/to/private-state assess <task_id>
 ```
 
-报告、补丁、自主提交、顺序独审、返工与证据包的完整示例见 **[`docs/LOCAL.md`](docs/LOCAL.md)**。
+报告、补丁、自主提交、顺序独审、返工与证据包的完整示例见 **[`docs/LOCAL.md`](docs/LOCAL.md)**。如需将 Crossproof `.trace/` 产物以零侵入方式松耦合桥接至 M2 `receive` 信封，见 **[`skills/gateforge-crossproof/SKILL.md`](skills/gateforge-crossproof/SKILL.md)** 与 **[`scripts/crossproof_bridge.py`](scripts/crossproof_bridge.py)**。
 
 ### 2. 可插拔原生智能体检查
 
