@@ -136,6 +136,7 @@ gateforge quota hint <pool=pct>
 
 ## 6. 常见问题排查
 
+- **`gateforge doctor` 中的旧版 `delivery_matrix` 阻塞项**：`delivery_matrix` 评估的是已退役的 v2 编排槽位并保持 fail-closed。出现 `GO_BINDING_REQUIRED`、`GO_HOST_CUSTODY_UNAVAILABLE` 或 `CROSSPROOF_ISOLATION_REQUIRED` **并不**意味着 M3 `gateforge agents`（`opencode` / `opencode-go`）适配器或独立的 `scripts/crossproof_bridge.py` 桥接脚本不可用。请使用 `gateforge agents check --agent opencode` 检查活跃适配器，并参阅 [`LOCAL.md`](LOCAL.md)。
 - **OpenCode 模型回读为空或状态为 `unknown`**：确认 OpenCode 使用持久化数据库（而非 `OPENCODE_DB=':memory:'`）；若上游发生 `retry`/`error`，查看安全诊断字段 `event_counts` 与 `error_kinds`。GateForge 坚持 fail-closed，绝不把 `declared_model` 冒充为 `actual_model`。
 - **`codex` 缺少模型 / 回合标识**：`codex-cli 0.180.0` 的 `codex exec --json` 在任何参数下都会在 `turn.completed` 中省略 `model` 与 `turn_id`，且 `--ephemeral` 不持久化会话文件导致返工无法续审（`exec resume` 亦不支持 `-s read-only`）。`gateforge agents check --agent codex` 会明确提示 `CODEX_TURN_MODEL_UNAVAILABLE`；此类审查必须保持 `unsigned_reference`，绝不可伪造 `turn_id` 或凭 `-m` 请求模型、退出码 `0`、正文 `"PASS"` 予以签收。
 - **GitHub 集成校验**：调用 `ops/issue_sync.py` 前请先运行 `gh auth login`（或设置 `GITHUB_TOKEN` / `GH_TOKEN`）。每个认领子操作都会单独核验，部分失败保持 `UNKNOWN`。
