@@ -20,6 +20,25 @@ description: Route task coordination, passive handoffs, pluggable native agent c
 
 Use a dedicated, clean private `--state-root` for local coordination databases; do not mix with legacy `state.db`. For optional zero-invasion loose coupling with Crossproof `.trace/` artifacts, see [`skills/gateforge-crossproof/SKILL.md`](../gateforge-crossproof/SKILL.md) and [`scripts/crossproof_bridge.py`](../../scripts/crossproof_bridge.py).
 
+#### Minimal `plan --contract` JSON Schema
+
+Matches `validate_task` in [`src/gateforge/contracts/local.py`](../../src/gateforge/contracts/local.py); full workflow and receipt formats are in [`docs/LOCAL.md`](../../docs/LOCAL.md). **Unexpected keys at any level are rejected with `"Invalid or unexpected fields"`.**
+
+- Top-level **required**: `task`, `revision` (int `>= 1`), `project`, `goal`, `kind` (`"report" | "patch" | "commit"`), `endpoint` (same as `kind` or `"review"`), `author`, `criteria`
+- Top-level **optional**: `scope` (required for `commit`/`patch`, forbidden for `report`), `policy` (64-char SHA-256 hex), `bugfix` (bool; if `true`, requires a `"repro"` criterion)
+- `criteria[*]` **required**: `id`, `standard`, `source` (`"artifact" | "scope" | "manual" | "check" | "repro" | "review"`); **optional**: `by` (required and `!= author` for non-`artifact`/non-`scope` sources; forbidden for `artifact`/`scope`), `waiver_by` (`source == "repro"` only, `!= author`)
+- `scope` **required** (for `commit`/`patch`; all 7 keys required, no optional keys): `repo`, `base` (40/64-char non-zero commit SHA), `branch`, `allow` (non-empty path list), `deny`, `expected`, `required`
+
+Minimal `report` contract:
+```json
+{"task":"notes","revision":1,"project":"sample","goal":"Document compatibility","kind":"report","endpoint":"report","author":"writer","criteria":[{"id":"A","standard":"Covers versions and scope","source":"artifact"}]}
+```
+
+Minimal `commit` (or `patch`) contract:
+```json
+{"task":"change","revision":1,"project":"sample","goal":"Update main module","kind":"commit","endpoint":"commit","author":"writer","criteria":[{"id":"S","standard":"Scoped change","source":"scope"}],"scope":{"repo":"lib","base":"1111111111111111111111111111111111111111","branch":"work","allow":["src/"],"deny":[],"expected":["src/"],"required":["src/main.py"]}}
+```
+
 ### 2. Pluggable Native Agent Layer (stdlib-only core, no vendor enum)
 - `gateforge agents list` — list registered agents and honest capability declarations
 - `gateforge agents check --agent <name>` — check availability of any registered agent (`codex`, `opencode`, `agy`, or custom plugin/entry point)

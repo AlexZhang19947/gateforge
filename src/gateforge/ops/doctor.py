@@ -9,6 +9,20 @@ from typing import Any
 
 from gateforge.routing.config import ConfigError, load_models_config, load_project_profile
 
+LEGACY_DELIVERY_MATRIX_NOTE = (
+    "delivery_matrix evaluates retired v2 orchestration slots and stays fail-closed. "
+    "GO_BINDING_REQUIRED, GO_HOST_CUSTODY_UNAVAILABLE, and CROSSPROOF_ISOLATION_REQUIRED "
+    "do NOT mean the M3 `gateforge agents` (opencode / opencode-go) adapter or the "
+    "v3.1.0 standalone scripts/crossproof_bridge.py are unavailable. "
+    "Verify active adapters with `gateforge agents check --agent opencode` and see docs/LOCAL.md."
+)
+
+LEGACY_CROSSPROOF_NOTE = (
+    "Evaluates retired v2 automatic crossproof orchestration and stays fail-closed; "
+    "does NOT mean the v3.1.0 standalone scripts/crossproof_bridge.py is unavailable. "
+    "See docs/LOCAL.md."
+)
+
 
 def run_doctor(
     *,
@@ -59,9 +73,14 @@ def run_doctor(
                 route = build_frozen_routing_snapshot(models_cfg=models_cfg, profile=prof, track="standard")
                 matrix = {f"{tier}/{risk}": route_readiness(route, prof, tier, risk)
                           for tier in ("S", "M", "L") for risk in ("normal", "high")}
-                checks.append({"name": "delivery_matrix", "ok": not any(x["blockers"] for x in matrix.values()),
-                               "detail": matrix})
-                ok = ok and checks[-1]["ok"]
+                delivery_ok = not any(x["blockers"] for x in matrix.values())
+                checks.append({
+                    "name": "delivery_matrix",
+                    "ok": delivery_ok,
+                    "detail": matrix,
+                    "note": LEGACY_DELIVERY_MATRIX_NOTE,
+                })
+                ok = ok and delivery_ok
             cp_cfg = prof.get("crossproof")
             if isinstance(cp_cfg, dict) and cp_cfg:
                 cp_bin = str(cp_cfg.get("bin") or "crossproof")
@@ -81,6 +100,7 @@ def run_doctor(
                             f"discuss={cp_cfg.get('discuss_verifier')}, verify={cp_cfg.get('verify_verifier')}, "
                             f"bin={cp_found or 'not_in_path'}, auto_trace_dir={cp_cfg.get('auto_trace_dir')}"
                         ),
+                        "note": LEGACY_CROSSPROOF_NOTE,
                     }
                 )
                 ok = ok and cp_ok
